@@ -11,10 +11,10 @@
 //! semantics belong to the lease FSM and to `geometry`.
 
 use crate::limits::{
-    CONNECTION_ID_LEN, LEASE_ID_LEN, MAX_CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_CHUNK_COUNT,
-    MAX_CLIPBOARD_IMAGE_PAYLOAD_BYTES, MAX_CLIPBOARD_PAYLOAD_BYTES, MAX_DISPLAY_NAME_BYTES,
-    MAX_HELLO_DISPLAYS, MAX_INPUT_BATCH_EVENTS, MIN_CLIPBOARD_CHUNK_COUNT, MIN_INPUT_BATCH_EVENTS,
-    NODE_ID_LEN,
+    CEREMONY_ID_LEN, CONNECTION_ID_LEN, LEASE_ID_LEN, MAX_CLIPBOARD_CHUNK_BYTES,
+    MAX_CLIPBOARD_CHUNK_COUNT, MAX_CLIPBOARD_IMAGE_PAYLOAD_BYTES, MAX_CLIPBOARD_PAYLOAD_BYTES,
+    MAX_DISPLAY_NAME_BYTES, MAX_HELLO_DISPLAYS, MAX_INPUT_BATCH_EVENTS, MIN_CLIPBOARD_CHUNK_COUNT,
+    MIN_INPUT_BATCH_EVENTS, NODE_ID_LEN,
 };
 use crate::wire;
 
@@ -151,4 +151,27 @@ pub fn clipboard_data(data: &wire::ClipboardData) -> Result<(), Violation> {
         });
     }
     Ok(())
+}
+
+/// Why a local IPC ceremony id is unusable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CeremonyIdViolation {
+    /// Neither empty (an older core) nor exactly `CEREMONY_ID_LEN` bytes.
+    Length {
+        /// The bytes the sender put in `PairingResult.ceremony_id`.
+        len: usize,
+    },
+}
+
+/// Checks the local IPC `PairingResult.ceremony_id` against the ceremony a GUI knows.
+///
+/// The core sends the 16-byte id this GUI saw in `PairingPrompt.attempt_id`; an older core
+/// sends nothing, which protobuf reads as empty and a GUI must accept as "uncorrelated"
+/// while still acting on the outcome. Any other length is a broken producer, not an id that
+/// can be compared. This is a local-IPC rule: nothing here is sent over the network.
+pub fn ceremony_id(value: &[u8]) -> Result<(), CeremonyIdViolation> {
+    match value.len() {
+        0 | CEREMONY_ID_LEN => Ok(()),
+        len => Err(CeremonyIdViolation::Length { len }),
+    }
 }

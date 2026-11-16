@@ -39,6 +39,7 @@ mod layout;
 mod layout_store;
 mod ownership_store;
 mod pair;
+mod persistence;
 mod portal;
 mod routing;
 mod session;

@@ -124,10 +124,10 @@ struct Pending {
     /// The `edit_id` the GUI names back in `ApplyPendingEdit`/`DiscardPendingEdit`.
     ///
     /// Derived from the edit itself rather than drawn at random: the pending edit is
-    /// persisted as the document alone (`layout.pending.toml`), so an id that is a function
-    /// of that document is the same id after a restart, while a random one would not be.
-    /// It is an identifier, not a secret — the CAS that decides anything is the pair in
-    /// [`Pending::base`].
+    /// persisted in `layout.pending.toml` together with its base, so an id that is a
+    /// function of base and document is the same id after a restart, while a random one
+    /// would not be. It is an identifier, not a secret — the CAS that decides anything is
+    /// the pair in [`Pending::base`].
     edit_id: [u8; 16],
 }
 
@@ -193,6 +193,12 @@ impl Layout {
             .map(|pending| (pending.edit_id, pending.layout_toml.clone()))
     }
 
+    /// Identifies the pending edit without copying its document.
+    #[must_use]
+    pub fn pending_id(&self) -> Option<[u8; 16]> {
+        self.pending.as_ref().map(|pending| pending.edit_id)
+    }
+
     /// The revision the pending edit was written against, when there is one.
     #[must_use]
     pub fn pending_base(&self) -> Option<Pair> {
@@ -231,9 +237,7 @@ impl Layout {
 
     /// A `Topology` frame arrived from `from`.
     ///
-    /// Not reachable from the network yet: the FSM's message enum has no `Topology` variant
-    /// (see [`TopologyOutcome`]).
-    #[allow(dead_code)]
+    /// The session calls this for topology messages received from a peer.
     ///
     /// Accepted only when `from` is the document's author, the document is newer than the
     /// applied one, and it revalidates. `max_seen` rises even when the document is not newer
@@ -261,14 +265,11 @@ impl Layout {
 
     /// The rejoin: the coordinator republishes the winning document under its own authorship.
     ///
-    /// Not reachable from the network yet: it belongs to the `TopologyRequest` half of the
-    /// rejoin sequence, which the transport still has to carry.
-    #[allow(dead_code)]
+    /// The session calls this after adopting a winning document.
     ///
-    /// Returns the pair the coordinator should publish, or `None` when this node is not the
-    /// coordinator. The caller sends the document; this only fixes the identity it must carry,
-    /// which is `max_seen + 1` — never `max_seen` itself, or two coordinators that both saw
-    /// the same document would publish the same revision and disagree about its author.
+    /// Returns the new pair unconditionally; the caller is responsible for acting
+    /// as coordinator and publishing the document. The revision is `max_seen + 1`
+    /// with saturating arithmetic.
     pub fn republish(&mut self, coordinator: NodeId) -> Pair {
         let next = Pair::new(self.max_seen.revision.saturating_add(1), coordinator);
         self.applied = next;

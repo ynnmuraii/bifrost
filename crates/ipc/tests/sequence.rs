@@ -225,3 +225,49 @@ async fn gui_seq_violations_are_reported_as_sequence_errors() {
         "{error:?}"
     );
 }
+
+/// A pairing outcome whose ceremony id is neither absent nor exactly 16 bytes is refused by
+/// the GUI link's own receive path, before any consumer compares it against a prompt.
+#[tokio::test]
+async fn gui_pairing_result_ceremony_ids_are_validated_on_receive() {
+    use protocol::ipc::{PairingOutcome, PairingResult};
+
+    fn result(attempt_id: Vec<u8>) -> GuiFrame {
+        GuiFrame {
+            seq: 1,
+            request_id: 0,
+            msg: Some(gui_frame::Msg::PairingResult(PairingResult {
+                outcome: PairingOutcome::Paired as i32,
+                peer_name: "LAPTOP".into(),
+                ceremony_id: attempt_id,
+                error_code: "LINK_START".into(),
+            })),
+        }
+    }
+
+    for (label, attempt_id, accepted) in [
+        ("legacy", Vec::new(), true),
+        ("ceremony", vec![7; 16], true),
+        ("short", vec![7; 15], false),
+        ("long", vec![7; 17], false),
+    ] {
+        let (writer, reader) = duplex();
+        let mut raw = Framed::ipc(writer);
+        raw.send(&result(attempt_id)).await.unwrap();
+        let mut gui = GuiLink::new(reader);
+        match (gui.recv().await, accepted) {
+            (Ok(frame), true) => {
+                let Some(gui_frame::Msg::PairingResult(result)) = frame.msg else {
+                    panic!("{label}: a PairingResult stays one");
+                };
+                assert!(!result.peer_name.is_empty());
+            }
+            (Err(IpcError::Protocol { .. }), false) => {}
+            (Ok(_), false) => panic!("{label}: a broken ceremony id was accepted"),
+            (Err(error), true) => panic!("{label}: a valid ceremony id was refused: {error}"),
+            (Err(error), false) => {
+                panic!("{label}: refused for the wrong reason: {error}")
+            }
+        }
+    }
+}

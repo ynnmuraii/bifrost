@@ -23,6 +23,59 @@ use support::{
 };
 
 #[test]
+fn a_refused_claim_is_reported_as_failure_not_control_taken() {
+    for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+        let mut vm = view();
+        vm.look.language = lang;
+        let id = vm.begin_request(Request::Claim, Instant::now());
+        vm.apply(answer(
+            id,
+            Msg::OpResult(protocol::ipc::OpResult {
+                ok: false,
+                error_code: "CLAIM_REFUSED".to_owned(),
+            }),
+        ));
+        let outcome = vm.outcome.as_ref().expect("claim refusal is visible");
+        assert!(!outcome.ok);
+        assert_eq!(
+            outcome.text,
+            ui_text::text(lang, ui_text::Key::TakingControlDidNotWork)
+        );
+    }
+}
+
+#[test]
+fn claim_acknowledges_request_without_claiming_ownership() {
+    for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+        let mut vm = view();
+        vm.look.language = lang;
+        let mut follower = status_with("LOCAL");
+        follower.is_owner = false;
+        follower.owner_node_id = PEER_NODE.to_owned();
+        vm.apply(event(Msg::Status(follower.clone())));
+        let id = vm.begin_request(Request::Claim, Instant::now());
+        vm.apply(answer(
+            id,
+            Msg::OpResult(protocol::ipc::OpResult {
+                ok: true,
+                error_code: String::new(),
+            }),
+        ));
+        let outcome = vm.outcome.as_ref().expect("accepted request is visible");
+        assert!(outcome.ok);
+        assert_eq!(
+            outcome.text,
+            ui_text::text(lang, ui_text::Key::ControlRequestAccepted)
+        );
+        assert!(!vm.status.as_ref().unwrap().is_owner);
+        vm.apply(event(Msg::Status(follower)));
+        assert!(!vm.status.as_ref().unwrap().is_owner);
+        vm.apply(event(Msg::Status(status_with("LOCAL"))));
+        assert!(vm.status.as_ref().unwrap().is_owner);
+    }
+}
+
+#[test]
 fn audit_disconnect_forgets_route_but_retains_map_geometry() {
     let mut vm = view();
     vm.on_connected("test");
@@ -1386,6 +1439,8 @@ fn a_successful_pairing_promises_what_actually_happens() {
     vm.apply(event(Msg::PairingResult(protocol::ipc::PairingResult {
         outcome: protocol::ipc::PairingOutcome::Paired as i32,
         peer_name: pairing_prompt().peer_name,
+        ceremony_id: pairing_prompt().attempt_id,
+        ..Default::default()
     })));
     vm.apply(answer(
         id,
@@ -1521,6 +1576,28 @@ fn verdict(vm: &mut ViewModel, id: u64, error: Option<&str>) {
             error_code: error.unwrap_or_default().to_owned(),
         }),
     ));
+}
+
+#[test]
+fn layout_write_failures_have_actionable_localized_outcomes() {
+    for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+        for (code, key) in [
+            (
+                "PENDING_WRITE_FAILED",
+                ui_text::Key::PendingLayoutWriteFailed,
+            ),
+            ("LAYOUT_WRITE_FAILED", ui_text::Key::LayoutWriteFailed),
+        ] {
+            let mut vm = saving_view();
+            vm.look.language = lang;
+            drop_to_side(&mut vm, Side::Right);
+            let (id, _) = take_save(&mut vm);
+            verdict(&mut vm, id, Some(code));
+            let outcome = vm.outcome.as_ref().expect("failed save is visible");
+            assert!(!outcome.ok);
+            assert_eq!(outcome.text, ui_text::text(lang, key));
+        }
+    }
 }
 
 #[test]
@@ -1880,6 +1957,8 @@ fn a_pair_is_made_through_the_code_and_stays_on_screen_until_done() {
     vm.apply(event(Msg::PairingResult(protocol::ipc::PairingResult {
         outcome: protocol::ipc::PairingOutcome::Paired as i32,
         peer_name: pairing_prompt().peer_name,
+        ceremony_id: pairing_prompt().attempt_id,
+        ..Default::default()
     })));
     vm.apply(answer(
         id,
@@ -3432,4 +3511,17 @@ fn pairing_request_setting_uses_saved_config_until_core_status_arrives() {
     vm.on_disconnected("test".into());
     assert!(vm.config.accept_pairing_requests);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unresolved_pending_layout_is_explained_in_both_languages() {
+    for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+        let mut vm = view();
+        vm.look.language = lang;
+        let mut status = status_with("LOCAL");
+        status.last_error_code = "PENDING_LAYOUT_UNRESOLVED".to_owned();
+        vm.apply(event(Msg::Status(status)));
+        let expected = ui_text::text(lang, ui_text::Key::PendingLayoutUnresolved);
+        assert!(vm.limits().iter().any(|line| line.contains(expected)));
+    }
 }

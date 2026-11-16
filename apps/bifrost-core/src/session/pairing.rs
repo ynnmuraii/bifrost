@@ -448,6 +448,7 @@ impl Pairing {
                 // made the outcome durable (see the method's own comment).
                 let reply = ceremony.and_then(|ceremony| ceremony.reply);
                 Some(PublishedEvent::Finished {
+                    ceremony_id,
                     outcome,
                     window_closed,
                     address,
@@ -466,6 +467,10 @@ pub enum PublishedEvent {
     /// A ceremony ended: push the closed window (when it was this node's), report the
     /// outcome in the status line, and let the loop persist a fresh `TrustedPeer`.
     Finished {
+        /// The local ceremony this outcome belongs to: unique per connection, and the id the
+        /// same GUI saw in `PairingPrompt`/`PairingAnswer`. It is what `PairingResult`
+        /// carries back — never the window's shared network `attempt_id`.
+        ceremony_id: CeremonyId,
         /// How it ended.
         outcome: Outcome,
         /// The window that just closed, if this node opened it.

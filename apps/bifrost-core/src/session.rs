@@ -31,6 +31,7 @@ use crate::agent::Supervisor;
 use crate::command::PeerRef;
 use crate::ctl;
 use crate::ownership_store::OwnershipStore;
+use crate::persistence::{Completion, CompletionError};
 use crate::routing::{self, AgentSignal, Effect};
 use ipc::clock::{Clock, SuspendDetector, SystemClock};
 
@@ -42,6 +43,8 @@ pub(crate) mod hotkeys;
 mod pair_requests;
 /// The pairing window and its ceremonies (ALPN `pair/1` on the link listener).
 mod pairing;
+#[cfg(test)]
+mod test_support;
 mod transition_retry;
 pub(crate) mod update;
 
@@ -550,8 +553,8 @@ pub struct Session {
     peer_system_names: BTreeMap<NodeId, String>,
     backend: String,
     trust: identity::TrustStore,
-    /// Persists the ownership pair across restarts (`config.toml`).
-    ownership_store: OwnershipStore,
+    /// Serialized writer for the ownership pair and the layout revision (`config.toml`).
+    persistence: crate::persistence::Persistence,
     /// `[appearance]`: saved by `SetAppearance`, pushed live to the agent as `SetEffects`.
     appearance: config::AppearanceConfig,
     appearance_path: Option<std::path::PathBuf>,
@@ -567,8 +570,7 @@ pub struct Session {
     edgefx: crate::edgefx::Emitter,
     /// The layout document's revision discipline (KVM-072): CAS, floor, pending.
     layout_state: crate::layout::Layout,
-    /// Persists the layout pair into `[topology]`.
-    layout_store: crate::layout_store::LayoutStore,
+
     /// The document of the *applied* revision: what every send path publishes (KVM-072).
     ///
     /// One field, one source: `publish`, the link-up replication, the `TopologyRequest` reply
@@ -589,12 +591,18 @@ pub struct Session {
     /// so two concurrent requests from one node cannot take each other's verdict, and a verdict
     /// for a request whose connection already gave up is recognised as nobody's.
     layout_requests: HashMap<u64, LayoutRequest>,
+    pending_resolution_tx: mpsc::Sender<PendingResolution>,
+    pending_resolution_rx: mpsc::Receiver<PendingResolution>,
+    pending_generation: u64,
+    pending_removing: Option<([u8; 16], u64)>,
     /// The next `LayoutEdit.request_nonce`; 0 is reserved for "no request".
     next_layout_nonce: u64,
     /// Negotiated identities of currently established peer connections.
     layout_connections: HashMap<NodeId, [u8; 16]>,
     /// Set by `quit` on the control channel.
     stopping: bool,
+    /// Startup policy is evaluated once, after the first authoritative agent capabilities.
+    startup_policy_applied: bool,
     /// The agent reported `AgentLost` for the current crash and is being restarted.
     agent_restart_due: Option<Instant>,
     /// Recent losses and the circuit they open, measured in wall-clock time.
@@ -759,7 +767,7 @@ impl Session {
         pointer_gain: f64,
         edge_hysteresis_px: f64,
         ownership_store: OwnershipStore,
-        layout_store: crate::layout_store::LayoutStore,
+        mut layout_store: crate::layout_store::LayoutStore,
         clipboard: Option<crate::clipboard::Clipboard>,
         clipboard_events: mpsc::Receiver<crate::clipboard::Inbound>,
         clipboard_settings: crate::clipboard::Settings,
@@ -774,9 +782,29 @@ impl Session {
         dev_capture_injected: bool,
         pairing_gate: transport::PairingGate,
     ) -> Self {
-        let layout_state = layout_store.restored();
+        let mut layout_state = layout_store.restored();
+        // Before any GUI/ctl consumer reads the slot: the persisted edit keeps the base it was
+        // written against, so a stale edit cannot pass a CAS with the current revision.
+        let pending_restore = layout_store.restore_pending(&mut layout_state);
+        if pending_restore != crate::layout_store::PendingRestore::Empty {
+            tracing::info!(
+                ?pending_restore,
+                "the persisted pending layout edit was examined at startup"
+            );
+        }
+        let pending_unresolved = matches!(
+            pending_restore,
+            crate::layout_store::PendingRestore::Legacy
+                | crate::layout_store::PendingRestore::Corrupt
+        );
+        let persistence = crate::persistence::Persistence::start(
+            ownership_store,
+            layout_store,
+            pending_unresolved,
+        );
         let (gui_requests_tx, gui_requests) = mpsc::channel(64);
         let (pairing_events_tx, pairing_events) = mpsc::channel(16);
+        let (pending_resolution_tx, pending_resolution_rx) = mpsc::channel(2);
         let gui_events = gui_server.publisher();
         let clock = SystemClock::new();
         let suspend = SuspendDetector::new(
@@ -799,7 +827,7 @@ impl Session {
             node_id,
             backend,
             trust,
-            ownership_store,
+            persistence,
             appearance: config::AppearanceConfig::default(),
             appearance_path: None,
             hotkeys: config::HotkeyBindings::default(),
@@ -812,14 +840,18 @@ impl Session {
             hotkey_queue: std::collections::VecDeque::new(),
             edgefx: crate::edgefx::Emitter::new(true),
             layout_state,
-            layout_store,
             applied_wire: None,
             layout_editing_disabled: None,
             last_layout_error: None,
             layout_requests: HashMap::new(),
+            pending_resolution_tx,
+            pending_resolution_rx,
+            pending_generation: 0,
+            pending_removing: None,
             next_layout_nonce: 0,
             layout_connections: HashMap::new(),
             stopping: false,
+            startup_policy_applied: false,
             updates: update::Updates::default(),
             agent_restart_due: None,
             agent_restart_circuit: RestartWatch::new(),
@@ -1054,7 +1086,7 @@ impl Session {
             Handled::Reply(_) => {
                 tracing::info!("layout display ids rewritten to the stable ids")
             }
-            Handled::Deferred(_) => {}
+            Handled::Deferred(_) | Handled::Durable(_) => {}
         }
     }
 
@@ -1087,7 +1119,7 @@ impl Session {
                 tracing::warn!(%code, %detail, "the default layout was refused")
             }
             Handled::Reply(_) => tracing::info!("layout follows the peers: default applied"),
-            Handled::Deferred(_) => {}
+            Handled::Deferred(_) | Handled::Durable(_) => {}
         }
     }
 
@@ -1208,8 +1240,6 @@ impl Session {
 
     /// Runs until `quit`, a signal, or a fatal link error.
     pub async fn run(&mut self) -> anyhow::Result<()> {
-        let outputs = self.router.on_start(self.now_ms());
-        self.apply(outputs).await;
         tracing::info!(
             node = crate::command::node_id_hex(&self.node_id).as_str(),
             owner = self.router.is_owner(),
@@ -1226,6 +1256,10 @@ impl Session {
             self.service_pair_requests();
             if self.stopping {
                 self.shutdown_agent().await;
+                // Drain what the session decided to persist before it stops serving.
+                if let Err(error) = self.persistence.shutdown() {
+                    tracing::warn!(%error, "the final persistence write failed");
+                }
                 return Ok(());
             }
 
@@ -1249,6 +1283,7 @@ impl Session {
                         Step::Gui
                     },
                     event = self.pairing_events.recv() => Step::Pairing(event),
+                    resolution = self.pending_resolution_rx.recv() => Step::PendingResolution(resolution),
                     () = tokio::time::sleep_until(deadline) => Step::Tick,
                 }
             };
@@ -1295,6 +1330,21 @@ impl Session {
                 Step::Pairing(Some(event)) => self.on_pairing_event(event).await,
                 Step::Pairing(None) => {
                     tracing::warn!("the pairing channel stopped");
+                }
+                Step::PendingResolution(Some(resolution)) => {
+                    if self.pending_removing == Some((resolution.edit_id, resolution.generation)) {
+                        self.pending_removing = None;
+                    }
+                    if resolution.result.is_ok()
+                        && self.pending_generation == resolution.generation
+                        && self.layout_state.pending_id() == Some(resolution.edit_id)
+                    {
+                        self.layout_state.take_pending();
+                    }
+                    let _ = resolution.reply.send(resolution.result);
+                }
+                Step::PendingResolution(None) => {
+                    tracing::warn!("the pending resolution channel stopped")
                 }
                 Step::Clipboard(Some(event)) => self.on_clipboard(event).await,
                 Step::Clipboard(None) => {
@@ -1687,7 +1737,10 @@ impl Session {
         }
         // Ownership is a persisted counter, not only FSM state: a restart that forgot the
         // pair would claim serial 1 again and look stale to the survivor (`ownership_store`).
-        self.ownership_store.observe(self.router.ownership());
+        self.persistence.observe_ownership(self.router.ownership());
+        if let Some(error) = self.persistence.take_error() {
+            tracing::warn!(%error, "cannot persist the ownership pair; the next change will retry");
+        }
     }
 
     /// Arms (or re-arms) the agent's own lease deadline.
@@ -1869,17 +1922,12 @@ impl Session {
                         self.last_layout_error = None;
                         let layout = parsed.expect("accepted topology was converted");
                         self.install_applied_layout(layout, pair, source);
-                        // The coordinator asked for it (rejoin) or published it; either way the
-                        // answer is the confirmation `docs/05-protocol.md` names.
-                        self.send_layout_to(
+                        after_layout_ack(
+                            Arc::clone(&self.manager),
+                            self.persistence.wait_layout(&self.layout_state),
                             from,
-                            transport::convert::LayoutMessage::TopologyApplied {
-                                revision: pair.revision,
-                                // A document push, not a request: nothing to correlate.
-                                request_nonce: 0,
-                            },
-                        )
-                        .await;
+                            pair.revision,
+                        );
                         if self.router.ownership().is_owner() {
                             // The coordinator takes the winning revision and republishes it
                             // under itself as `max_seen + 1`, keeping its own edit aside.
@@ -1887,14 +1935,12 @@ impl Session {
                         }
                     }
                     crate::layout::TopologyOutcome::NotNewer(current) => {
-                        self.send_layout_to(
+                        after_layout_ack(
+                            Arc::clone(&self.manager),
+                            self.persistence.wait_layout(&self.layout_state),
                             from,
-                            transport::convert::LayoutMessage::TopologyApplied {
-                                revision: current.revision,
-                                request_nonce: 0,
-                            },
-                        )
-                        .await;
+                            current.revision,
+                        );
                     }
                     crate::layout::TopologyOutcome::Invalid(detail) => {
                         self.send_layout_error(
@@ -1967,15 +2013,16 @@ impl Session {
                         self.last_layout_error = None;
                         let layout = candidate.expect("applied layout was parsed");
                         let document = self.install_applied_layout(layout, pair, source);
-                        self.send_layout_to(
-                            from,
-                            transport::convert::LayoutMessage::TopologyApplied {
-                                revision: pair.revision,
-                                request_nonce: edit.request_nonce,
-                            },
-                        )
-                        .await;
-                        self.publish_layout(document).await;
+                        let completion = self.persistence.wait_layout(&self.layout_state);
+                        let _ = after_layout_publication(
+                            Arc::clone(&self.manager),
+                            completion,
+                            None,
+                            self.persistence.layout_is_current(&self.layout_state),
+                            document,
+                            Some((from, edit.request_nonce)),
+                            ctl::Response::Status(format!("applied revision={}", pair.revision)),
+                        );
                     }
                     crate::layout::EditOutcome::Conflict(current) => {
                         tracing::warn!(
@@ -2106,7 +2153,11 @@ impl Session {
             .author
             .map_or_else(String::new, |id| identity::fingerprint(&id));
         self.layout = layout;
-        self.layout_store.observe(&self.layout_state, &self.layout);
+        self.persistence
+            .observe_layout(&self.layout_state, &self.layout);
+        if let Some(error) = self.persistence.take_error() {
+            tracing::warn!(%error, "cannot persist the layout revision; the next change will retry");
+        }
         self.router.set_topology_revision(pair.revision);
         self.rebuild_topology();
 
@@ -2266,6 +2317,7 @@ impl Session {
             nonce,
             LayoutRequest {
                 layout_toml,
+                pending_generation: self.pending_generation,
                 expected,
                 verdict,
                 at_ms: self.now_ms(),
@@ -2276,23 +2328,56 @@ impl Session {
 
     /// Puts an edit in the pending slot, and the same document in `layout.pending.toml`.
     ///
-    /// One fact, two places: an edit is written when it enters the slot and the file is removed
-    /// when the slot clears (see [`Self::release_layout_pending`]), so «a
-    /// `layout.pending.toml` is here» always means «this node holds an edit the coordinator has
-    /// not applied».
+    /// The slot and sidecar become the same fact once the returned completion succeeds.
+    /// Callers must defer any reply promising a saved edit until then.
     ///
     /// `base` is the pair the editor wrote the document against (audit F1): the slot keeps it
     /// for the later `layout apply`, which re-sends the edit through the coordinator's CAS.
-    fn hold_layout_pending(&mut self, base: crate::layout::Pair, layout_toml: &str) {
+    fn hold_layout_pending(
+        &mut self,
+        base: crate::layout::Pair,
+        layout_toml: &str,
+    ) -> oneshot::Receiver<Completion> {
+        self.pending_generation = self.pending_generation.wrapping_add(1);
         self.layout_state.hold_pending(base, layout_toml.to_owned());
-        self.layout_store.write_pending(layout_toml);
+        self.persistence.write_pending(base, layout_toml)
     }
 
-    /// Empties the pending slot and removes `layout.pending.toml`; `true` when there was one.
-    fn release_layout_pending(&mut self) -> bool {
-        let dropped = self.layout_state.take_pending().is_some();
-        self.layout_store.clear_pending();
-        dropped
+    /// Removes the sidecar first; the loop clears the same in-memory edit on success.
+    fn release_layout_pending(&mut self) -> Option<oneshot::Receiver<Completion>> {
+        let edit_id = self.layout_state.pending_id()?;
+        if self.pending_removing == Some((edit_id, self.pending_generation)) {
+            return None;
+        }
+        self.pending_removing = Some((edit_id, self.pending_generation));
+        let completion = self.persistence.clear_pending();
+        Some(self.resolve_pending(edit_id, completion))
+    }
+
+    fn resolve_pending(
+        &self,
+        edit_id: [u8; 16],
+        completion: oneshot::Receiver<Completion>,
+    ) -> oneshot::Receiver<Completion> {
+        let (reply, receiver) = oneshot::channel();
+        let sender = self.pending_resolution_tx.clone();
+        let generation = self.pending_generation;
+        tokio::spawn(async move {
+            let result = completion.await.unwrap_or_else(|_| {
+                Err(CompletionError::Io(
+                    "the persistence worker stopped".to_owned(),
+                ))
+            });
+            let _ = sender
+                .send(PendingResolution {
+                    edit_id,
+                    generation,
+                    result,
+                    reply,
+                })
+                .await;
+        });
+        receiver
     }
 
     /// Hands the coordinator's verdict to the connection that asked, if it is still there.
@@ -2318,9 +2403,22 @@ impl Session {
             );
             return;
         };
-        if applied && self.layout_state.pending() == Some(request.layout_toml.as_str()) {
-            // The edit is the document now: the slot has nothing left to keep.
-            self.release_layout_pending();
+        if applied
+            && self.pending_generation == request.pending_generation
+            && self.layout_state.pending() == Some(request.layout_toml.as_str())
+        {
+            if let Some(completion) = self.release_layout_pending() {
+                tokio::spawn(async move {
+                    let response = pending_response(completion, verdict).await;
+                    let _ = request.verdict.send(response);
+                });
+            } else {
+                let _ = request.verdict.send(ctl::Response::Error {
+                    code: "PENDING_WRITE_FAILED".to_owned(),
+                    detail: "the pending edit is already being removed".to_owned(),
+                });
+            }
+            return;
         }
         if request.verdict.send(verdict).is_err() {
             tracing::debug!(
@@ -2415,14 +2513,29 @@ impl Session {
                 candidate = Some(checker(text)?);
                 Ok(())
             });
+        if let crate::layout::EditOutcome::Applied(pair) = outcome {
+            let layout = candidate.expect("applied pending layout was parsed");
+            let document = self.install_applied_layout(layout, pair, source);
+            let layout_completion = self.persistence.wait_layout(&self.layout_state);
+            let edit_id = self
+                .layout_state
+                .pending_id()
+                .expect("the applied edit was pending");
+            self.pending_removing = Some((edit_id, self.pending_generation));
+            let completion = self.persistence.clear_applied_pending(&self.layout_state);
+            let completion = self.resolve_pending(edit_id, completion);
+            return after_layout_publication(
+                Arc::clone(&self.manager),
+                layout_completion,
+                Some(completion),
+                self.persistence.layout_is_current(&self.layout_state),
+                document,
+                None,
+                ctl::Response::Status(format!("applied revision={}", pair.revision)),
+            );
+        }
         Handled::Reply(match outcome {
-            crate::layout::EditOutcome::Applied(pair) => {
-                self.release_layout_pending();
-                let layout = candidate.expect("applied pending layout was parsed");
-                let document = self.install_applied_layout(layout, pair, source);
-                self.publish_layout(document).await;
-                ctl::Response::Status(format!("applied revision={}", pair.revision))
-            }
+            crate::layout::EditOutcome::Applied(_) => unreachable!(),
             crate::layout::EditOutcome::Conflict(current) => {
                 tracing::warn!(
                     expected_revision = edit.expected.revision,
@@ -2524,11 +2637,14 @@ impl Session {
     ) -> Handled {
         let is_coordinator = self.router.ownership().is_owner();
         if let Some(reason) = self.layout_editing_disabled.clone() {
-            self.hold_layout_pending(expected, &document_text);
-            return Handled::Reply(ctl::Response::Error {
-                code: "NO_COORDINATOR".to_owned(),
-                detail: format!("{reason}; the edit is kept as pending"),
-            });
+            let completion = self.hold_layout_pending(expected, &document_text);
+            return after_pending(
+                completion,
+                ctl::Response::Error {
+                    code: "NO_COORDINATOR".to_owned(),
+                    detail: format!("{reason}; the edit is kept as pending"),
+                },
+            );
         }
         if !is_coordinator {
             let document_text = match parse_layout_toml(&document_text).and_then(|mut layout| {
@@ -2547,7 +2663,7 @@ impl Session {
             // comes back; only a partition keeps it pending (`docs/05-protocol.md`).
             let applied = self.layout_state.applied();
             let Some(owner) = self.router.ownership().owner().copied() else {
-                self.hold_layout_pending(expected, &document_text);
+                let completion = self.hold_layout_pending(expected, &document_text);
                 tracing::warn!(
                     expected_revision = expected.revision,
                     expected_author = ?expected.author.map(|id| identity::fingerprint(&id)),
@@ -2555,14 +2671,17 @@ impl Session {
                     applied_author = ?applied.author.map(|id| identity::fingerprint(&id)),
                     "layout edit refused"
                 );
-                return Handled::Reply(ctl::Response::Error {
-                    code: "NO_COORDINATOR".to_owned(),
-                    detail: "no owner is known; the edit is kept as pending".to_owned(),
-                });
+                return after_pending(
+                    completion,
+                    ctl::Response::Error {
+                        code: "NO_COORDINATOR".to_owned(),
+                        detail: "no owner is known; the edit is kept as pending".to_owned(),
+                    },
+                );
             };
             // The edit occupies the pending slot until the verdict says it was applied, so a
             // refusal or a lost answer leaves the edit — slot and file — for the user's reload.
-            self.hold_layout_pending(expected, &document_text);
+            let completion = self.hold_layout_pending(expected, &document_text);
             tracing::info!(
                 owner = %owner,
                 expected_revision = expected.revision,
@@ -2582,15 +2701,13 @@ impl Session {
                     layout_toml: document_text.clone().into_bytes(),
                     request_nonce: nonce,
                 });
-            if !self.send_layout_to(owner, message).await {
-                self.layout_requests.remove(&nonce);
-                return Handled::Reply(ctl::Response::Error {
-                    code: "NO_COORDINATOR".to_owned(),
-                    detail: "the coordinator is unreachable; the edit is kept as pending"
-                        .to_owned(),
-                });
-            }
-            return Handled::Deferred(verdict);
+            return after_pending_forward(
+                Arc::clone(&self.manager),
+                owner,
+                message,
+                completion,
+                verdict,
+            );
         }
         let edit = crate::layout::Edit {
             expected,
@@ -2605,13 +2722,22 @@ impl Session {
                 candidate = Some(checker(text)?);
                 Ok(())
             });
+        if let crate::layout::EditOutcome::Applied(pair) = outcome {
+            let layout = candidate.expect("applied layout was parsed");
+            let document = self.install_applied_layout(layout, pair, source);
+            let completion = self.persistence.wait_layout(&self.layout_state);
+            return after_layout_publication(
+                Arc::clone(&self.manager),
+                completion,
+                None,
+                self.persistence.layout_is_current(&self.layout_state),
+                document,
+                None,
+                ctl::Response::Status(format!("applied revision={}", pair.revision)),
+            );
+        }
         Handled::Reply(match outcome {
-            crate::layout::EditOutcome::Applied(pair) => {
-                let layout = candidate.expect("applied layout was parsed");
-                let document = self.install_applied_layout(layout, pair, source);
-                self.publish_layout(document).await;
-                ctl::Response::Status(format!("applied revision={}", pair.revision))
-            }
+            crate::layout::EditOutcome::Applied(_) => unreachable!(),
             crate::layout::EditOutcome::Conflict(current) => {
                 tracing::warn!(
                     expected_revision = edit.expected.revision,
@@ -3463,6 +3589,11 @@ impl Session {
             AgentSignal::Fsm(event) => {
                 if accept_agent_ready(&event, &mut self.refusal, &mut self.agent_degraded_reason) {
                     self.agent.mark_ready();
+                    if !self.startup_policy_applied {
+                        self.startup_policy_applied = true;
+                        let outputs = self.router.on_start(self.now_ms());
+                        self.apply(outputs).await;
+                    }
                     self.agent_lost_reported = false;
                     self.agent_restart_due = None;
                     // A new session starts with a clean slate; the previous crash's
@@ -4348,6 +4479,17 @@ impl Session {
                     tracing::warn!(%error, "cannot answer a control request");
                 }
             }
+            Handled::Durable(verdict) => {
+                tokio::spawn(async move {
+                    let response = verdict.await.unwrap_or_else(|_| ctl::Response::Error {
+                        code: "PENDING_WRITE_FAILED".to_owned(),
+                        detail: "the persistence response was lost".to_owned(),
+                    });
+                    if let Err(error) = ctl::write_line(&mut stream, &response.render()).await {
+                        tracing::warn!(%error, "cannot answer a durable control request");
+                    }
+                });
+            }
             Handled::Deferred(verdict) => {
                 let clipboard_send = line.trim_start().starts_with("clipboard-send ");
                 let timeout = deferred_control_timeout(&line);
@@ -4368,8 +4510,9 @@ impl Session {
                         // both mean there is no verdict to report.
                         Ok(Err(_)) | Err(_) => ctl::Response::Error {
                             code: "PENDING_VERDICT".to_owned(),
-                            detail: "the coordinator has not answered; the edit is kept as pending"
-                                .to_owned(),
+                            detail:
+                                "the coordinator verdict or its durable cleanup has not completed"
+                                    .to_owned(),
                         }
                         .render(),
                     };
@@ -4536,13 +4679,15 @@ impl Session {
                 Handled::Deferred(verdict_of(wait))
             }
             ctl::Request::LayoutDiscard => {
-                let dropped = self.release_layout_pending();
-                tracing::info!(dropped, "pending layout edit discarded");
-                ctl::Response::Status(format!(
-                    "pending={}",
-                    if dropped { "discarded" } else { "none" }
-                ))
-                .into()
+                if let Some(completion) = self.release_layout_pending() {
+                    tracing::info!("pending layout edit discarded");
+                    after_pending(
+                        completion,
+                        ctl::Response::Status("pending=discarded".to_owned()),
+                    )
+                } else {
+                    ctl::Response::Status("pending=none".to_owned()).into()
+                }
             }
         }
     }
@@ -4991,6 +5136,13 @@ fn refusal_detail(code: protocol::wire::ErrorCode, layout_revision: u64) -> Stri
     )
 }
 
+struct PendingResolution {
+    edit_id: [u8; 16],
+    generation: u64,
+    result: Completion,
+    reply: oneshot::Sender<Completion>,
+}
+
 /// What one turn of the loop produced.
 enum Step {
     Link(Option<LinkEvent>),
@@ -5004,6 +5156,7 @@ enum Step {
     Pairing(Option<pairing::Event>),
     /// One event from the clipboard runtime: a bound channel, a message, or a lost channel.
     Clipboard(Option<crate::clipboard::Inbound>),
+    PendingResolution(Option<PendingResolution>),
     Tick,
 }
 
@@ -5058,6 +5211,185 @@ fn prompt_response(prompt: &pairing::Prompt) -> ctl::Response {
     ))
 }
 
+fn after_layout_ack(
+    manager: Arc<LinkManager>,
+    completion: oneshot::Receiver<Completion>,
+    peer: NodeId,
+    revision: u64,
+) {
+    tokio::spawn(async move {
+        if matches!(completion.await, Ok(Ok(()))) {
+            if let Some(handle) = manager.handle(&peer).await {
+                let _ = handle
+                    .send_layout(transport::convert::LayoutMessage::TopologyApplied {
+                        revision,
+                        request_nonce: 0,
+                    })
+                    .await;
+            }
+        }
+    });
+}
+
+fn after_layout_publication(
+    manager: Arc<LinkManager>,
+    completion: oneshot::Receiver<Completion>,
+    pending: Option<oneshot::Receiver<Completion>>,
+    current: impl Fn() -> bool + Send + 'static,
+    document: protocol::wire::Topology,
+    peer_reply: Option<(NodeId, u64)>,
+    response: ctl::Response,
+) -> Handled {
+    let (send, receive) = oneshot::channel();
+    tokio::spawn(async move {
+        let outcome = match completion.await {
+            Ok(Ok(())) => {
+                if let Some(pending) = pending {
+                    match pending.await {
+                        Ok(Ok(())) | Ok(Err(CompletionError::Superseded)) => {}
+                        Ok(Err(CompletionError::Io(detail))) => {
+                            let _ = send.send(ctl::Response::Error {
+                                code: "PENDING_WRITE_FAILED".to_owned(),
+                                detail,
+                            });
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = send.send(ctl::Response::Error {
+                                code: "PENDING_WRITE_FAILED".to_owned(),
+                                detail: "the persistence worker stopped".to_owned(),
+                            });
+                            return;
+                        }
+                    }
+                }
+                if let Some((peer, request_nonce)) = peer_reply {
+                    if let Some(handle) = manager.handle(&peer).await {
+                        let _ = handle
+                            .send_layout(transport::convert::LayoutMessage::TopologyApplied {
+                                revision: document.revision,
+                                request_nonce,
+                            })
+                            .await;
+                    }
+                }
+                if current() && crate::topology::validate_wire(&document).is_ok() {
+                    for peer in manager.members().await {
+                        if !current() {
+                            break;
+                        }
+                        if let Some(handle) = manager.handle(&peer).await {
+                            if !current() {
+                                break;
+                            }
+                            let _ = handle
+                                .send_layout(transport::convert::LayoutMessage::Topology(
+                                    document.clone(),
+                                ))
+                                .await;
+                        }
+                    }
+                }
+                response
+            }
+            Ok(Err(CompletionError::Superseded)) => {
+                if let Some((peer, request_nonce)) = peer_reply {
+                    if let Some(handle) = manager.handle(&peer).await {
+                        let _ = handle
+                            .send_layout(transport::convert::LayoutMessage::Error {
+                                code: protocol::wire::ErrorCode::LayoutConflict,
+                                request_nonce,
+                                layout_revision: 0,
+                            })
+                            .await;
+                    }
+                }
+                ctl::Response::Error {
+                    code: "LAYOUT_CONFLICT".to_owned(),
+                    detail: "the layout edit was superseded".to_owned(),
+                }
+            }
+            Ok(Err(CompletionError::Io(detail))) => ctl::Response::Error {
+                code: "LAYOUT_WRITE_FAILED".to_owned(),
+                detail,
+            },
+            Err(_) => ctl::Response::Error {
+                code: "LAYOUT_WRITE_FAILED".to_owned(),
+                detail: "the persistence worker stopped".to_owned(),
+            },
+        };
+        let _ = send.send(outcome);
+    });
+    Handled::Durable(receive)
+}
+
+fn after_pending(completion: oneshot::Receiver<Completion>, response: ctl::Response) -> Handled {
+    let (send, receive) = oneshot::channel();
+    tokio::spawn(async move {
+        let _ = send.send(pending_response(completion, response).await);
+    });
+    Handled::Durable(receive)
+}
+
+async fn pending_response(
+    completion: oneshot::Receiver<Completion>,
+    response: ctl::Response,
+) -> ctl::Response {
+    match completion.await {
+        Ok(Ok(())) => response,
+        Ok(Err(CompletionError::Superseded)) => ctl::Response::Error {
+            code: "LAYOUT_CONFLICT".to_owned(),
+            detail: "the pending layout operation was superseded".to_owned(),
+        },
+        Ok(Err(CompletionError::Io(detail))) => ctl::Response::Error {
+            code: "PENDING_WRITE_FAILED".to_owned(),
+            detail,
+        },
+        Err(_) => ctl::Response::Error {
+            code: "PENDING_WRITE_FAILED".to_owned(),
+            detail: "the persistence worker stopped".to_owned(),
+        },
+    }
+}
+
+fn after_pending_forward(
+    manager: Arc<LinkManager>,
+    owner: NodeId,
+    message: transport::convert::LayoutMessage,
+    completion: oneshot::Receiver<Completion>,
+    verdict: oneshot::Receiver<ctl::Response>,
+) -> Handled {
+    let (send, receive) = oneshot::channel();
+    tokio::spawn(async move {
+        let saved = pending_response(completion, ctl::Response::Status(String::new())).await;
+        if let ctl::Response::Error { .. } = saved {
+            let _ = send.send(saved);
+            return;
+        }
+        let sent = match manager.handle(&owner).await {
+            Some(handle) => handle.send_layout(message).await.is_ok(),
+            None => false,
+        };
+        let result = if !sent {
+            ctl::Response::Error {
+                code: "NO_COORDINATOR".to_owned(),
+                detail: "the coordinator is unreachable; the edit is kept as pending".to_owned(),
+            }
+        } else {
+            match tokio::time::timeout(Duration::from_secs(2), verdict).await {
+                Ok(Ok(response)) => response,
+                _ => ctl::Response::Error {
+                    code: "PENDING_VERDICT".to_owned(),
+                    detail: "the coordinator verdict or its durable cleanup has not completed"
+                        .to_owned(),
+                },
+            }
+        };
+        let _ = send.send(result);
+    });
+    Handled::Durable(receive)
+}
+
 /// A `layout edit`/`layout apply` on a follower is not answered by the node that read the
 /// line: only the coordinator's CAS knows the verdict, so the connection is handed the pair of
 /// [`oneshot::Receiver`] and the timeout instead of an invented answer.
@@ -5066,6 +5398,8 @@ enum Handled {
     Reply(ctl::Response),
     /// The coordinator was asked; the verdict is on its way.
     Deferred(oneshot::Receiver<ctl::Response>),
+    /// The sidecar must finish before the reply can claim it is durable.
+    Durable(oneshot::Receiver<ctl::Response>),
 }
 
 impl From<ctl::Response> for Handled {
@@ -5081,6 +5415,7 @@ struct LayoutRequest {
     /// An applied verdict releases the pending slot only when the slot still holds *this*
     /// document: a newer edit that arrived while the request was in flight is not thrown away.
     layout_toml: String,
+    pending_generation: u64,
     /// The applied pair the editor based the document on.
     expected: crate::layout::Pair,
     /// Where the connection that asked is waiting.
@@ -5244,7 +5579,7 @@ mod remote_seed_tests {
 /// The document is the `[topology]` shape, so it parses as the same struct the configuration
 /// uses. An otherwise empty document is meaningful only when it explicitly forgets
 /// members: removing the last peer must work before any display has been reported.
-fn parse_layout_toml(layout_toml: &str) -> Result<config::TopologyConfig, String> {
+pub(crate) fn parse_layout_toml(layout_toml: &str) -> Result<config::TopologyConfig, String> {
     let parsed: config::TopologyConfig =
         toml::from_str(layout_toml).map_err(|error| format!("layout_toml: {error}"))?;
     if parsed
@@ -5269,6 +5604,7 @@ mod layout_request_tests {
         (
             LayoutRequest {
                 layout_toml: "links = []".to_owned(),
+                pending_generation: 0,
                 expected: crate::layout::Pair::NONE,
                 verdict,
                 at_ms,
@@ -5812,5 +6148,340 @@ fn request_result(result: protocol::ipc::OpResult) -> ctl::Response {
             code: result.error_code,
             detail: String::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod persistence_completion_tests {
+    use super::*;
+    use std::time::Duration;
+    use transport::{convert::Inbound, LinkEvent};
+
+    fn document(id: &str) -> String {
+        format!("[[displays]]\nnode = \"self\"\nid = \"{id}\"\nlogical = [0.0, 0.0, 1920.0, 1080.0]\nprimary = true\n")
+    }
+
+    fn deferred(handled: Handled) -> oneshot::Receiver<ctl::Response> {
+        match handled {
+            Handled::Durable(reply) => reply,
+            _ => panic!("a layout write must defer its response"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inflight_edit_succeeds_without_publishing_over_a_newer_edit() {
+        let mut owner = test_support::build_live_coordinator("layout-owner").await;
+        let mut peer = test_support::build_live("layout-peer").await;
+        let owner_id = owner.identity.node_id();
+        let peer_id = peer.identity.node_id();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let owner_addr = owner.manager.rebind_listener(any).await.unwrap();
+        let peer_addr = peer.manager.rebind_listener(any).await.unwrap();
+        let owner_record =
+            identity::TrustedPeer::paired(owner_id, "owner", Some(owner_addr.to_string()), 0);
+        let peer_record =
+            identity::TrustedPeer::paired(peer_id, "peer", Some(peer_addr.to_string()), 0);
+        peer.session.trust.trust(owner_record.clone());
+        owner.session.trust.trust(peer_record.clone());
+        peer.manager.add_peer(owner_record).await.unwrap();
+        owner.manager.add_peer(peer_record).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if owner.manager.handle(&peer_id).await.is_some()
+                    && peer.manager.handle(&owner_id).await.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("authenticated loopback link");
+
+        let config_path = owner.session.paths.config_file();
+        let held = config::FileLock::acquire(&config_path).expect("foreign writer");
+        let started = owner.session.persistence.watch_layout_start();
+        let initial = owner.session.layout_state.applied();
+        let mut first = deferred(
+            owner
+                .session
+                .layout_edit_document(document("first"), initial, LayoutSource::AUTO)
+                .await,
+        );
+        let first_pair = owner.session.layout_state.applied();
+        started
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first edit entered persistence");
+        let mut second = deferred(
+            owner
+                .session
+                .layout_edit_document(document("second"), first_pair, LayoutSource::AUTO)
+                .await,
+        );
+        let second_pair = owner.session.layout_state.applied();
+        assert!(
+            first.try_recv().is_err(),
+            "first response must wait for disk"
+        );
+        assert!(
+            second.try_recv().is_err(),
+            "second response must wait for disk"
+        );
+        drop(held);
+
+        let first_response = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .unwrap()
+            .unwrap();
+        let second_response = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&first_response, ctl::Response::Status(status) if status == &format!("applied revision={}", first_pair.revision)),
+            "{first_response:?}"
+        );
+        assert!(
+            matches!(&second_response, ctl::Response::Status(status) if status == &format!("applied revision={}", second_pair.revision)),
+            "{second_response:?}"
+        );
+        let published = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(LinkEvent::Message {
+                    message: Inbound::Layout(transport::convert::LayoutMessage::Topology(topology)),
+                    ..
+                }) = peer.session.link_events.recv().await
+                {
+                    break topology;
+                }
+            }
+        })
+        .await
+        .expect("latest topology published");
+        assert_eq!(
+            published.revision, second_pair.revision,
+            "stale in-flight edit must not be published"
+        );
+        let disk = config::Config::load(&config_path).expect("durable latest topology");
+        assert_eq!(disk.topology.revision, second_pair.revision);
+        let connection_id = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(LinkEvent::Up {
+                    peer,
+                    connection_id,
+                    ..
+                }) = owner.session.link_events.recv().await
+                {
+                    if peer == peer_id {
+                        break connection_id;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("authenticated connection event");
+        owner
+            .session
+            .layout_connections
+            .insert(peer_id, connection_id);
+        let held = config::FileLock::acquire(&config_path).expect("foreign writer");
+        let started = owner.session.persistence.watch_layout_start();
+        let remote_edit = protocol::wire::LayoutEdit {
+            expected_revision: second_pair.revision,
+            expected_author: second_pair.author.unwrap().as_bytes().to_vec(),
+            author_node_id: peer_id.as_bytes().to_vec(),
+            layout_toml: document("remote").into_bytes(),
+            request_nonce: 73,
+        };
+        owner
+            .session
+            .on_layout(
+                peer_id,
+                transport::convert::LayoutMessage::LayoutEdit(remote_edit),
+            )
+            .await;
+        let remote_pair = owner.session.layout_state.applied();
+        started
+            .recv_timeout(Duration::from_secs(2))
+            .expect("remote edit entered persistence");
+        let latest = deferred(
+            owner
+                .session
+                .layout_edit_document(document("latest"), remote_pair, LayoutSource::AUTO)
+                .await,
+        );
+        let latest_pair = owner.session.layout_state.applied();
+        drop(held);
+        let latest_response = tokio::time::timeout(Duration::from_secs(10), latest)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&latest_response, ctl::Response::Status(status) if status == &format!("applied revision={}", latest_pair.revision)),
+            "{latest_response:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut acknowledged, mut published) = (false, false);
+            while !acknowledged || !published {
+                match peer.session.link_events.recv().await {
+                    Some(LinkEvent::Message {
+                        message:
+                            Inbound::Layout(transport::convert::LayoutMessage::TopologyApplied {
+                                revision,
+                                request_nonce,
+                            }),
+                        ..
+                    }) => {
+                        assert_eq!((revision, request_nonce), (remote_pair.revision, 73));
+                        acknowledged = true;
+                    }
+                    Some(LinkEvent::Message {
+                        message:
+                            Inbound::Layout(transport::convert::LayoutMessage::Topology(topology)),
+                        ..
+                    }) => {
+                        assert_eq!(
+                            topology.revision, latest_pair.revision,
+                            "superseded document must not be published"
+                        );
+                        published = true;
+                    }
+                    Some(_) => {}
+                    None => panic!("link events closed"),
+                }
+            }
+        })
+        .await
+        .expect("correlated remote acknowledgement and latest topology");
+        assert_eq!(
+            config::Config::load(&config_path)
+                .unwrap()
+                .topology
+                .revision,
+            latest_pair.revision
+        );
+        owner.close().await;
+        peer.close().await;
+    }
+}
+
+#[cfg(test)]
+mod startup_ready_tests {
+    use super::*;
+
+    fn ready(capture: bool) -> protocol::ipc::AgentFrame {
+        let capabilities = if capture {
+            vec!["CAPTURE".to_owned(), "EMERGENCY_HOTKEY".to_owned()]
+        } else {
+            Vec::new()
+        };
+        protocol::ipc::AgentFrame {
+            seq: 1,
+            msg: Some(Msg::Ready(protocol::ipc::AgentReady {
+                capabilities,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn startup_router(node: NodeId, enabled: bool) -> crate::ids::Router {
+        fr::FocusRouter::new(
+            node,
+            fr::Timing::default(),
+            crate::ids::RandomIds::new().expect("system entropy"),
+            fr::Capabilities::default(),
+        )
+        .with_claim_on_startup(enabled)
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_first_ready_and_never_reclaims_on_restart() {
+        let mut fixture = test_support::build("startup-ready").await;
+        fixture.session.router = startup_router(fixture.identity.node_id(), true);
+        assert!(
+            !fixture.session.router.effective_can_own(),
+            "the probe starts without capture"
+        );
+        fixture.session.on_agent_frame(ready(true)).await.unwrap();
+        assert!(
+            fixture.session.router.ownership().pending_claim().is_some(),
+            "first authoritative Ready should start the claim"
+        );
+        let now = fixture.session.now_ms();
+        fixture
+            .session
+            .router
+            .handle(now + 10_000, fr::Input::TimerExpired(fr::Timer::ClaimGrant));
+        assert!(fixture.session.router.is_owner(), "claim completes");
+        fixture.session.abandon().await;
+        assert!(!fixture.session.router.is_owner());
+        fixture.session.on_agent_frame(ready(true)).await.unwrap();
+        assert!(
+            fixture.session.router.ownership().pending_claim().is_none(),
+            "a later Ready must not reclaim"
+        );
+        fixture.close().await;
+
+        let mut disabled = test_support::build("startup-disabled").await;
+        disabled.session.router = startup_router(disabled.identity.node_id(), false);
+        disabled.session.on_agent_frame(ready(true)).await.unwrap();
+        assert!(
+            disabled
+                .session
+                .router
+                .ownership()
+                .pending_claim()
+                .is_none(),
+            "disabled startup must not claim"
+        );
+        disabled.close().await;
+
+        let mut unavailable = test_support::build("startup-unavailable").await;
+        unavailable.session.router = startup_router(unavailable.identity.node_id(), true);
+        unavailable
+            .session
+            .on_agent_frame(ready(false))
+            .await
+            .unwrap();
+        assert!(
+            unavailable
+                .session
+                .router
+                .ownership()
+                .pending_claim()
+                .is_none(),
+            "first Ready without capture must refuse"
+        );
+        unavailable
+            .session
+            .on_agent_frame(ready(true))
+            .await
+            .unwrap();
+        assert!(
+            unavailable
+                .session
+                .router
+                .ownership()
+                .pending_claim()
+                .is_none(),
+            "a later Ready must not retry startup"
+        );
+        unavailable.close().await;
+
+        let mut forbidden = test_support::build("startup-policy").await;
+        forbidden.session.router =
+            startup_router(forbidden.identity.node_id(), true).with_configured_can_own(false);
+        forbidden.session.on_agent_frame(ready(true)).await.unwrap();
+        assert!(
+            forbidden
+                .session
+                .router
+                .ownership()
+                .pending_claim()
+                .is_none(),
+            "configured ownership refusal remains authoritative"
+        );
+        forbidden.close().await;
     }
 }

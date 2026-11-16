@@ -357,6 +357,16 @@ impl<S> GuiLink<S> {
     {
         let frame: GuiFrame = self.framed.recv().await?;
         self.inbound.accept(frame.seq)?;
+        // The local ceremony id is the only correlation a GUI has for a pairing outcome.
+        // Empty is what a core that predates the field sends ("uncorrelated"); exactly
+        // `CEREMONY_ID_LEN` bytes is the ceremony this GUI knows; any other length is a
+        // broken producer and is refused here, on the one receive path every connection
+        // shares, instead of being compared against a prompt id.
+        if let Some(gui_frame::Msg::PairingResult(result)) = &frame.msg {
+            protocol::validate::ceremony_id(&result.ceremony_id).map_err(|violation| {
+                IpcError::protocol(format!("PairingResult.ceremony_id: {violation:?}"))
+            })?;
+        }
         Ok(frame)
     }
 }

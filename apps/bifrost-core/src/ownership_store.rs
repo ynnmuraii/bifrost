@@ -10,9 +10,9 @@
 //! fresh claim then looked stale (`claim.serial < max_seen_serial` is refused) and the two
 //! nodes disagreed about who owned the workspace.
 //!
-//! This store owns exactly that write. `Session::apply` calls [`OwnershipStore::observe`]
-//! after every decision batch; a changed pair is merged into the latest loaded configuration
-//! and the file is rewritten (atomically, `.bak` kept), preserving other writers' settings.
+//! This store owns exactly that write. `Session::apply` publishes each decision batch to the
+//! persistence worker, which calls [`OwnershipStore::observe_values`]; a changed pair is merged
+//! into the latest loaded configuration and rewritten atomically, preserving other settings.
 //!
 //! What the schema cannot hold: `WorkspaceConfig` requires a *consistent* pair
 //! («serial > 0 requires a non-empty node_id and vice versa»), so a floor with no owner to
@@ -21,8 +21,6 @@
 //! floor the next start needs.
 
 use std::path::PathBuf;
-
-use focus_router as fr;
 
 /// Writes the ownership pair into `config.toml` when it changes.
 pub struct OwnershipStore {
@@ -44,45 +42,41 @@ impl OwnershipStore {
 
     /// Persists the router's ownership pair when it changed.
     ///
-    /// A failure is logged and left for the next change to retry: a configuration write
-    /// must not stop the session, and the pair is still correct in memory.
-    pub fn observe(&mut self, ownership: &fr::Ownership) {
-        let Some(owner) = ownership.owner() else {
+    /// Returns a write failure so the worker can report it and retry the same values. The
+    /// in-memory pair remains correct, and the session does not wait for file I/O.
+    pub fn observe_values(
+        &mut self,
+        serial: u64,
+        max_seen_serial: u64,
+        owner: Option<geometry::NodeId>,
+    ) -> Result<(), config::ConfigError> {
+        let Some(owner) = owner else {
             // No owner to name, so no consistent pair to write; see the module note.
-            return;
+            return Ok(());
         };
         // `owner_claim_serial` is restored as both the floor and the owner's serial
         // (`Ownership::restore`), so the higher of the two is what has to survive.
-        let pair = (
-            ownership.max_seen_serial().max(ownership.serial()),
-            identity::fingerprint(owner),
-        );
+        let pair = (max_seen_serial.max(serial), identity::fingerprint(&owner));
         // A serial of 0 with a named owner is the pair the schema refuses; nothing to say.
         if pair.0 == 0 || pair == self.saved {
-            return;
+            return Ok(());
         }
         // The lock protects the whole read-modify-write, including the atomic save — and it
         // is the *file* lock, not a process-local mutex: another process (a CLI, a second
         // core) writing the same file is the case that lost a change (audit F17).
-        match config::lock::update_locked(&self.path, |config| {
+        config::lock::update_locked(&self.path, |config| {
             config.workspace.owner_claim_serial = pair.0;
             config.workspace.owner_node_id = pair.1.clone();
-        }) {
-            Ok(()) => self.saved = pair,
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    serial = pair.0,
-                    "cannot persist the ownership pair; the next change will retry"
-                );
-            }
-        }
+        })?;
+        self.saved = pair;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use focus_router as fr;
     use geometry::NodeId;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -114,6 +108,16 @@ mod tests {
     }
 
     /// An ownership machine that has adopted `serial` for `owner`.
+    fn persist(store: &mut OwnershipStore, ownership: &fr::Ownership) {
+        store
+            .observe_values(
+                ownership.serial(),
+                ownership.max_seen_serial(),
+                ownership.owner().copied(),
+            )
+            .expect("persist");
+    }
+
     fn adopted(local: NodeId, serial: u64, owner: NodeId) -> fr::Ownership {
         let mut ownership = fr::Ownership::new(local, true);
         ownership.adopt(serial, owner);
@@ -126,7 +130,7 @@ mod tests {
         let mut store = OwnershipStore::new(path.clone(), &config);
         let local = node(1);
 
-        store.observe(&adopted(local, 3, local));
+        persist(&mut store, &adopted(local, 3, local));
         let persisted = config::Config::load(&path).expect("reload");
         assert_eq!(persisted.workspace.owner_claim_serial, 3);
         assert_eq!(
@@ -141,14 +145,14 @@ mod tests {
             std::fs::read_to_string(&path).expect("read")
         );
         std::fs::write(&path, &edited).expect("edit");
-        store.observe(&adopted(local, 3, local));
+        persist(&mut store, &adopted(local, 3, local));
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             edited,
             "an unchanged pair rewrote the file"
         );
 
-        store.observe(&adopted(local, 4, local));
+        persist(&mut store, &adopted(local, 4, local));
         let after = config::Config::load(&path).expect("reload");
         assert_eq!(after.workspace.owner_claim_serial, 4);
         assert!(
@@ -164,7 +168,7 @@ mod tests {
         let (path, config) = temp_config("reload");
         let mut store = OwnershipStore::new(path.clone(), &config);
         let local = node(1);
-        store.observe(&adopted(local, 7, local));
+        persist(&mut store, &adopted(local, 7, local));
 
         let reloaded = config::Config::load(&path).expect("reload");
         assert_eq!(reloaded.workspace.owner_claim_serial, 7);
@@ -201,7 +205,7 @@ mod tests {
         let mut layout = layout_store.restored();
 
         for serial in 1..=3 {
-            ownership_store.observe(&adopted(local, serial, local));
+            persist(&mut ownership_store, &adopted(local, serial, local));
             let persisted = config::Config::load(&path).expect("reload after ownership");
             assert_eq!(persisted.workspace.owner_claim_serial, serial);
             assert_eq!(persisted.topology.revision, serial - 1);
@@ -270,7 +274,13 @@ mod tests {
         // nowhere to put it, so the last known pair stays as it is.
         let mut ownership = fr::Ownership::new(node(1), true);
         ownership.observe_serial(5);
-        store.observe(&ownership);
+        store
+            .observe_values(
+                ownership.serial(),
+                ownership.max_seen_serial(),
+                ownership.owner().copied(),
+            )
+            .expect("persist");
 
         assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
     }

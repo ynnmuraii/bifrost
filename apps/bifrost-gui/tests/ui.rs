@@ -65,6 +65,96 @@ fn audit_legacy_pairing_shows_a_localized_warning() {
 }
 
 #[test]
+fn paired_link_failure_is_visible_in_both_themes_and_languages() {
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut vm = connected();
+            vm.look.language = lang;
+            vm.look.theme = theme;
+            let prompt = pairing_prompt();
+            vm.apply(event(Msg::PairingPrompt(prompt.clone())));
+            vm.apply(event(Msg::PairingResult(ipc::PairingResult {
+                outcome: ipc::PairingOutcome::Paired as i32,
+                peer_name: prompt.peer_name,
+                ceremony_id: prompt.attempt_id,
+                error_code: "LINK_START".into(),
+            })));
+            let outcome = vm.outcome.as_ref().expect("paired warning");
+            let expected = ui_text::text(lang, ui_text::Key::PairingSavedLinkFailed);
+            assert!(outcome.ok, "pairing was saved");
+            assert_eq!(outcome.text, expected);
+            let mut harness = Harness::new();
+            let frame = harness.settle(&vm, false);
+            let index = frame
+                .texts
+                .iter()
+                .position(|(text, _)| text.contains(expected))
+                .expect("the real surface must show the localized warning");
+            let rect = frame.texts[index].1;
+            let clip = frame.text_clips[index];
+            assert!(rect.width() > 0.0 && rect.height() > 0.0);
+            assert!(rect.left() >= 0.0 && rect.right() <= SIZE.x);
+            assert!(rect.top() >= 0.0 && rect.bottom() <= SIZE.y);
+            assert!(rect.left() >= clip.left() && rect.right() <= clip.right());
+            assert!(rect.top() >= clip.top() && rect.bottom() <= clip.bottom());
+        }
+    }
+}
+
+#[test]
+fn pairing_confirmation_is_reachable_and_activatable_by_keyboard() {
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.dock_open = true;
+        let prompt = pairing_prompt();
+        vm.apply(event(Msg::PairingPrompt(prompt.clone())));
+        let mut harness = Harness::new();
+        harness.ctx.enable_accesskit();
+        let first = harness.frame(&vm, false, SIZE, Vec::new());
+        let label = ui_text::text(lang, ui_text::Key::YesTheyMatch);
+        assert!(
+            shows(&first, label),
+            "confirmation must be visible before keyboard navigation"
+        );
+        let target = first
+            .buttons
+            .iter()
+            .find_map(|(id, name)| (name == label).then_some(*id))
+            .expect("confirmation exposes a named button");
+        let release = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut reached = false;
+        for _ in 0..80 {
+            harness.frame(&vm, false, SIZE, vec![key(egui::Key::Tab)]);
+            harness.frame(&vm, false, SIZE, vec![release(egui::Key::Tab)]);
+            if harness.ctx.memory(|memory| {
+                memory
+                    .focused()
+                    .is_some_and(|id| id.accesskit_id() == target)
+            }) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "pairing confirmation must be reachable by Tab");
+        let frame = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Enter)]);
+        assert!(
+            frame.output.actions.iter().any(|action| matches!(
+                action,
+                Action::Answer { attempt_id, approve: true } if attempt_id == &prompt.attempt_id
+            )),
+            "Enter must submit the focused pairing confirmation"
+        );
+    }
+}
+
+#[test]
 fn pairing_request_prompt_buttons_send_the_selected_certificate_identity() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         for (key, accept) in [
@@ -199,6 +289,8 @@ fn offline_unpair_fallback_removes_the_peer_in_one_click() {
 /// the frame's own coordinates), the rectangles it filled, and what it produced.
 struct Frame {
     texts: Vec<(String, egui::Rect)>,
+    text_clips: Vec<egui::Rect>,
+    buttons: Vec<(egui::accesskit::NodeId, String)>,
     rects: Vec<egui::Rect>,
     output: Output,
 }
@@ -249,11 +341,22 @@ impl Harness {
         });
         let mut frame = Frame {
             texts: Vec::new(),
+            text_clips: Vec::new(),
+            buttons: Vec::new(),
             rects: Vec::new(),
             output: produced,
         };
+        if let Some(update) = &output.platform_output.accesskit_update {
+            frame
+                .buttons
+                .extend(update.nodes.iter().filter_map(|(id, node)| {
+                    (node.role() == egui::accesskit::Role::Button)
+                        .then(|| node.label().map(|label| (*id, label.to_owned())))
+                        .flatten()
+                }));
+        }
         for clipped in &output.shapes {
-            collect(&clipped.shape, &mut frame);
+            collect(&clipped.shape, clipped.clip_rect, &mut frame);
         }
         assert!(
             output
@@ -278,14 +381,17 @@ impl Harness {
     }
 }
 
-fn collect(shape: &Shape, frame: &mut Frame) {
+fn collect(shape: &Shape, clip: egui::Rect, frame: &mut Frame) {
     match shape {
-        Shape::Text(text) => frame.texts.push((
-            text.galley.text().to_owned(),
-            text.galley.mesh_bounds.translate(text.pos.to_vec2()),
-        )),
+        Shape::Text(text) => {
+            frame.texts.push((
+                text.galley.text().to_owned(),
+                text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+            ));
+            frame.text_clips.push(clip);
+        }
         Shape::Rect(rect) => frame.rects.push(rect.rect),
-        Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, frame)),
+        Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, frame)),
         _ => {}
     }
 }

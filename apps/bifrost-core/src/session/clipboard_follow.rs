@@ -10,7 +10,7 @@ pub(super) struct State {
     pub hold: Option<Hold>,
     applying: BTreeMap<(u64, [u8; 32]), (NodeId, u64, clipboard::ContentKind)>,
     apply_sequence: u64,
-    apply_group: Option<(u64, u64, bool)>,
+    pending_apply: Option<(u64, u64)>,
     forwards: BTreeMap<Key, NodeId>,
     deliveries: BTreeMap<Key, Delivery>,
     requested: BTreeMap<(NodeId, NodeId), Item>,
@@ -35,7 +35,7 @@ impl State {
         self.applying.retain(|_, (source, _, _)| *source != peer);
         self.applying
             .insert((sequence, hash), (peer, wire_version, kind));
-        self.apply_group = Some((wire_version, sequence, true));
+        self.pending_apply = Some((wire_version, sequence));
     }
     fn applied_hash(
         &self,
@@ -53,19 +53,10 @@ impl State {
             None
         }
     }
-    fn rewrite_apply_chunk(&mut self, chunk: &mut protocol::ipc::SetClipboardText) {
-        let sequence = match self.apply_group {
-            Some((wire_version, sequence, fresh))
-                if wire_version == chunk.origin_version && (fresh || chunk.chunk_index != 0) =>
-            {
-                sequence
-            }
+    fn payload_sequence(&mut self, wire_version: u64) -> u64 {
+        match self.pending_apply.take() {
+            Some((pending_version, sequence)) if pending_version == wire_version => sequence,
             _ => self.next_apply_sequence(),
-        };
-        self.apply_group = Some((chunk.origin_version, sequence, false));
-        chunk.origin_version = sequence;
-        if chunk.chunk_count == 0 || chunk.chunk_index.saturating_add(1) >= chunk.chunk_count {
-            self.apply_group = None;
         }
     }
     fn bind_pending(
@@ -294,7 +285,7 @@ impl Session {
                 self.clipboard_follow
                     .bind_pending(peer, item.version, item.hash, target);
             }
-            "failed" if self.router.is_owner() && item.origin == peer => {
+            "failed" if item.origin == peer => {
                 let Ok(bytes) = <[u8; 32]>::try_from(message.target_node_id.as_slice()) else {
                     return;
                 };
@@ -309,13 +300,19 @@ impl Session {
                     self.release_clipboard_hold().await;
                 }
             }
-            "deliver"
-                if self.router.owner().copied() == Some(peer) && item.origin == self.node_id =>
-            {
+            "deliver" if item.origin == self.node_id => {
                 let Ok(bytes) = <[u8; 32]>::try_from(message.target_node_id.as_slice()) else {
                     return;
                 };
                 let target = NodeId::new(bytes);
+                // Ownership may have changed after the requester sent this. Do
+                // not deliver to a stale owner, but retire its exact request.
+                if self.router.owner().copied() != Some(peer) {
+                    let _ = self
+                        .send_clipboard_route(peer, "failed", item, target)
+                        .await;
+                    return;
+                }
                 if !self.trust.is_trusted(&target)
                     || !self.clipboard_links.contains_key(&target)
                     || self.manager.handle(&target).await.is_none()
@@ -772,13 +769,7 @@ impl Session {
         self.clipboard_follow.begin_apply(peer, version, hash, kind);
     }
     pub(super) fn clipboard_payload_sequence(&mut self, version: u64) -> u64 {
-        let mut group = protocol::ipc::SetClipboardText {
-            origin_version: version,
-            chunk_count: 1,
-            ..Default::default()
-        };
-        self.clipboard_follow.rewrite_apply_chunk(&mut group);
-        group.origin_version
+        self.clipboard_follow.payload_sequence(version)
     }
 
     /// Revoke pre-native PNG work without retiring reservations or touching native ownership.
@@ -879,49 +870,369 @@ mod tests {
         }
     }
 
-    fn apply_chunk(version: u64, index: u32, count: u32) -> protocol::ipc::SetClipboardText {
-        protocol::ipc::SetClipboardText {
-            origin_version: version,
-            chunk_index: index,
-            chunk_count: count,
-            data: Vec::new(),
-            sha256: if index + 1 == count {
-                vec![9; 32]
-            } else {
-                Vec::new()
-            },
-            ..Default::default()
-        }
-    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_delivery_request_returns_failure_and_retries_after_reentry() {
+        use std::collections::BTreeSet;
+        use std::sync::{Arc, RwLock};
+        use std::time::Duration;
+        use transport::{convert::Inbound, LinkEvent};
 
-    #[test]
-    fn image_terminal_cancel_retires_only_exact_mapping_and_preserves_text_group() {
-        let mut state = State::default();
-        state.begin_apply(node(1), 7, [9; 32], clipboard::ContentKind::Png);
-        let mut image = apply_chunk(7, 0, 1);
-        state.rewrite_apply_chunk(&mut image);
-        state.begin_apply(node(2), 7, [9; 32], clipboard::ContentKind::Text);
-        let mut first = apply_chunk(7, 0, 2);
-        state.rewrite_apply_chunk(&mut first);
-        let ack = protocol::ipc::ClipboardApplied {
-            origin_version: image.origin_version,
-            ok: false,
+        async fn next_route(
+            session: &mut Session,
+            what: &str,
+        ) -> (NodeId, protocol::wire::ClipboardRoute) {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match session.link_events.recv().await {
+                        Some(LinkEvent::Message {
+                            peer,
+                            message: Inbound::ClipboardRoute(route),
+                        }) => return (peer, route),
+                        Some(_) => {}
+                        None => panic!("link events closed"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing {what} over the authenticated link"))
+        }
+        fn router(local: NodeId, owner: NodeId) -> crate::ids::Router {
+            fr::FocusRouter::new(
+                local,
+                fr::Timing::default(),
+                crate::ids::RandomIds::new().unwrap(),
+                fr::Capabilities {
+                    capture: true,
+                    inject: true,
+                    absolute_pointer: true,
+                    emergency_hotkey: true,
+                },
+            )
+            .with_persisted_ownership(1, Some((1, owner)))
+        }
+
+        // Real sessions, trusted loopback transport, and a real file-free clipboard
+        // endpoint. No desktop clipboard or input device is opened.
+        let mut owner = super::super::test_support::build_live("clip-owner").await;
+        let mut origin = super::super::test_support::build_live("clip-origin").await;
+        let owner_id = owner.identity.node_id();
+        let origin_id = origin.identity.node_id();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let owner_addr = owner.manager.rebind_listener(any).await.unwrap();
+        let origin_addr = origin.manager.rebind_listener(any).await.unwrap();
+        let owner_peer =
+            identity::TrustedPeer::paired(owner_id, "owner", Some(owner_addr.to_string()), 0);
+        let origin_peer =
+            identity::TrustedPeer::paired(origin_id, "origin", Some(origin_addr.to_string()), 0);
+        origin.session.trust.trust(owner_peer.clone());
+        owner.session.trust.trust(origin_peer.clone());
+        origin.manager.add_peer(owner_peer).await.unwrap();
+        owner.manager.add_peer(origin_peer).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if owner.manager.handle(&origin_id).await.is_some()
+                    && origin.manager.handle(&owner_id).await.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("authenticated loopback link");
+        owner.session.clipboard_follow.peers.insert(origin_id, true);
+        origin.session.clipboard_follow.peers.insert(owner_id, true);
+        owner.session.router = router(owner_id, owner_id);
+        origin.session.router = router(origin_id, owner_id);
+
+        let settings = config::ClipboardConfig {
+            enabled: true,
+            policy: config::ClipboardRoutingPolicy::Follow,
             ..Default::default()
         };
-        let hash = state.applied_hash(&ack, None).unwrap();
-        assert_eq!(hash, [9; 32]);
-        assert_eq!(
-            state.applying.remove(&(ack.origin_version, hash)),
-            Some((node(1), 7, clipboard::ContentKind::Png))
+        let trusted = Arc::new(RwLock::new(BTreeSet::from([owner_id])));
+        let (mut endpoint, mut events) = crate::clipboard::Clipboard::start(
+            origin_id,
+            crate::clipboard::Settings::from_config(&settings),
+            Arc::clone(&origin.identity),
+            trusted,
+            any,
+            8,
+        )
+        .await
+        .unwrap();
+        let parent = [3; 16];
+        endpoint
+            .on_link_up(owner_id, parent, true, "127.0.0.1".parse().unwrap())
+            .await;
+        let bytes = b"synthetic test item";
+        endpoint
+            .on_agent_frame(&protocol::ipc::ClipboardChanged {
+                origin_version: 1,
+                chunk_count: 1,
+                size_bytes: bytes.len() as u64,
+                data: bytes.to_vec(),
+                sha256: clipboard::sha256(bytes),
+                ..Default::default()
+            })
+            .await;
+        let prepared = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let crate::clipboard::Inbound::LocalPrepared {
+            generation,
+            prepared,
+        } = prepared
+        else {
+            panic!("expected local clipboard preparation");
+        };
+        let out = endpoint.on_local_prepared(generation, prepared).await;
+        let item = out
+            .iter()
+            .find_map(|event| match event {
+                crate::clipboard::Out::Carried {
+                    origin,
+                    version,
+                    sha256,
+                } => Some(Item {
+                    origin: *origin,
+                    version: *version,
+                    hash: *sha256,
+                }),
+                _ => None,
+            })
+            .expect("a carried local copy");
+        origin.session.clipboard_links.insert(
+            owner_id,
+            (parent, true, false, "127.0.0.1".parse().unwrap(), None),
         );
-        assert!(state
-            .applying
-            .contains_key(&(first.origin_version, [9; 32])));
-        assert_eq!(state.applied_hash(&ack, None), None);
-        let mut last = apply_chunk(7, 1, 2);
-        state.rewrite_apply_chunk(&mut last);
-        assert_eq!(last.origin_version, first.origin_version);
-        assert_eq!(state.applying.len(), 1);
+        origin.session.clipboard = Some(endpoint);
+        owner.session.clipboard_follow.routing.copy(item);
+        owner.session.clipboard_follow.routing.enter(owner_id, 0);
+        assert!(owner
+            .session
+            .clipboard_follow
+            .routing
+            .settle(0, 700, true)
+            .is_some());
+        owner
+            .session
+            .clipboard_follow
+            .requested
+            .insert((origin_id, owner_id), item);
+        owner
+            .session
+            .send_clipboard_route(origin_id, "deliver", item, owner_id)
+            .await
+            .unwrap();
+
+        // Barrier: the authenticated request has arrived but has not been
+        // dispatched; the origin learns about a different owner first.
+        let (sender, request) = next_route(&mut origin.session, "deliver").await;
+        assert_eq!(sender, owner_id);
+        origin.session.router = router(origin_id, node(77));
+        origin.session.on_clipboard_route(sender, request).await;
+        assert!(
+            origin.session.clipboard_follow.forwards.is_empty(),
+            "stale owner must not start a payload delivery"
+        );
+        let (sender, failed) = next_route(&mut owner.session, "failed response").await;
+        assert_eq!(sender, origin_id);
+        assert_eq!(failed.action, "failed");
+        assert_eq!(route_item(&failed), Some(item));
+        assert_eq!(
+            failed.target_node_id.as_slice(),
+            owner_id.as_bytes().as_slice()
+        );
+        // The former owner may also have learned the handoff by the time the
+        // failure returns; the exact outstanding request still needs retiring.
+        owner.session.router = router(owner_id, node(77));
+        owner
+            .session
+            .on_clipboard_route(sender, failed.clone())
+            .await;
+        assert!(!owner
+            .session
+            .clipboard_follow
+            .requested
+            .contains_key(&(origin_id, owner_id)));
+        assert_eq!(
+            owner.session.clipboard_follow.routing.settle(1, 700, true),
+            None
+        );
+        owner.session.clipboard_follow.routing.enter(origin_id, 2);
+        owner.session.clipboard_follow.routing.enter(owner_id, 3);
+        assert_eq!(
+            owner.session.clipboard_follow.routing.settle(3, 700, true),
+            Some(Delivery {
+                item,
+                target: owner_id
+            })
+        );
+        let newer = Item {
+            version: item.version + 1,
+            hash: [42; 32],
+            ..item
+        };
+        owner.session.clipboard_follow.routing.copy(newer);
+        owner.session.on_clipboard_route(sender, failed).await;
+        assert_eq!(
+            owner.session.clipboard_follow.routing.carried(),
+            Some(newer)
+        );
+
+        // Control: when the same authenticated requester really is current
+        // owner, the retained copy produces a pending delivery, not a refusal.
+        origin.session.router = router(origin_id, owner_id);
+        owner.session.router = router(owner_id, owner_id);
+        owner.session.clipboard_follow.routing.copy(item);
+        owner
+            .session
+            .clipboard_follow
+            .requested
+            .insert((origin_id, owner_id), item);
+        owner
+            .session
+            .send_clipboard_route(origin_id, "deliver", item, owner_id)
+            .await
+            .unwrap();
+        let (sender, request) = next_route(&mut origin.session, "valid deliver").await;
+        origin.session.on_clipboard_route(sender, request).await;
+        let (sender, pending) = next_route(&mut owner.session, "pending response").await;
+        assert_eq!(pending.action, "pending");
+        assert_eq!(
+            pending.target_node_id.as_slice(),
+            owner_id.as_bytes().as_slice()
+        );
+        let pending_item = route_item(&pending).unwrap();
+        assert!(pending_item.version > item.version);
+        owner.session.on_clipboard_route(sender, pending).await;
+        assert!(owner.session.clipboard_follow.deliveries.contains_key(&(
+            origin_id,
+            pending_item.version,
+            item.hash
+        )));
+        assert!(!origin.session.clipboard_follow.forwards.is_empty());
+
+        origin.session.clipboard.take().unwrap().stop().await;
+        owner.close().await;
+        origin.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_ack_routes_to_the_matching_origin_after_supersession() {
+        use std::time::Duration;
+        use transport::{convert::Inbound, LinkEvent};
+
+        async fn next_ack(session: &mut Session) -> protocol::wire::ClipboardApplied {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match session.link_events.recv().await {
+                        Some(LinkEvent::Message {
+                            message: Inbound::ClipboardApplied(ack),
+                            ..
+                        }) => return ack,
+                        Some(_) => {}
+                        None => panic!("link events closed"),
+                    }
+                }
+            })
+            .await
+            .expect("matching origin did not receive its acknowledgement")
+        }
+
+        let mut receiver = super::super::test_support::build_live("ack-receiver").await;
+        let mut first = super::super::test_support::build_live("ack-first").await;
+        let mut second = super::super::test_support::build_live("ack-second").await;
+        let receiver_id = receiver.identity.node_id();
+        let first_id = first.identity.node_id();
+        let second_id = second.identity.node_id();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let receiver_addr = receiver.manager.rebind_listener(any).await.unwrap();
+        for (origin, id, name) in [
+            (&mut first, first_id, "first"),
+            (&mut second, second_id, "second"),
+        ] {
+            let address = origin.manager.rebind_listener(any).await.unwrap();
+            let receiver_peer = identity::TrustedPeer::paired(
+                receiver_id,
+                "receiver",
+                Some(receiver_addr.to_string()),
+                0,
+            );
+            let origin_peer = identity::TrustedPeer::paired(id, name, Some(address.to_string()), 0);
+            origin.session.trust.trust(receiver_peer.clone());
+            receiver.session.trust.trust(origin_peer.clone());
+            origin.manager.add_peer(receiver_peer).await.unwrap();
+            receiver.manager.add_peer(origin_peer).await.unwrap();
+            receiver.session.clipboard_follow.peers.insert(id, true);
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if receiver.manager.handle(&first_id).await.is_some()
+                    && receiver.manager.handle(&second_id).await.is_some()
+                    && first.manager.handle(&receiver_id).await.is_some()
+                    && second.manager.handle(&receiver_id).await.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("authenticated links");
+
+        let hash = [9; 32];
+        receiver
+            .session
+            .clipboard_apply_pending(first_id, 7, hash, clipboard::ContentKind::Png);
+        let old_image = receiver.session.clipboard_payload_sequence(7);
+        receiver
+            .session
+            .clipboard_apply_pending(second_id, 7, hash, clipboard::ContentKind::Text);
+        let text = receiver.session.clipboard_payload_sequence(7);
+        receiver
+            .session
+            .clipboard_apply_pending(first_id, 7, hash, clipboard::ContentKind::Png);
+        let image = receiver.session.clipboard_payload_sequence(7);
+        let ack = |sequence, ok| protocol::ipc::ClipboardApplied {
+            origin_version: sequence,
+            sha256: hash.to_vec(),
+            ok,
+            ..Default::default()
+        };
+        receiver
+            .session
+            .on_agent_clipboard_applied(&ack(old_image, false))
+            .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), next_ack(&mut first.session))
+                .await
+                .is_err(),
+            "superseded image must not produce an acknowledgement"
+        );
+        receiver
+            .session
+            .on_agent_clipboard_applied(&ack(image, false))
+            .await;
+        let image_ack = next_ack(&mut first.session).await;
+        assert_eq!(image_ack.origin_version, 7);
+        assert!(!image_ack.ok);
+        receiver
+            .session
+            .on_agent_clipboard_applied(&ack(text, true))
+            .await;
+        let text_ack = next_ack(&mut second.session).await;
+        assert_eq!(text_ack.origin_version, 7);
+        assert!(
+            text_ack.ok,
+            "cancelling the image must not retire the other origin's text"
+        );
+
+        receiver.close().await;
+        first.close().await;
+        second.close().await;
     }
 
     #[test]
@@ -991,57 +1302,15 @@ mod tests {
     }
 
     #[test]
-    fn same_wire_version_and_hash_from_two_origins_have_distinct_local_ack_keys() {
+    fn history_applies_get_a_new_sequence_without_a_peer_mapping() {
         let mut state = State::default();
         state.begin_apply(node(1), 1, [9; 32], clipboard::ContentKind::Text);
-        let mut first = apply_chunk(1, 0, 2);
-        let mut last = apply_chunk(1, 1, 2);
-        state.rewrite_apply_chunk(&mut first);
-        state.rewrite_apply_chunk(&mut last);
-        assert_eq!(first.origin_version, last.origin_version);
-        state.begin_apply(node(2), 1, [9; 32], clipboard::ContentKind::Text);
-        let mut other = apply_chunk(1, 0, 1);
-        state.rewrite_apply_chunk(&mut other);
-        assert_ne!(first.origin_version, other.origin_version);
-        assert_eq!(
-            state.applying.remove(&(other.origin_version, [9; 32])),
-            Some((node(2), 1, clipboard::ContentKind::Text))
-        );
-        assert_eq!(
-            state.applying.remove(&(first.origin_version, [9; 32])),
-            Some((node(1), 1, clipboard::ContentKind::Text))
-        );
-    }
-
-    #[test]
-    fn superseded_apply_ack_is_ignored_and_history_chunks_also_get_unique_sequence() {
-        let mut state = State::default();
-        let mut previous = None;
-        for _ in 0..100 {
-            state.begin_apply(node(1), 1, [9; 32], clipboard::ContentKind::Text);
-            let mut chunk = apply_chunk(1, 0, 1);
-            state.rewrite_apply_chunk(&mut chunk);
-            if let Some(old) = previous {
-                assert!(!state.applying.contains_key(&(old, [9; 32])));
-                assert!(chunk.origin_version > old);
-            }
-            assert_eq!(state.applying.len(), 1);
-            previous = Some(chunk.origin_version);
-        }
-        let mut history_first = apply_chunk(1, 0, 2);
-        let mut history_last = apply_chunk(1, 1, 2);
-        state.rewrite_apply_chunk(&mut history_first);
-        state.rewrite_apply_chunk(&mut history_last);
-        assert_eq!(history_first.origin_version, history_last.origin_version);
-        assert!(history_first.origin_version > previous.unwrap());
-        assert!(!state
-            .applying
-            .contains_key(&(history_first.origin_version, [9; 32])));
-        let mut abandoned = apply_chunk(1, 0, 2);
-        state.rewrite_apply_chunk(&mut abandoned);
-        let mut replacement = apply_chunk(1, 0, 1);
-        state.rewrite_apply_chunk(&mut replacement);
-        assert!(replacement.origin_version > abandoned.origin_version);
+        let peer = state.payload_sequence(1);
+        let history = state.payload_sequence(1);
+        let replacement = state.payload_sequence(1);
+        assert!(history > peer);
+        assert!(replacement > history);
+        assert!(!state.applying.contains_key(&(history, [9; 32])));
     }
 
     #[test]

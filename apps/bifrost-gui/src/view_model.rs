@@ -683,6 +683,10 @@ pub struct Inflight {
     pub deadline: Instant,
     /// The destination name at dispatch, retained even if membership changes.
     pub clipboard_target: Option<String>,
+    /// The ceremony this answer addresses, when it carried a valid ID.
+    pub pairing_attempt: Option<[u8; 16]>,
+    /// A terminal result for this exact ceremony was already shown.
+    pub pairing_finished: bool,
 }
 
 /// The pairing screen's state.
@@ -1140,6 +1144,15 @@ impl ViewModel {
                     _ => REQUEST_TIMEOUT,
                 },
             clipboard_target: None,
+            pairing_attempt: if request == Request::PairingAnswer {
+                self.pairing
+                    .prompt
+                    .as_ref()
+                    .and_then(|prompt| prompt.attempt_id.as_slice().try_into().ok())
+            } else {
+                None
+            },
+            pairing_finished: false,
         });
         if self.inflight.len() > INFLIGHT_LIMIT {
             self.inflight.remove(0);
@@ -1184,8 +1197,15 @@ impl ViewModel {
             return;
         }
         let lang = self.look.language;
+        let attempt = self
+            .inflight
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.pairing_attempt);
         let request = self.take_inflight(id);
-        if matches!(request, Some(Request::PairWith | Request::PairingAnswer)) {
+        if request == Some(Request::PairingAnswer) && self.prompt_matches_attempt(attempt)
+            || request == Some(Request::PairWith) && self.pairing.prompt.is_none()
+        {
             self.finish_pairing(false);
         }
         let name = request.map_or(text(lang, Key::Request), |request| request.label(lang));
@@ -1433,19 +1453,63 @@ impl ViewModel {
             Msg::TopologyDoc(doc) => self.apply_topology(doc),
             Msg::PairingWindow(window) => self.apply_pairing_window(window),
             Msg::PairingResult(result) => {
-                let paired = result.outcome == ipc::PairingOutcome::Paired as i32;
-                self.finish_pairing(paired);
-                if paired && !result.peer_name.is_empty() {
-                    self.pairing.paired = Some(result.peer_name);
+                let attempt: Option<[u8; 16]> = result.ceremony_id.as_slice().try_into().ok();
+                if !result.ceremony_id.is_empty() && attempt.is_none() {
+                    return;
                 }
-                if paired {
-                    let name = self
-                        .pairing
-                        .paired
-                        .as_deref()
-                        .unwrap_or_else(|| text(lang, Key::ComputerTitle));
-                    let line = fill_named(lang, Key::NameIsPaired, &[("name", &name)]);
-                    self.set_outcome(Outcome::done(line));
+                let terminal = matches!(
+                    ipc::PairingOutcome::try_from(result.outcome),
+                    Ok(ipc::PairingOutcome::Paired
+                        | ipc::PairingOutcome::Rejected
+                        | ipc::PairingOutcome::Failed)
+                );
+                if let Some(attempt) = attempt.filter(|_| terminal) {
+                    for entry in &mut self.inflight {
+                        if entry.request == Request::PairingAnswer
+                            && entry.pairing_attempt == Some(attempt)
+                        {
+                            entry.pairing_finished = true;
+                        }
+                    }
+                }
+                let paired = result.outcome == ipc::PairingOutcome::Paired as i32;
+                let current = self.pairing.prompt.as_ref().is_none_or(|prompt| {
+                    attempt.is_some_and(|attempt| prompt.attempt_id.as_slice() == attempt)
+                });
+                if current && terminal {
+                    self.finish_pairing(paired);
+                    if paired && !result.peer_name.is_empty() {
+                        self.pairing.paired = Some(result.peer_name.clone());
+                    }
+                }
+                match ipc::PairingOutcome::try_from(result.outcome) {
+                    Ok(ipc::PairingOutcome::Paired) if result.error_code == "LINK_START" => {
+                        self.set_outcome(Outcome::done(text(lang, Key::PairingSavedLinkFailed)));
+                    }
+                    Ok(ipc::PairingOutcome::Paired) => {
+                        let name = if result.peer_name.is_empty() {
+                            text(lang, Key::ComputerTitle)
+                        } else {
+                            result.peer_name.as_str()
+                        };
+                        self.set_outcome(Outcome::done(fill_named(
+                            lang,
+                            Key::NameIsPaired,
+                            &[("name", &name)],
+                        )));
+                    }
+                    Ok(ipc::PairingOutcome::Rejected) => {
+                        self.set_outcome(Outcome::failed(text(lang, Key::PairingRejected)));
+                    }
+                    Ok(ipc::PairingOutcome::Failed) => {
+                        let message = if result.error_code.is_empty() {
+                            text(lang, Key::PairingFailed).to_owned()
+                        } else {
+                            code_label(lang, &result.error_code)
+                        };
+                        self.set_outcome(Outcome::failed(message));
+                    }
+                    _ => {}
                 }
             }
             Msg::IncomingPairingRequest(prompt) => {
@@ -1760,8 +1824,16 @@ impl ViewModel {
             self.push_log("Окно сопряжения закрыто");
             self.pairing.window = None;
             self.pairing.window_deadline = None;
-            self.pairing.prompt = None;
         }
+    }
+
+    fn prompt_matches_attempt(&self, attempt: Option<[u8; 16]>) -> bool {
+        attempt.is_some_and(|attempt| {
+            self.pairing
+                .prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.attempt_id.as_slice() == attempt)
+        })
     }
 
     /// A ceremony ended: the code and the dialling state are over, and a success stays on
@@ -1790,11 +1862,17 @@ impl ViewModel {
             return;
         }
         let lang = self.look.language;
-        let clipboard_target = self
+        let (clipboard_target, pairing_request) = self
             .inflight
             .iter()
-            .find(|inflight| inflight.id == request_id)
-            .and_then(|inflight| inflight.clipboard_target.clone());
+            .find(|entry| entry.id == request_id)
+            .map(|entry| {
+                (
+                    entry.clipboard_target.clone(),
+                    Some((entry.pairing_attempt, entry.pairing_finished)),
+                )
+            })
+            .unwrap_or_default();
         let Some(request) = self.take_inflight(request_id) else {
             self.push_log(fill(
                 lang,
@@ -1863,8 +1941,11 @@ impl ViewModel {
                 }
                 Request::PairWith => self.pairing.dialing = false,
                 Request::PairingAnswer => {
-                    self.pairing.prompt = None;
-                    self.pairing.dialing = false;
+                    if self.prompt_matches_attempt(pairing_request.and_then(|(attempt, _)| attempt))
+                    {
+                        self.pairing.prompt = None;
+                        self.pairing.dialing = false;
+                    }
                 }
                 Request::ClearClipboardHistory => {
                     self.clipboard_history.clear();
@@ -1905,8 +1986,17 @@ impl ViewModel {
         if request == Request::ExportDiagnostics {
             self.settings.export = Some(Outcome::failed(failure.clone()));
         }
-        if matches!(request, Request::PairWith | Request::PairingAnswer) {
+        if request == Request::PairWith && self.pairing.prompt.is_none() {
             self.finish_pairing(false);
+        } else if request == Request::PairingAnswer {
+            if self.prompt_matches_attempt(pairing_request.and_then(|(attempt, _)| attempt)) {
+                self.finish_pairing(false);
+            }
+            if pairing_request.is_some_and(|(_, finished)| finished)
+                && matches!(code, "" | "PAIRING_FAILED")
+            {
+                return;
+            }
         }
         self.set_outcome(Outcome::failed(failure));
     }
@@ -3183,6 +3273,11 @@ impl Bridge {
             } else {
                 self.view.begin_request(request, now)
             };
+            if let Msg::PairingAnswer(answer) = &message {
+                if let Some(inflight) = self.view.inflight.iter_mut().find(|entry| entry.id == id) {
+                    inflight.pairing_attempt = answer.attempt_id.as_slice().try_into().ok();
+                }
+            }
             self.client.send(id, message);
             // «Обновить» on the status screen asks for the document as well as the status.
             if let Some((request, message)) = action.extra_wire() {
@@ -4204,6 +4299,9 @@ fn code_label(lang: Lang, code: &str) -> String {
         "CAPTURE" => text(lang, Key::InputCannotBeCaptured).to_owned(),
         "INJECT" => text(lang, Key::EventsCannotBeInjected).to_owned(),
         "LAYOUT_CONFLICT" => text(lang, Key::TheLayoutWasChangedOnAnotherComputer).to_owned(),
+        "PENDING_LAYOUT_UNRESOLVED" => text(lang, Key::PendingLayoutUnresolved).to_owned(),
+        "PENDING_WRITE_FAILED" => text(lang, Key::PendingLayoutWriteFailed).to_owned(),
+        "LAYOUT_WRITE_FAILED" => text(lang, Key::LayoutWriteFailed).to_owned(),
         "INVALID_TOPOLOGY" => text(lang, Key::TheLayoutDocumentIsInvalid).to_owned(),
         "NO_COORDINATOR" => text(lang, Key::ThereIsNoCoordinatorOwner).to_owned(),
         "PENDING_VERDICT" => text(lang, Key::TheCoordinatorDidNotConfirmTheEdit).to_owned(),
@@ -4230,7 +4328,7 @@ fn code_label(lang: Lang, code: &str) -> String {
 /// The sentence a successful request is reported with.
 fn success_text(lang: Lang, request: Request) -> String {
     match request {
-        Request::Claim => text(lang, Key::ThisComputerHasControl).to_owned(),
+        Request::Claim => text(lang, Key::ControlRequestAccepted).to_owned(),
         Request::Abandon => text(lang, Key::ControlWasGivenBack).to_owned(),
         Request::PairWith => text(lang, Key::Connecting).to_owned(),
         Request::PairingAnswer => text(lang, Key::TheAnswerWasSent).to_owned(),

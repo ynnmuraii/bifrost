@@ -280,6 +280,11 @@ impl Session {
                         .as_ref()
                         .map(|(code, _)| code.clone())
                 })
+                .or_else(|| {
+                    self.persistence
+                        .pending_unresolved()
+                        .then(|| "PENDING_LAYOUT_UNRESOLVED".to_owned())
+                })
                 .unwrap_or_default(),
             backend: self.backend.clone(),
             capabilities_unavailable: self.unavailable_capabilities(),
@@ -807,7 +812,7 @@ impl Session {
                         )
                         .await
                     }
-                    Handled::Deferred(wait) => {
+                    Handled::Deferred(wait) | Handled::Durable(wait) => {
                         tokio::spawn(async move {
                             let response = wait.await.unwrap_or_else(|_| ctl::Response::Error {
                                 code: "CLIPBOARD_SEND_FAILED".into(),
@@ -955,24 +960,32 @@ impl Session {
                 self.reply_handled(request_id, out, handled).await;
             }
             Msg::DiscardPendingEdit(discard) => {
-                let matched = matches!(
-                    self.layout_state.pending_with_id(),
-                    Some((id, _)) if id.as_slice() == discard.edit_id.as_slice()
-                );
-                let dropped = matched && self.release_layout_pending();
-                answer(
-                    &out,
-                    request_id,
-                    Msg::OpResult(ipc::OpResult {
-                        ok: dropped,
-                        error_code: if dropped {
-                            String::new()
-                        } else {
-                            "UNKNOWN_EDIT".to_owned()
-                        },
-                    }),
-                )
-                .await;
+                let matched = self
+                    .layout_state
+                    .pending_id()
+                    .is_some_and(|id| id.as_slice() == discard.edit_id.as_slice());
+                let completion = if matched {
+                    self.release_layout_pending()
+                } else {
+                    None
+                };
+                if let Some(completion) = completion {
+                    let handled = super::after_pending(
+                        completion,
+                        ctl::Response::Status("pending=discarded".to_owned()),
+                    );
+                    self.reply_handled(request_id, out, handled).await;
+                } else {
+                    answer(
+                        &out,
+                        request_id,
+                        Msg::OpResult(ipc::OpResult {
+                            ok: false,
+                            error_code: "UNKNOWN_EDIT".to_owned(),
+                        }),
+                    )
+                    .await;
+                }
             }
             Msg::StartPairing(start) => {
                 let window_s = if start.window_s == 0 {
@@ -1089,6 +1102,7 @@ impl Session {
                 self.publish_gui_state().await;
             }
             pairing::PublishedEvent::Finished {
+                ceremony_id,
                 outcome,
                 window_closed,
                 address,
@@ -1110,76 +1124,123 @@ impl Session {
                         attempt_id: window.attempt_id.to_vec(),
                     }));
                 }
-                let verdict: pairing::Verdict = match outcome {
+                let (verdict, durable): (pairing::Verdict, bool) = match outcome {
                     pairing::Outcome::Paired(peer) => {
                         // The same write the CLI's ceremony does: one `TrustedPeer`, atomically,
                         // with the address this side learned (`pairing::peer_address`).
                         let record = peer.trusted_peer(identity::now_unix_ms(), address);
                         let repaired_node = record.node_id;
-                        tracing::info!(
-                            peer = crate::command::node_id_hex(&record.node_id).as_str(),
-                            "pairing committed"
-                        );
-                        self.trust.trust(record.clone());
-                        self.pairing_error = None;
-                        // The verdict follows both durable trust and the live manager update:
-                        // success means the other core can connect without a restart.
-                        match self.trust.save(&self.paths.trust_file()) {
-                            Ok(_) => match self.manager.add_peer(record).await {
-                                Ok(()) => {
-                                    if crate::topology::is_forgotten(&self.layout, &repaired_node) {
-                                        let mut layout = self.layout.clone();
-                                        crate::topology::rejoin_node(&mut layout, repaired_node);
-                                        match toml::to_string_pretty(&layout) {
-                                            Ok(text) => {
-                                                let expected = self.layout_state.applied();
-                                                let _ = self
-                                                    .layout_edit_document(
-                                                        text,
-                                                        expected,
-                                                        super::LayoutSource::AUTO,
-                                                    )
-                                                    .await;
-                                            }
-                                            Err(error) => {
-                                                tracing::error!(%error, "cannot render re-pair layout")
+                        let path = self.paths.trust_file();
+                        let manager = Arc::clone(&self.manager);
+                        let linked = record.clone();
+                        let judgement =
+                            commit_paired_peer(&self.trust, &path, record, async move {
+                                manager
+                                    .add_peer(linked)
+                                    .await
+                                    .map_err(|error| error.to_string())
+                            })
+                            .await;
+                        let durable = judgement.is_paired();
+                        if let Some(store) = judgement.store {
+                            self.trust = store;
+                        }
+                        self.pairing_error = judgement.status.map(|code| code.to_owned());
+                        if durable {
+                            // A tombstone is cleared by the durable pairing, not by the link:
+                            // a peer that will not connect yet must still stop being
+                            // "forgotten", or the exclusion would outlive its own trust.
+                            if crate::topology::is_forgotten(&self.layout, &repaired_node) {
+                                let mut rejoined = self.layout.clone();
+                                crate::topology::rejoin_node(&mut rejoined, repaired_node);
+                                match toml::to_string_pretty(&rejoined) {
+                                    Ok(text) => {
+                                        let expected = self.layout_state.applied();
+                                        let result = self
+                                            .layout_edit_document(
+                                                text,
+                                                expected,
+                                                super::LayoutSource::AUTO,
+                                            )
+                                            .await;
+                                        // The canonical install path already applied the
+                                        // edit (and cleared the exclusion) before returning;
+                                        // nothing here rewrites the layout copy, which would
+                                        // restore a stale revision/author over that install.
+                                        match result {
+                                            super::Handled::Reply(
+                                                crate::ctl::Response::Error { code, detail },
+                                            ) => tracing::warn!(
+                                                %code,
+                                                %detail,
+                                                "the re-pair layout edit stays pending"
+                                            ),
+                                            super::Handled::Reply(_) => {}
+                                            super::Handled::Deferred(_) => tracing::info!(
+                                                "the re-pair layout edit awaits the coordinator"
+                                            ),
+                                            super::Handled::Durable(verdict) => {
+                                                // Never wait for the sidecar here: this runs on
+                                                // the session loop, which must stay responsive
+                                                // while another process holds the config lock.
+                                                // The trust is committed either way; the verdict
+                                                // is only observed for the log.
+                                                tokio::spawn(async move {
+                                                    match verdict.await {
+                                                        Ok(crate::ctl::Response::Error {
+                                                            code,
+                                                            detail,
+                                                        }) => tracing::warn!(
+                                                            %code,
+                                                            %detail,
+                                                            "the re-pair layout edit was refused"
+                                                        ),
+                                                        Ok(_) => tracing::debug!(
+                                                            "the re-pair layout edit is durable"
+                                                        ),
+                                                        Err(_) => tracing::warn!(
+                                                            "the re-pair layout verdict was lost"
+                                                        ),
+                                                    }
+                                                });
                                             }
                                         }
                                     }
-                                    Ok(())
+                                    Err(error) => {
+                                        tracing::error!(%error, "cannot render re-pair layout")
+                                    }
                                 }
-                                Err(error) => {
-                                    tracing::warn!(%error, "cannot start the paired peer link");
-                                    self.pairing_error = Some("LINK_START".to_owned());
-                                    Err(("LINK_START".to_owned(), error.to_string()))
-                                }
-                            },
-                            Err(error) => {
-                                tracing::warn!(%error, "cannot write the trust record");
-                                self.pairing_error = Some("TRUST_WRITE".to_owned());
-                                Err(("TRUST_WRITE".to_owned(), error.to_string()))
                             }
                         }
+                        (judgement.verdict, durable)
                     }
                     pairing::Outcome::Rejected => {
                         self.pairing_error = None;
                         tracing::info!("pairing rejected; nothing was written");
-                        Ok(())
+                        (Ok(()), false)
                     }
                     pairing::Outcome::Failed(detail) => {
                         tracing::warn!(detail = detail.as_str(), "pairing failed");
                         self.pairing_error = Some("PAIRING_FAILED".to_owned());
-                        Err(("PAIRING_FAILED".to_owned(), detail))
+                        (Err(("PAIRING_FAILED".to_owned(), detail)), false)
                     }
                 };
-                self.publish(Msg::PairingResult(ipc::PairingResult {
-                    outcome: if verdict.is_ok() {
-                        outcome_kind as i32
-                    } else {
-                        ipc::PairingOutcome::Failed as i32
-                    },
+                // A pairing is reported as paired only when its record is durable; a durable
+                // pairing whose link failed stays `Paired` and says so in `error_code`.
+                let reported = if verdict.is_ok()
+                    && (durable || outcome_kind != ipc::PairingOutcome::Paired)
+                {
+                    outcome_kind as i32
+                } else {
+                    ipc::PairingOutcome::Failed as i32
+                };
+                let message = pairing_result_message(
+                    ceremony_id,
+                    reported,
                     peer_name,
-                }));
+                    self.pairing_error.clone(),
+                );
+                self.publish(Msg::PairingResult(message));
                 if let Some(reply) = reply {
                     let _ = reply.send(verdict);
                 }
@@ -1755,6 +1816,18 @@ impl Session {
             Handled::Reply(response) => {
                 answer(&out, request_id, Msg::OpResult(op_result(&response))).await;
             }
+            Handled::Durable(verdict) => {
+                tokio::spawn(async move {
+                    let result = verdict
+                        .await
+                        .map(|response| op_result(&response))
+                        .unwrap_or_else(|_| ipc::OpResult {
+                            ok: false,
+                            error_code: "PENDING_WRITE_FAILED".to_owned(),
+                        });
+                    answer(&out, request_id, Msg::OpResult(result)).await;
+                });
+            }
             Handled::Deferred(verdict) => {
                 // The same two seconds the control channel gives the coordinator: past that,
                 // "the verdict has not arrived" is the answer (`PENDING_VERDICT`), and the edit
@@ -1938,6 +2011,83 @@ fn hex(bytes: &[u8]) -> String {
 /// The `NodeId` a 32-byte wire id names, when it is one.
 fn node_id_of(bytes: &[u8]) -> Option<geometry::NodeId> {
     <[u8; 32]>::try_from(bytes).ok().map(geometry::NodeId::new)
+}
+
+/// What one paired ceremony leaves behind.
+struct PairingCommit {
+    /// The store to publish — already durable — or `None` when the write was refused.
+    store: Option<identity::TrustStore>,
+    /// What the `PairingAnswer`/`PairWith` waiter is told; `Ok` is a paired computer.
+    verdict: pairing::Verdict,
+    /// The status code the GUI shows, if any.
+    status: Option<&'static str>,
+}
+
+impl PairingCommit {
+    /// Whether the pairing itself is durable, independently of whether its link started.
+    const fn is_paired(&self) -> bool {
+        self.store.is_some()
+    }
+}
+
+/// The `PairingResult` one finished ceremony pushes to the GUI.
+///
+/// `ceremony_id` is the local per-connection id the same GUI saw in `PairingPrompt` and sent
+/// back in `PairingAnswer` — never the window's shared network `attempt_id`. `warning` is the
+/// status code the commit produced, if any (`LINK_START` next to `PAIRED` means the trust
+/// record is durable but the peer link did not start).
+fn pairing_result_message(
+    ceremony_id: pairing::CeremonyId,
+    outcome: i32,
+    peer_name: String,
+    warning: Option<String>,
+) -> ipc::PairingResult {
+    ipc::PairingResult {
+        outcome,
+        peer_name,
+        ceremony_id: ceremony_id.to_vec(),
+        error_code: warning.unwrap_or_default(),
+    }
+}
+
+/// Commits one paired ceremony: the durable trust record first, the live link second.
+///
+/// `start_link` is `LinkManager::add_peer` at the call site. Its failure is reported as its
+/// own status and never rewrites the trust decision — both computers have already
+/// committed, so a link that will not start must not read as "the pairing was cancelled".
+/// A refused trust write leaves the caller's store and the disk exactly as they were.
+async fn commit_paired_peer(
+    trust: &identity::TrustStore,
+    path: &std::path::Path,
+    record: identity::TrustedPeer,
+    start_link: impl Future<Output = Result<(), String>>,
+) -> PairingCommit {
+    let mut committed = trust.clone();
+    committed.trust(record);
+    if let Err(error) = committed.save(path) {
+        tracing::warn!(%error, "cannot write the trust record");
+        return PairingCommit {
+            store: None,
+            verdict: Err(("TRUST_WRITE".to_owned(), error.to_string())),
+            status: Some("TRUST_WRITE"),
+        };
+    }
+    let store = Some(committed);
+    match start_link.await {
+        Ok(()) => PairingCommit {
+            store,
+            verdict: Ok(()),
+            status: None,
+        },
+        Err(error) => {
+            tracing::warn!(%error, "cannot start the paired peer link");
+            PairingCommit {
+                store,
+                verdict: Ok(()),
+                status: Some("LINK_START"),
+            }
+        }
+    }
 }
 
 /// How long an accepted `pair/1` connection may take to deliver its `PairHello`. The window
@@ -2196,5 +2346,363 @@ mod unpair_tests {
         ));
         assert!(pairing_maybe_removed(false, Some(Duration::from_secs(300))));
         assert!(!pairing_maybe_removed(true, Some(Duration::from_secs(600))));
+    }
+}
+
+#[cfg(test)]
+mod pairing_commit_tests {
+    use super::commit_paired_peer;
+    use identity::atomic::LoadResult;
+    use identity::{TrustStore, TrustedPeer};
+
+    fn temp_root(label: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "bifrost-core-pairing-trust-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temporary directory");
+        root
+    }
+
+    fn record(marker: u8) -> TrustedPeer {
+        TrustedPeer::paired(
+            geometry::NodeId::new([marker; 32]),
+            "LAPTOP",
+            None,
+            1_700_000_000_000,
+        )
+    }
+
+    fn reload(path: &std::path::Path) -> TrustStore {
+        match TrustStore::load(path).expect("reload the trust store") {
+            LoadResult::Loaded(store) | LoadResult::Recovered { value: store, .. } => store,
+            other => panic!("a committed store must load, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_durable_pairing_survives_a_link_that_will_not_start() {
+        let root = temp_root("link-closed");
+        let path = root.join("trust.toml");
+        let peer = record(7);
+        // The same shape `manager.add_peer` fails with once the manager's channel is gone.
+        let commit = commit_paired_peer(&TrustStore::new(), &path, peer.clone(), async {
+            Err("the link manager is not running".to_owned())
+        })
+        .await;
+        assert!(
+            commit.is_paired(),
+            "a durable pairing is not a failed pairing"
+        );
+        assert!(
+            commit.verdict.is_ok(),
+            "the waiter hears success, not a rolled-back ceremony"
+        );
+        assert_eq!(
+            commit.status,
+            Some("LINK_START"),
+            "the link problem is its own status"
+        );
+        assert!(
+            reload(&path).is_trusted(&peer.node_id),
+            "the disk trusts the peer a restart would remember"
+        );
+        assert!(commit
+            .store
+            .expect("the committed store")
+            .is_trusted(&peer.node_id));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_durable_pairing_with_a_live_link_reports_no_status() {
+        let root = temp_root("link-ok");
+        let path = root.join("trust.toml");
+        let peer = record(6);
+        let commit =
+            commit_paired_peer(&TrustStore::new(), &path, peer.clone(), async { Ok(()) }).await;
+        assert!(commit.is_paired());
+        assert_eq!(commit.status, None);
+        assert!(reload(&path).is_trusted(&peer.node_id));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_leaves_memory_and_the_previous_disk_trust_untouched() {
+        let root = temp_root("write-refused");
+        let path = root.join("trust.toml");
+        let earlier = record(1);
+        let first =
+            commit_paired_peer(&TrustStore::new(), &path, earlier.clone(), async { Ok(()) }).await;
+        assert!(first.is_paired(), "the earlier pairing is durable");
+        let memory = first.store.expect("the earlier committed store");
+
+        // Block the atomic writer's own temporary file, not a different path: a directory
+        // where `<trust>.tmp` must go makes the save fail on every platform.
+        std::fs::create_dir_all(path.with_extension("toml.tmp")).expect("blocker directory");
+        let peer = record(8);
+        let refused = commit_paired_peer(&memory, &path, peer.clone(), async { Ok(()) }).await;
+        assert!(!refused.is_paired(), "nothing was written");
+        assert_eq!(refused.status, Some("TRUST_WRITE"));
+        assert!(matches!(&refused.verdict, Err((code, _)) if code.as_str() == "TRUST_WRITE"));
+        assert!(refused.store.is_none());
+        assert!(
+            !memory.is_trusted(&peer.node_id) && memory.len() == 1,
+            "memory keeps exactly the trust the disk has"
+        );
+        let disk = reload(&path);
+        assert!(
+            disk.is_trusted(&earlier.node_id) && !disk.is_trusted(&peer.node_id),
+            "the previous durable trust is intact"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod pairing_result_tests {
+    use super::{ipc, pairing_result_message, Msg};
+
+    #[test]
+    fn the_pushed_result_carries_the_local_ceremony_and_its_warning() {
+        let ceremony_id = [0x2a; 16];
+        assert_eq!(
+            ipc::PairingOutcome::Failed as i32,
+            3,
+            "the outcome enum is unchanged"
+        );
+        for (outcome, warning, expected) in [
+            (ipc::PairingOutcome::Paired, None, ""),
+            (
+                ipc::PairingOutcome::Paired,
+                Some("LINK_START"),
+                "LINK_START",
+            ),
+        ] {
+            let message = pairing_result_message(
+                ceremony_id,
+                outcome as i32,
+                "LAPTOP".to_owned(),
+                warning.map(|code| code.to_owned()),
+            );
+            assert_eq!(message.outcome, outcome as i32);
+            assert_eq!(message.peer_name, "LAPTOP");
+            assert_eq!(message.ceremony_id, ceremony_id.to_vec());
+            assert_eq!(message.error_code, expected);
+            assert_eq!(
+                protocol::validate::ceremony_id(&message.ceremony_id),
+                Ok(()),
+                "the core always sends the exact local ceremony id"
+            );
+
+            // The real push path the loop uses: request_id 0, event fan-out.
+            let (events, mut pushed) = tokio::sync::broadcast::channel(4);
+            crate::gui::Server::publish(&events, Msg::PairingResult(message.clone()));
+            let (request_id, pushed_message) = pushed.try_recv().expect("the event is pushed");
+            assert_eq!(request_id, 0, "an event answers no request");
+            match pushed_message {
+                Msg::PairingResult(received) => assert_eq!(received, message),
+                other => panic!("unexpected push: {:?}", std::mem::discriminant(&other)),
+            }
+
+            // The bytes the GUI decodes, through the authoritative IPC frame.
+            let frame = ipc::GuiFrame {
+                seq: 1,
+                request_id: 0,
+                msg: Some(Msg::PairingResult(message.clone())),
+            };
+            let bytes = protocol::encode_message(protocol::Channel::Ipc, &frame).expect("encode");
+            let decoded = protocol::decode_message::<ipc::GuiFrame>(protocol::Channel::Ipc, &bytes)
+                .expect("decode")
+                .expect("frame");
+            let Some(Msg::PairingResult(decoded)) = decoded.msg else {
+                panic!("a PairingResult stays a PairingResult");
+            };
+            assert_eq!(decoded, message);
+        }
+
+        // A refused trust write is a Failed outcome with its own code, still correlated.
+        let refused = pairing_result_message(
+            ceremony_id,
+            ipc::PairingOutcome::Failed as i32,
+            String::new(),
+            Some("TRUST_WRITE".to_owned()),
+        );
+        assert_eq!(refused.error_code, "TRUST_WRITE");
+        assert_eq!(refused.ceremony_id, ceremony_id.to_vec());
+    }
+
+    #[test]
+    fn an_older_core_pushes_an_uncorrelated_result_a_gui_must_accept() {
+        // Protobuf defaults from a core that predates the fields: no id, no code.
+        let legacy = ipc::PairingResult {
+            outcome: ipc::PairingOutcome::Paired as i32,
+            ..Default::default()
+        };
+        assert_eq!(protocol::validate::ceremony_id(&legacy.ceremony_id), Ok(()));
+        assert!(legacy.error_code.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pairing_publication_tests {
+    use super::{ipc, pairing, Msg};
+    use crate::session::test_support;
+    use geometry::NodeId;
+    use identity::atomic::LoadResult;
+    use identity::{SasCode, TrustStore};
+
+    fn paired(node: NodeId) -> identity::PairedPeer {
+        identity::PairedPeer {
+            node_id: node,
+            display_name: "LAPTOP".to_owned(),
+            sas: SasCode::from_exporter_bytes([0x11; identity::EXPORTER_BYTES]),
+            fingerprint: identity::fingerprint(&node),
+        }
+    }
+
+    /// The pushed frame a GUI sees after one finished pairing, skipping the status pushes.
+    fn pairing_result(
+        events: &mut tokio::sync::broadcast::Receiver<crate::gui::Outgoing>,
+    ) -> ipc::PairingResult {
+        loop {
+            let (request_id, message) = events.try_recv().expect("a pushed frame");
+            assert_eq!(request_id, 0, "an event answers no request");
+            if let Msg::PairingResult(result) = message {
+                return result;
+            }
+        }
+    }
+
+    /// A durable pairing whose link could not start is still `Paired`, carries the ceremony
+    /// id and the warning, and clears the tombstone of a peer that was forgotten before.
+    #[tokio::test]
+    async fn a_durable_pairing_clears_the_tombstone_and_reports_the_link_warning() {
+        let mut fixture = test_support::build_coordinator("pairing-durable").await;
+        let peer = NodeId::new([0x21; 32]);
+        crate::topology::forget_node(&mut fixture.session.layout, peer);
+        assert!(crate::topology::is_forgotten(
+            &fixture.session.layout,
+            &peer
+        ));
+
+        let (ceremony_id, _answer) = fixture.session.pairing.begin();
+        fixture
+            .session
+            .on_pairing_event(pairing::Event::Finished {
+                ceremony_id,
+                outcome: pairing::Outcome::Paired(Box::new(paired(peer))),
+            })
+            .await;
+
+        let result = pairing_result(&mut fixture.events);
+        assert_eq!(result.outcome, ipc::PairingOutcome::Paired as i32);
+        assert_eq!(result.peer_name, "LAPTOP");
+        assert_eq!(
+            result.ceremony_id,
+            ceremony_id.to_vec(),
+            "the local ceremony"
+        );
+        assert_eq!(
+            result.error_code, "LINK_START",
+            "the closed manager is a link warning, not a failed pairing"
+        );
+
+        assert!(
+            fixture.reload_trust().is_trusted(&peer),
+            "the record a restart would load trusts the peer"
+        );
+        assert!(
+            !crate::topology::is_forgotten(&fixture.session.layout, &peer),
+            "the tombstone does not outlive its trust"
+        );
+        // The canonical install path applied the edit: the applied pair and the document on
+        // disk agree, with no stale revision/author copied over them.
+        let applied = fixture.session.layout_state.applied();
+        assert!(applied.revision > 0, "the rejoin produced a revision");
+        assert_eq!(
+            applied.author,
+            Some(fixture.identity.node_id()),
+            "the editor authored the applied revision"
+        );
+        let _ = fixture.session.persistence.flush();
+        let stored = config::Config::load(fixture.session.paths.config_file())
+            .expect("the fixture keeps a valid configuration");
+        assert_eq!(stored.topology.revision, applied.revision);
+        assert_eq!(
+            stored.topology.author,
+            crate::command::node_id_hex(&fixture.identity.node_id())
+        );
+        fixture.close().await;
+    }
+
+    /// Unowned by default: without a coordinator the exclusion survives and the rejoin is
+    /// queued, never erased.
+    #[tokio::test]
+    async fn a_rejoin_without_a_coordinator_keeps_the_exclusion_and_queues_the_edit() {
+        let mut fixture = test_support::build("pairing-unowned").await;
+        let peer = NodeId::new([0x23; 32]);
+        crate::topology::forget_node(&mut fixture.session.layout, peer);
+        assert!(crate::topology::is_forgotten(
+            &fixture.session.layout,
+            &peer
+        ));
+
+        let (ceremony_id, _answer) = fixture.session.pairing.begin();
+        fixture
+            .session
+            .on_pairing_event(pairing::Event::Finished {
+                ceremony_id,
+                outcome: pairing::Outcome::Paired(Box::new(paired(peer))),
+            })
+            .await;
+
+        let result = pairing_result(&mut fixture.events);
+        assert_eq!(result.outcome, ipc::PairingOutcome::Paired as i32);
+        assert_eq!(result.ceremony_id, ceremony_id.to_vec());
+        assert!(
+            fixture.reload_trust().is_trusted(&peer),
+            "the trust record is durable regardless of the coordinator"
+        );
+        assert!(
+            crate::topology::is_forgotten(&fixture.session.layout, &peer),
+            "no coordinator must not erase the applied exclusion"
+        );
+        assert!(
+            fixture.session.layout_state.pending().is_some(),
+            "the rejoin is kept as a pending edit instead"
+        );
+        fixture.close().await;
+    }
+
+    /// A refused trust write is not a pairing: nothing is durable and nothing is trusted.
+    #[tokio::test]
+    async fn a_refused_trust_write_reports_failed_and_trusts_nobody() {
+        let mut fixture = test_support::build("sp09-refused").await;
+        let trust_path = fixture.trust_path();
+        // Block the atomic writer's own temporary file: a directory where `<trust>.tmp` goes.
+        std::fs::create_dir_all(trust_path.with_extension("toml.tmp")).expect("blocker directory");
+        let peer = NodeId::new([0x22; 32]);
+
+        let (ceremony_id, _answer) = fixture.session.pairing.begin();
+        fixture
+            .session
+            .on_pairing_event(pairing::Event::Finished {
+                ceremony_id,
+                outcome: pairing::Outcome::Paired(Box::new(paired(peer))),
+            })
+            .await;
+
+        let result = pairing_result(&mut fixture.events);
+        assert_eq!(result.outcome, ipc::PairingOutcome::Failed as i32);
+        assert_eq!(result.error_code, "TRUST_WRITE");
+        assert_eq!(result.ceremony_id, ceremony_id.to_vec());
+        assert!(!fixture.session.trust.is_trusted(&peer));
+        assert!(matches!(
+            TrustStore::load(&trust_path),
+            Ok(LoadResult::Missing)
+        ));
+        fixture.close().await;
     }
 }

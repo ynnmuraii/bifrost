@@ -1194,3 +1194,71 @@ fn offer_limits_follow_exact_mime_and_not_the_stateless_chunk_ceiling() {
         );
     }
 }
+
+/// `PairingResult.ceremony_id`/`error_code` are append-only local IPC fields: an older core's
+/// message decodes as "uncorrelated", a current one round-trips its ceremony id and warning
+/// code, and an older *decoder* must ignore the unknown fields instead of failing.
+#[test]
+fn pairing_result_ceremony_id_is_append_only_and_legacy_decodes_uncorrelated() {
+    use ipc::{PairingOutcome, PairingResult};
+    use prost::Message;
+
+    /// The message as it existed before the fields were added: tags 1 and 2 only.
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyPairingResult {
+        #[prost(enumeration = "PairingOutcome", tag = "1")]
+        outcome: i32,
+        #[prost(string, tag = "2")]
+        peer_name: String,
+    }
+
+    assert_eq!(
+        validate::ceremony_id(&[]),
+        Ok(()),
+        "an older core sends none"
+    );
+    assert_eq!(validate::ceremony_id(&[7; CEREMONY_ID_LEN]), Ok(()));
+    for len in [1usize, CEREMONY_ID_LEN - 1, CEREMONY_ID_LEN + 1, 32] {
+        assert_eq!(
+            validate::ceremony_id(&vec![7; len]),
+            Err(validate::CeremonyIdViolation::Length { len }),
+            "a broken producer must be refused, not compared"
+        );
+    }
+
+    let current = PairingResult {
+        outcome: PairingOutcome::Paired as i32,
+        peer_name: "LAPTOP".into(),
+        ceremony_id: vec![9; CEREMONY_ID_LEN],
+        error_code: "LINK_START".into(),
+    };
+    round_trip(Channel::Ipc, current.clone());
+
+    // A legacy producer: only tags 1 and 2 on the wire, so the new fields keep their
+    // protobuf defaults and the outcome is still readable.
+    let legacy_bytes = encode_message(
+        Channel::Ipc,
+        &LegacyPairingResult {
+            outcome: PairingOutcome::Paired as i32,
+            peer_name: "LAPTOP".into(),
+        },
+    )
+    .unwrap();
+    let decoded = decode_message::<PairingResult>(Channel::Ipc, &legacy_bytes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.outcome, PairingOutcome::Paired as i32);
+    assert!(decoded.ceremony_id.is_empty(), "no id means uncorrelated");
+    assert!(
+        decoded.error_code.is_empty(),
+        "no warning means a plain outcome"
+    );
+
+    // The reverse direction: an older decoder reads a current message and ignores tags 3/4.
+    let current_bytes = encode_message(Channel::Ipc, &current).unwrap();
+    let old = decode_message::<LegacyPairingResult>(Channel::Ipc, &current_bytes)
+        .expect("framing")
+        .expect("an older decoder must skip the appended fields");
+    assert_eq!(old.outcome, PairingOutcome::Paired as i32);
+    assert_eq!(old.peer_name, "LAPTOP");
+}

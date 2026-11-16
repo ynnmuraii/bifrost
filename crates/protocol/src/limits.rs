@@ -80,6 +80,10 @@ pub const MAX_INPUT_BATCH_EVENTS: usize = 128;
 pub const NODE_ID_LEN: usize = 32;
 /// `Envelope.connection_id` length, chosen by the dialing node.
 pub const CONNECTION_ID_LEN: usize = 16;
+/// Local GUI IPC ceremony id (`PairingPrompt`/`PairingAnswer.attempt_id` and
+/// `PairingResult.ceremony_id`): unique per connection, never the pairing window's shared
+/// network `attempt_id`.
+pub const CEREMONY_ID_LEN: usize = 16;
 /// `Envelope.lease_id` length on lease messages; empty otherwise.
 pub const LEASE_ID_LEN: usize = 16;
 /// `Hello.display_name` maximum UTF-8 length in bytes.
