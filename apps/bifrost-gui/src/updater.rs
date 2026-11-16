@@ -164,7 +164,7 @@ fn verify_release_manifest(
 fn download(
     value: &str,
     cap: u64,
-    progress: &mut impl FnMut(u64, Option<u64>),
+    progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut location = value.to_owned();
@@ -278,15 +278,42 @@ pub fn prepare(
     release: &Release,
     progress: &mut impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
+    prepare_with(
+        release,
+        &RELEASE_SIGNING_PUBLIC_KEY,
+        &mut |url, cap| download(url, cap, &mut |_, _| {}),
+        &mut |url, cap, progress| download(url, cap, progress),
+        progress,
+    )
+}
+
+/// [`prepare`] with the network reached through its two fetch seams.
+///
+/// `manifest_fetch` serves `SHA256SUMS.txt.sig` and `SHA256SUMS.txt`; `archive_fetch` serves
+/// the archive and reports progress. The order is the security property: the manifest is
+/// authenticated before the archive is fetched, the archive's hash is checked before a byte
+/// is extracted, and only a verified binary is ever returned for [`replace`]. Production
+/// passes the real downloader and the embedded key.
+fn prepare_with(
+    release: &Release,
+    public_key: &[u8],
+    manifest_fetch: &mut impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
+    archive_fetch: &mut impl FnMut(
+        &str,
+        u64,
+        &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, String>,
+    progress: &mut impl FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>, String> {
     if !cfg!(target_arch = "x86_64") {
         return Err("Unsupported update architecture".into());
     }
     let asset = release.asset(std::env::consts::OS)?;
-    let sums = signed_checksums(release, &RELEASE_SIGNING_PUBLIC_KEY, |url, cap| {
-        download(url, cap, &mut |_, _| {})
-    })?;
+    let sums = signed_checksums(release, public_key, |url, cap| manifest_fetch(url, cap))?;
     let sums = std::str::from_utf8(&sums).map_err(|e| e.to_string())?;
-    let bytes = download(&asset.browser_download_url, CAP, progress)?;
+    let bytes = archive_fetch(&asset.browser_download_url, CAP, &mut |received, total| {
+        progress(received, total)
+    })?;
     verify(&bytes, sums, &asset.name)?;
     if cfg!(windows) {
         return Ok(bytes);
@@ -364,29 +391,38 @@ pub fn replace(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        #[cfg(windows)]
-        {
-            fs::rename(target, &old)?;
-            if let Err(error) = fs::rename(&next, target) {
-                let _ = fs::rename(&old, target);
-                return Err(error);
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            fs::copy(target, &old)?;
-            fs::File::open(&old)?.sync_all()?;
-            fs::rename(&next, target)?;
-            if let Some(parent) = target.parent() {
-                fs::File::open(parent)?.sync_all()?;
-            }
-        }
-        Ok(())
+        publish(&next, target, &old)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&next);
     }
     result
+}
+
+/// Puts the staged `next` in place of `target`, keeping the previous binary in `old`.
+///
+/// Windows has to move the running executable aside first, so a failed final rename is rolled
+/// back; elsewhere the previous binary is copied before the rename. Either way the installed
+/// binary survives a failure — the caller removes the staging file.
+fn publish(next: &Path, target: &Path, old: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::rename(target, old)?;
+        if let Err(error) = fs::rename(next, target) {
+            let _ = fs::rename(old, target);
+            return Err(error);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::copy(target, old)?;
+        fs::File::open(old)?.sync_all()?;
+        fs::rename(next, target)?;
+        if let Some(parent) = target.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -665,5 +701,223 @@ mod tests {
         clean_old(&target);
         assert!(!paths(&target).1.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The bytes a release archive carries, wrapped the way the current platform ships them.
+    fn release_archive(binary: &[u8]) -> Vec<u8> {
+        if cfg!(windows) {
+            return binary.to_vec();
+        }
+        gzip(tar_with(&[("./bifrost", binary)]))
+    }
+
+    fn gzip(tar: Vec<u8>) -> Vec<u8> {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&tar).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    fn tar_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, name, *data).unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        digest(&SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// One release served entirely through the fetch seams, signed by a key that exists only
+    /// in this test; the packaged key and the real downloader are never involved.
+    fn seam_release(key: &ring::signature::Ed25519KeyPair, archive: &[u8]) -> (Release, Vec<u8>) {
+        let mut release = release();
+        let suffix = if cfg!(windows) {
+            "windows-x86_64.exe"
+        } else {
+            "linux-x86_64.tar.gz"
+        };
+        let name = format!("bifrost-{}-{suffix}", release.version().unwrap());
+        let sums = format!("{}  {name}\n", sha256_hex(archive));
+        let signature = key.sign(sums.as_bytes());
+        release.assets = vec![
+            Asset {
+                name,
+                browser_download_url: "https://github.com/binary".into(),
+            },
+            Asset {
+                name: "SHA256SUMS.txt".into(),
+                browser_download_url: "https://github.com/sums".into(),
+            },
+            Asset {
+                name: "SHA256SUMS.txt.sig".into(),
+                browser_download_url: "https://github.com/sums.sig".into(),
+            },
+        ];
+        (release, signature.as_ref().to_vec())
+    }
+
+    #[test]
+    fn preparation_authenticates_the_manifest_before_the_archive_reaches_extraction() {
+        use ring::signature::KeyPair;
+        let key = signing_key();
+        let binary = b"the verified bifrost binary".to_vec();
+        let archive = release_archive(&binary);
+        let (release, signature) = seam_release(&key, &archive);
+        let sums = format!(
+            "{}  {}\n",
+            sha256_hex(&archive),
+            release.asset(std::env::consts::OS).unwrap().name
+        );
+
+        let mut manifest_fetch = |url: &str, cap: u64| -> Result<Vec<u8>, String> {
+            assert!(allowed_asset_url(url));
+            match url {
+                "https://github.com/sums.sig" => {
+                    assert_eq!(cap, 64);
+                    Ok(signature.clone())
+                }
+                "https://github.com/sums" => {
+                    assert_eq!(cap, 1024 * 1024);
+                    Ok(sums.as_bytes().to_vec())
+                }
+                other => panic!("the manifest fetch must not touch {other}"),
+            }
+        };
+        let mut archive_fetch =
+            |url: &str, cap: u64, progress: &mut dyn FnMut(u64, Option<u64>)| {
+                assert!(allowed_asset_url(url));
+                assert_eq!(url, "https://github.com/binary");
+                assert_eq!(cap, CAP);
+                progress(archive.len() as u64, Some(archive.len() as u64));
+                Ok(archive.clone())
+            };
+        let mut updates = 0;
+        let mut progress = |received: u64, total: Option<u64>| {
+            updates += 1;
+            assert_eq!(received, archive.len() as u64);
+            assert_eq!(total, Some(archive.len() as u64));
+        };
+        let bytes = prepare_with(
+            &release,
+            key.public_key().as_ref(),
+            &mut manifest_fetch,
+            &mut archive_fetch,
+            &mut progress,
+        )
+        .expect("a correctly signed manifest prepares the verified binary");
+        assert_eq!(bytes, binary);
+        assert_eq!(updates, 1, "the download reports its progress");
+
+        // A signature that does not cover the manifest stops the chain before the archive.
+        let mut wrong_signature = |url: &str, _cap: u64| -> Result<Vec<u8>, String> {
+            Ok(if url.ends_with(".sig") {
+                vec![0u8; 64]
+            } else {
+                sums.as_bytes().to_vec()
+            })
+        };
+        let mut never_fetched =
+            |_url: &str, _cap: u64, _progress: &mut dyn FnMut(u64, Option<u64>)| {
+                panic!("the archive must not be fetched before the manifest verifies")
+            };
+        let error = prepare_with(
+            &release,
+            key.public_key().as_ref(),
+            &mut wrong_signature,
+            &mut never_fetched,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(error.starts_with("Signature verification failed:"));
+
+        // A signed manifest that names another archive stops at the hash, before extraction.
+        let other = release_archive(b"a different binary");
+        let mut swapped =
+            |_url: &str, _cap: u64, _progress: &mut dyn FnMut(u64, Option<u64>)| Ok(other.clone());
+        let error = prepare_with(
+            &release,
+            key.public_key().as_ref(),
+            &mut manifest_fetch,
+            &mut swapped,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(error, "SHA256 mismatch; nothing was replaced");
+    }
+
+    #[test]
+    fn extraction_refuses_duplicate_symlink_and_oversized_entries() {
+        let duplicate = gzip(tar_with(&[
+            ("./bifrost", b"first".as_slice()),
+            ("./bifrost", b"second".as_slice()),
+        ]));
+        assert!(extract_linux(&duplicate).is_err(), "one binary at most");
+
+        let mut symlink = tar::Header::new_gnu();
+        symlink.set_entry_type(tar::EntryType::Symlink);
+        symlink.set_size(0);
+        symlink.set_mode(0o777);
+        symlink.set_link_name("bifrost").unwrap();
+        symlink.set_path("bifrost").unwrap();
+        symlink.set_cksum();
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append(&symlink, std::io::empty()).unwrap();
+        assert!(
+            extract_linux(&gzip(tar.into_inner().unwrap())).is_err(),
+            "a link is never the binary"
+        );
+
+        let mut oversized = tar::Header::new_gnu();
+        oversized.set_size(CAP + 1);
+        oversized.set_mode(0o755);
+        oversized.set_path("bifrost").unwrap();
+        oversized.set_cksum();
+        let mut raw = oversized.as_bytes().to_vec();
+        raw.extend_from_slice(&[0u8; 1024]);
+        assert!(
+            extract_linux(&gzip(raw)).is_err(),
+            "an entry larger than the cap is refused from its header"
+        );
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_publish_keeps_the_installed_binary() {
+        let dir = std::env::temp_dir().join(format!("bifrost-publish-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(if cfg!(windows) {
+            "bifrost.exe"
+        } else {
+            "bifrost"
+        });
+        fs::write(&target, b"the installed binary").unwrap();
+        let (next, old) = paths(&target);
+        // Nothing was staged: publishing must fail after the previous binary was moved aside
+        // (Windows) or copied (elsewhere), which is the rollback path the tests cannot reach
+        // by racing the real rename.
+        assert!(!next.exists());
+        let error = publish(&next, &target, &old).expect_err("no staged file to publish");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"the installed binary",
+            "a failed publish never leaves the installation without its binary"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
