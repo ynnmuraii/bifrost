@@ -1,8 +1,16 @@
 //! Real X11 CLIPBOARD transfers through a second, independent X connection.
 //!
-//! The non-ignored PNG test needs only a display (`xvfb-run -a cargo test -p platform-x11
-//! --test clipboard`). The older external-client smoke additionally needs `xclip` and
-//! stays ignored. Neither fixture uses the adapter's INCR machines for its raw peer.
+//! Both tests touch the CLIPBOARD selection, so they may only run on a dedicated display. A
+//! `DISPLAY` proves nothing: it may name the working desktop whose clipboard the test would
+//! overwrite. The PNG test therefore requires the same explicit opt-in as the agent's X11
+//! backend tests, and CI sets it only inside its own `xvfb-run` wrapper:
+//!
+//! ```text
+//! BIFROST_X11_TEST_ISOLATED=1 xvfb-run -a cargo test -p platform-x11 --test clipboard
+//! ```
+//!
+//! The older external-client smoke additionally needs `xclip` and stays ignored. Neither fixture
+//! uses the adapter's INCR machines for its raw peer.
 
 #![cfg(target_os = "linux")]
 
@@ -22,6 +30,17 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+
+/// The opt-in must be exactly `BIFROST_X11_TEST_ISOLATED=1`, checked before any connection:
+/// without it this process must not even open a display, let alone take a selection.
+fn isolated_xvfb() -> bool {
+    let opt_in = std::env::var_os("BIFROST_X11_TEST_ISOLATED");
+    if opt_in.as_deref() != Some(std::ffi::OsStr::new("1")) {
+        eprintln!("requires BIFROST_X11_TEST_ISOLATED=1 inside a dedicated Xvfb");
+        return false;
+    }
+    true
+}
 
 /// `xclip -selection clipboard -o`, byte for byte.
 fn xclip_out() -> Vec<u8> {
@@ -196,10 +215,13 @@ fn clipboard_round_trips_against_an_external_client() {
 
 #[test]
 fn png_round_trips_through_independent_x11_clients() {
-    let Ok((probe, _)) = x11rb::connect(None) else {
-        eprintln!("requires an isolated Xvfb display");
+    if !isolated_xvfb() {
         return;
-    };
+    }
+    // The opt-in promises a dedicated server: a missing display is a broken acceptance
+    // environment, not a reason to pass silently.
+    let (probe, _) =
+        x11rb::connect(None).expect("BIFROST_X11_TEST_ISOLATED promises an Xvfb display");
     drop(probe);
     let clipboard = Clipboard::connect().expect("the clipboard adapter connects");
     let png = large_png();

@@ -344,6 +344,10 @@ jobs:
         env:
           BIFROST_KEEP_ROOTS: "1"
           TMPDIR: /tmp/bifrost-roots
+          # The platform-x11 clipboard fixture takes the real CLIPBOARD selection, so it runs
+          # only when this opt-in is present. It is set here and nowhere else: inside the
+          # `xvfb-run` below, never for a developer's desktop session.
+          BIFROST_X11_TEST_ISOLATED: "1"
         # Keep the server alive between short-lived probe clients. Xvfb otherwise resets
         # when its last client disconnects, racing the next core's capability probe.
         run: xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" cargo test --workspace
