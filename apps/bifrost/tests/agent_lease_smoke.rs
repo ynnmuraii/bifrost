@@ -77,7 +77,7 @@ fn expired_dry_lease_rejects_late_input_and_allows_fresh_entry() {
                 .arg(&token_file)
                 .arg("--dry-inject")
                 .arg("--logs-dir")
-                .arg(&dir)
+                .arg(dir)
                 .env_remove("BIFROST_DRY_CONTROL_DIR")
                 .env_remove("BIFROST_DRY_EMERGENCY_FILE")
                 .env_remove("BIFROST_DRY_HOTKEY_FILE")

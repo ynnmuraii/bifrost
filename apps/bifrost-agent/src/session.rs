@@ -2423,7 +2423,6 @@ mod tests {
         async fn prepare(&mut self, id: u8) {
             self.send(Msg::PrepareInject(ipc::PrepareInject {
                 lease_id: lease(id),
-                ..Default::default()
             }))
             .await;
             assert!(matches!(self.recv().await, Msg::Ready(_)));
@@ -3854,7 +3853,6 @@ mod tests {
                     .unwrap();
                     core.send(Msg::PrepareInject(ipc::PrepareInject {
                         lease_id: lease(4),
-                        ..Default::default()
                     }))
                     .await
                     .unwrap();
@@ -4059,7 +4057,6 @@ mod tests {
                     .unwrap();
                 core.send(Msg::PrepareInject(ipc::PrepareInject {
                     lease_id: lease(7),
-                    ..Default::default()
                 }))
                 .await
                 .unwrap();
@@ -4247,7 +4244,6 @@ mod tests {
         harness
             .send(Msg::PrepareInject(ipc::PrepareInject {
                 lease_id: lease(1),
-                ..Default::default()
             }))
             .await;
         assert!(matches!(harness.recv().await, Msg::Ready(_)));
