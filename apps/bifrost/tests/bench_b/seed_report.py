@@ -69,6 +69,10 @@ def main():
     inputs = {side: [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
               for side, path in (('before', args.before), ('after', args.after))}
     result = summarize(inputs)
+    # An empty cohort is a diagnosis, not a report: fail before opening either output,
+    # so a typo in the inputs cannot leave a JSON file without its CSV.
+    if not result['per_seed']:
+        parser.error('no matching matrix profiles')
     Path(args.json).write_text(json.dumps(result, indent=2)+'\n', encoding='utf-8')
     with Path(args.csv).open('w', newline='', encoding='utf-8') as stream:
         writer = csv.DictWriter(stream, fieldnames=list(result['per_seed'][0]))
