@@ -185,12 +185,9 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
             "frame length {length} outside 1..={limit}"
         )));
     }
-    let mut body = vec![0u8; length];
-    reader.read_exact(&mut body).await?;
-    // Re-attach the prefix so the protocol crate performs the authoritative checks.
-    let mut framed = Vec::with_capacity(4 + length);
-    framed.extend_from_slice(&prefix);
-    framed.extend_from_slice(&body);
+    let mut framed = vec![0u8; 4 + length];
+    framed[..4].copy_from_slice(&prefix);
+    reader.read_exact(&mut framed[4..]).await?;
     decode_message::<wire::Envelope>(Channel::InputControl, &framed)
         .map_err(|error| TransportError::Protocol(format!("{error:?}")))?
         .ok_or_else(|| TransportError::Protocol("incomplete frame".into()))

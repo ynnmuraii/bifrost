@@ -202,15 +202,12 @@ impl Stream {
                 "pairing frame length {length} outside 1..={limit}"
             )));
         }
-        let mut body = vec![0u8; length];
+        let mut framed = vec![0u8; 4 + length];
+        framed[..4].copy_from_slice(&prefix);
         match self {
-            Stream::Server(stream) => stream.read_exact(&mut body).await?,
-            Stream::Client(stream) => stream.read_exact(&mut body).await?,
+            Stream::Server(stream) => stream.read_exact(&mut framed[4..]).await?,
+            Stream::Client(stream) => stream.read_exact(&mut framed[4..]).await?,
         };
-        // Re-attach the prefix so the protocol crate performs the authoritative checks.
-        let mut framed = Vec::with_capacity(4 + length);
-        framed.extend_from_slice(&prefix);
-        framed.extend_from_slice(&body);
         decode_message::<PairingEnvelope>(Channel::Pairing, &framed)
             .map_err(|error| PairError::Protocol(format!("{error:?}")))?
             .ok_or_else(|| PairError::Protocol("incomplete pairing frame".into()))

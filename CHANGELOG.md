@@ -2,6 +2,18 @@
 
 Each release is described in English and Russian. / Каждый выпуск описан на английском и русском.
 
+## Unreleased
+
+### English
+
+- Input, clipboard and pairing frame readers use one bounded buffer instead of copying each payload into a second allocation; wire validation and error behavior are unchanged.
+- Added stream-framing boundary checks and mutation-verified benchmark-oracle tests for terminated integer overflow, non-finite coordinates and partial injection batches.
+
+### Русский
+
+- Читатели кадров ввода, буфера обмена и сопряжения используют один ограниченный буфер без копирования payload во второе выделение памяти; wire-валидация и обработка ошибок не изменены.
+- Добавлены проверки границ потоковых кадров и проверенные мутациями тесты benchmark-оракула для завершённых переполненных целых, неконечных координат и частично применённых пачек.
+
 ## 0.4.0 — 2026-10-30
 
 ### English

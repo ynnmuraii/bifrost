@@ -143,6 +143,41 @@ class OracleTests(unittest.TestCase):
             self.assertEqual(result['lease_leak_count'], 0)
             self.assertEqual(result['pub_to_apply']['count'], 1)
 
+    def test_nonzero_partial_batch_contributes_no_latency_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lease = b'L' * 16
+            lid = blob(1, lease)
+            source = record(1, 0, 11, scalar(1, 3) + blob(2, lease))
+            source += record(2, 1, 41, lid + scalar(2, 3))
+            source += record(100_000_000, 1, 42, blob(1, point(961, 200)))
+            source += record(110_000_000, 1, 42, blob(1, button()))
+            receiver = record(3, 0, 13, lid) + record(3, 1, 40)
+            receiver += record(4, 0, 15, lid + scalar(2, 1000))
+            receiver += record(120_000_000, 0, 14,
+                               lid + scalar(2, 1) + blob(3, point(961, 200)) + blob(3, button()))
+            receiver += record(121_000_000, 1, 44, lid + scalar(2, 1) + scalar(3, 1))
+            a, b = Path(directory) / 'a.obs', Path(directory) / 'b.obs'
+            a.write_bytes(source)
+            b.write_bytes(receiver)
+            result = observe.analyze(a, b, 50_000_000, 200_000_000)
+            self.assertEqual(result['status'], 'fail')
+            self.assertEqual(result['inject_error_count'], 1)
+            self.assertEqual(result['pub_to_apply']['count'], 0)
+            self.assertEqual(result['pub_to_apply_discrete']['count'], 0)
+
+    def test_nonfinite_pointer_coordinates_are_rejected(self):
+        for value in (float('nan'), float('inf'), float('-inf')):
+            for x, y in ((value, 200), (961, value)):
+                with self.subTest(x=x, y=y), self.assertRaises(ValueError):
+                    list(observe.events({1: [point(x, y)]}, 1))
+
+    def test_terminated_varint_overflow_is_rejected_at_u64_boundary(self):
+        maximum = b'\x08' + b'\xff' * 9 + b'\x01'
+        self.assertEqual(observe.one(observe.fields(maximum), 1), 2**64 - 1)
+        for final_byte in (2, 127):
+            with self.subTest(final_byte=final_byte), self.assertRaises(ValueError):
+                observe.fields(b'\x08' + b'\xff' * 9 + bytes([final_byte]))
+
     def test_varint_overflow_rejected(self):
         with self.assertRaises(ValueError):
             observe.fields(b'\x08' + b'\xff' * 10)
