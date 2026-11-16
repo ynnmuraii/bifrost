@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use geometry::NodeId;
 use identity::{
     accept_one, bind, client_config, dial, open_window, pairing_client_config, server_config,
-    trusted_client_config, trusted_server_config, IdentityPaths, NodeIdentity, TrustPolicy,
-    TrustStore, LINK_ALPN,
+    trusted_client_config, trusted_server_config, IdentityPaths, NodeIdentity, PairError,
+    TrustPolicy, TrustStore, LINK_ALPN,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -500,5 +500,484 @@ async fn new_opener_explicitly_negotiates_legacy_dialer() {
     assert_eq!(driver.sas(), expected);
     drop(driver);
     drop(stream);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// `dial`'s deadline covers configuration, TCP, TLS and the ceremony, so every stage below
+/// is proven against the same bound.
+const DIAL_BOUND: Duration = Duration::from_millis(100);
+
+/// The dial's own deadline, far inside the external cutoff that would otherwise hang the
+/// suite: `Elapsed` from the cutoff means the dial never bounded the stage under test.
+async fn assert_dial_times_out(address: std::net::SocketAddr, identity: &NodeIdentity) {
+    let started = Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        dial(address, identity, DIAL_BOUND, 47901, "LAPTOP"),
+    )
+    .await
+    .expect("dial must bound its own wait, not the caller's");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the dial returned only because the external cutoff fired"
+    );
+    match result {
+        Err(PairError::Timeout) => {}
+        Ok(_) => panic!("a stalled pairing cannot complete a ceremony"),
+        Err(error) => panic!("a stalled pairing is the dial's timeout, got {error}"),
+    }
+}
+
+/// A listener that accepts the TCP connection and never answers the TLS handshake used to
+/// stall the dialer forever: the timeout only wrapped the ceremony. The bound must be
+/// `dial`'s own and it must surface as `PairError::Timeout`; the outer cutoff below is only
+/// a safety net that turns a missing bound into a failed test instead of a hung suite.
+#[tokio::test(flavor = "current_thread")]
+async fn dial_bounds_the_tls_handshake_inside_its_own_timeout() {
+    let root = temp_dir("dial-stalled-tls");
+    let b = identity_at(&root, "LAPTOP");
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let silent = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        // Accept TCP, never answer TLS: the dialer must not wait for this.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(tcp);
+    });
+
+    assert_dial_times_out(address, &b).await;
+    silent.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A refused connection stays the real error; the dial deadline must not relabel it.
+#[tokio::test(flavor = "current_thread")]
+async fn dial_reports_a_refused_connection_instead_of_a_timeout() {
+    let root = temp_dir("dial-refused");
+    let b = identity_at(&root, "LAPTOP");
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    drop(listener);
+
+    match dial(address, &b, DIAL_TIMEOUT, 47901, "LAPTOP").await {
+        Err(PairError::Io(_)) => {}
+        Ok(_) => panic!("nothing is listening, so no ceremony can complete"),
+        Err(error) => panic!("a refused connect is an I/O error, got {error}"),
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Handshakes that never became a ceremony keep no slot and spend no attempt.
+///
+/// `PairingWindow::admit` counts `pending + attempts` against one budget, so a leaked
+/// pending slot is a locked pairing window: three connect-and-close dialers would refuse
+/// every later admission.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_pairing_handshakes_release_the_window_slot() {
+    let root = temp_dir("accept-pending");
+    let a = Arc::new(identity_at(&root, "WORKSTATION"));
+    let b = identity_at(&root, "LAPTOP");
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let mut window = open_window(0).expect("window");
+
+    for handshake in 1..=3 {
+        let client = tokio::spawn(async move {
+            // TCP only: the TLS handshake never starts.
+            let stream = TcpStream::connect(address).await.expect("connect");
+            drop(stream);
+        });
+        let result = accept_one(&listener, &a, &mut window, 0, 47901, "WORKSTATION").await;
+        assert!(
+            result.is_err(),
+            "handshake {handshake} cannot become a ceremony"
+        );
+        client.await.expect("client task");
+        assert_eq!(window.pending(), 0, "an abandoned handshake keeps no slot");
+        assert_eq!(
+            window.attempts(),
+            0,
+            "a failed TLS handshake is not an attempt"
+        );
+    }
+
+    let (opener, dialer) = tokio::join!(
+        accept_one(&listener, &a, &mut window, 0, 47901, "WORKSTATION"),
+        dial(address, &b, DIAL_TIMEOUT, 47901, "LAPTOP"),
+    );
+    let opener = opener.expect("the window still admits a ceremony");
+    let dialer = dialer.expect("the dialer's half of the ceremony");
+    assert_eq!(opener.sas(), dialer.sas());
+    assert_eq!(window.attempts(), 1, "a started ceremony is an attempt");
+    assert_eq!(window.pending(), 0, "the concluded ceremony released it");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A cancelled accept (the caller dropped the future) releases the slot it admitted.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_accept_releases_the_pending_slot() {
+    let root = temp_dir("accept-cancelled");
+    let a = Arc::new(identity_at(&root, "WORKSTATION"));
+    let b = identity_at(&root, "LAPTOP");
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let mut window = open_window(0).expect("window");
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(50),
+        accept_one(&listener, &a, &mut window, 0, 47901, "WORKSTATION"),
+    )
+    .await;
+    assert!(cancelled.is_err(), "no dialer connects inside the cutoff");
+    assert_eq!(window.pending(), 0, "the dropped accept released its slot");
+    assert_eq!(window.attempts(), 0);
+
+    let (opener, dialer) = tokio::join!(
+        accept_one(&listener, &a, &mut window, 0, 47901, "WORKSTATION"),
+        dial(address, &b, DIAL_TIMEOUT, 47901, "LAPTOP"),
+    );
+    let opener = opener.expect("the window still admits a ceremony");
+    let dialer = dialer.expect("the dialer's half of the ceremony");
+    assert_eq!(opener.sas(), dialer.sas());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A `PairHello` advertising the commitment ceremony, so the next thing the dialer expects
+/// is a Reveal.
+fn commitment_hello(node: NodeId, attempt_id: Vec<u8>) -> protocol::wire::PairingEnvelope {
+    protocol::wire::PairingEnvelope {
+        seq: 1,
+        major: protocol::limits::PROTOCOL_MAJOR,
+        minor: protocol::limits::PROTOCOL_MINOR,
+        attempt_id,
+        payload: Some(protocol::wire::pairing_envelope::Payload::Hello(
+            protocol::wire::PairHello {
+                node_id: node.as_bytes().to_vec(),
+                display_name: "WORKSTATION".into(),
+                supports_sas: true,
+                sas_ceremony_version: identity::sas::COMMITMENT_VERSION,
+                sas_commitment: vec![9; 32],
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+async fn write_object(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    envelope: &protocol::wire::PairingEnvelope,
+) {
+    use tokio::io::AsyncWriteExt;
+    let bytes = protocol::frame::encode_message(protocol::frame::Channel::Pairing, envelope)
+        .expect("encode");
+    stream.write_all(&bytes).await.expect("write pairing frame");
+}
+
+/// The opener completed TLS and then said nothing: the dial must still end on its own bound.
+#[tokio::test(flavor = "current_thread")]
+async fn dial_bounds_a_silent_opener_after_a_successful_tls_handshake() {
+    let root = temp_dir("dial-stalled-hello");
+    let a = Arc::new(identity_at(&root, "WORKSTATION"));
+    let b = identity_at(&root, "LAPTOP");
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let silent = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(Arc::new(
+            identity::pairing_server_config(&a).expect("config"),
+        ));
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let stream = acceptor.accept(tcp).await.expect("TLS");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(stream);
+    });
+
+    assert_dial_times_out(address, &b).await;
+    silent.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The opener promoted the commitment ceremony and then never sent its Reveal.
+#[tokio::test(flavor = "current_thread")]
+async fn dial_bounds_a_silent_opener_between_hello_and_reveal() {
+    let root = temp_dir("dial-stalled-reveal");
+    let a = Arc::new(identity_at(&root, "WORKSTATION"));
+    let b = identity_at(&root, "LAPTOP");
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let silent = tokio::spawn(async move {
+        let acceptor = TlsAcceptor::from(Arc::new(
+            identity::pairing_server_config(&a).expect("config"),
+        ));
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut stream = acceptor.accept(tcp).await.expect("TLS");
+        write_object(&mut stream, &commitment_hello(a.node_id(), vec![5; 16])).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(stream);
+    });
+
+    assert_dial_times_out(address, &b).await;
+    silent.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// One dialer that completes TLS, sends its `PairHello`, and then waits for a Reveal that
+/// never comes. `begun` fires once the opener's own Hello arrived, which proves the opener
+/// is inside the ceremony rather than merely admitted.
+async fn stalled_dialer(
+    address: std::net::SocketAddr,
+    identity: Arc<NodeIdentity>,
+    attempt: [u8; 16],
+    begun: tokio::sync::oneshot::Sender<()>,
+) {
+    let connector = TlsConnector::from(Arc::new(
+        pairing_client_config(&identity).expect("client config"),
+    ));
+    let tcp = TcpStream::connect(address).await.expect("connect");
+    let mut stream = connector
+        .connect(identity::server_name(address.ip()), tcp)
+        .await
+        .expect("TLS");
+    write_object(
+        &mut stream,
+        &commitment_hello(identity.node_id(), attempt.to_vec()),
+    )
+    .await;
+    let _ = legacy_read(&mut stream).await;
+    let _ = begun.send(());
+    tokio::time::sleep(Duration::from_secs(30)).await;
+}
+
+/// A ceremony that has begun is an attempt even when its caller drops the future: the
+/// window budget (`pending + attempts`) must stay bounded, not hand slots back mid-ceremony.
+#[tokio::test(flavor = "current_thread")]
+async fn cancelling_a_running_ceremony_spends_its_attempt() {
+    let root = temp_dir("accept-ceremony-cancel");
+    let a = Arc::new(identity_at(&root, "WORKSTATION"));
+    let b = Arc::new(identity_at(&root, "LAPTOP"));
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let mut window = open_window(0).expect("window");
+    let attempt = *window.attempt_id();
+
+    for spent in 1..=3 {
+        let (begun, begun_rx) = tokio::sync::oneshot::channel::<()>();
+        let (cancel, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let dialer = {
+            let b = Arc::clone(&b);
+            tokio::spawn(async move { stalled_dialer(address, b, attempt, begun).await })
+        };
+        tokio::spawn(async move {
+            let _ = begun_rx.await;
+            let _ = cancel.send(());
+        });
+
+        let accepted = tokio::select! {
+            result = accept_one(&listener, &a, &mut window, 0, 47901, "WORKSTATION") => Some(result),
+            _ = cancel_rx => None,
+        };
+        assert!(
+            accepted.is_none(),
+            "the ceremony was cancelled, not completed"
+        );
+        dialer.abort();
+        assert_eq!(
+            window.pending(),
+            0,
+            "the cancelled ceremony released its pending slot"
+        );
+        assert_eq!(
+            window.attempts(),
+            spent,
+            "a begun ceremony is spent even when cancelled"
+        );
+    }
+    assert!(
+        window.admit(0).is_err(),
+        "three begun ceremonies use the window's budget"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A `PairDecision` envelope with the given sequence, attempt and major version.
+fn decision_object(
+    seq: u64,
+    attempt_id: &[u8],
+    major: u32,
+    addressee: NodeId,
+) -> protocol::wire::PairingEnvelope {
+    protocol::wire::PairingEnvelope {
+        seq,
+        attempt_id: attempt_id.to_vec(),
+        major,
+        minor: protocol::limits::PROTOCOL_MINOR,
+        payload: Some(protocol::wire::pairing_envelope::Payload::Decision(
+            protocol::wire::PairDecision {
+                approved: true,
+                peer_node_id: addressee.as_bytes().to_vec(),
+            },
+        )),
+    }
+}
+
+/// One real opener approval against a hand-driven dialer.
+///
+/// The dialer sets the opener up through the legacy Hello exchange (`legacy_write`), waits
+/// for the opener's own `PairDecision`, and then answers with `answer` instead of a valid
+/// decision. `answer` is the only variable: a valid one must complete the ceremony, a
+/// forged one must be refused before the caller could persist any trust.
+async fn approve_against(
+    listener: &TcpListener,
+    address: std::net::SocketAddr,
+    opener: &NodeIdentity,
+    dialer: &NodeIdentity,
+    answer: impl FnOnce(Vec<u8>) -> protocol::wire::PairingEnvelope,
+) -> Result<identity::PairedPeer, PairError> {
+    let mut window = open_window(0).expect("window");
+    let opener_half = async {
+        let driver = accept_one(listener, opener, &mut window, 0, 47901, "WORKSTATION").await?;
+        driver.approve().await
+    };
+    let dialer_half = async {
+        let connector = TlsConnector::from(Arc::new(
+            pairing_client_config(dialer).expect("client config"),
+        ));
+        let tcp = TcpStream::connect(address).await.expect("connect");
+        let mut stream = connector
+            .connect(identity::server_name(address.ip()), tcp)
+            .await
+            .expect("TLS");
+        // The opener sends its Hello first; replying with a legacy Hello reaches `Comparing`
+        // without the commitment ceremony, which none of these cases exercise.
+        let hello = legacy_read(&mut stream).await;
+        legacy_write(&mut stream, dialer.node_id(), hello.attempt_id.clone()).await;
+        let _opener_decision = legacy_read(&mut stream).await;
+        write_object(&mut stream, &answer(hello.attempt_id)).await;
+    };
+    let (opener_result, ()) = tokio::join!(opener_half, dialer_half);
+    opener_result
+}
+
+/// The decision the deployed ceremony writes — `seq = 1`, its own attempt, this node as the
+/// addressee — completes a real approval. This is the control: the fixture can succeed, so
+/// the refusals below are the guard and not a broken ceremony.
+#[tokio::test(flavor = "current_thread")]
+async fn the_shipped_decision_shape_completes_a_real_approval() {
+    let root = temp_dir("decision-control");
+    let a = identity_at(&root, "WORKSTATION");
+    let b = identity_at(&root, "LAPTOP");
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let paired = approve_against(&listener, address, &a, &b, |attempt| {
+        decision_object(1, &attempt, protocol::limits::PROTOCOL_MAJOR, a.node_id())
+    })
+    .await
+    .expect("the deployed decision shape is accepted");
+    assert_eq!(paired.node_id, b.node_id());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A decision whose envelope does not belong to this ceremony never reaches the FSM, so no
+/// caller can commit trust on it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_decision_outside_the_ceremony_is_refused_before_trust() {
+    let root = temp_dir("decision-forged");
+    let a = identity_at(&root, "WORKSTATION");
+    let b = identity_at(&root, "LAPTOP");
+    for case in [
+        "reveal-sequence",
+        "zero-sequence",
+        "foreign-attempt",
+        "wrong-major",
+    ] {
+        let listener = bind("127.0.0.1:0".parse().expect("address"))
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let result = approve_against(&listener, address, &a, &b, |attempt| match case {
+            // The Reveal's sequence number is not a decision.
+            "reveal-sequence" => {
+                decision_object(2, &attempt, protocol::limits::PROTOCOL_MAJOR, a.node_id())
+            }
+            "zero-sequence" => {
+                decision_object(0, &attempt, protocol::limits::PROTOCOL_MAJOR, a.node_id())
+            }
+            "foreign-attempt" => {
+                let mut foreign = attempt;
+                foreign[0] ^= 1;
+                decision_object(1, &foreign, protocol::limits::PROTOCOL_MAJOR, a.node_id())
+            }
+            "wrong-major" => decision_object(
+                1,
+                &attempt,
+                protocol::limits::PROTOCOL_MAJOR + 1,
+                a.node_id(),
+            ),
+            other => panic!("unknown case {other}"),
+        })
+        .await;
+        match result {
+            Err(PairError::Protocol(_)) => {}
+            Ok(_) => panic!("{case}: a forged decision was accepted"),
+            Err(error) => panic!("{case}: expected a protocol refusal, got {error}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A Decision sent where the reply Hello belongs is refused by the ceremony's phase check.
+#[tokio::test(flavor = "current_thread")]
+async fn a_decision_before_the_hello_is_refused() {
+    let root = temp_dir("decision-phase");
+    let a = identity_at(&root, "WORKSTATION");
+    let b = identity_at(&root, "LAPTOP");
+    let listener = bind("127.0.0.1:0".parse().expect("address"))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let mut window = open_window(0).expect("window");
+    let opener_half =
+        async { accept_one(&listener, &a, &mut window, 0, 47901, "WORKSTATION").await };
+    let dialer_half = async {
+        let connector =
+            TlsConnector::from(Arc::new(pairing_client_config(&b).expect("client config")));
+        let tcp = TcpStream::connect(address).await.expect("connect");
+        let mut stream = connector
+            .connect(identity::server_name(address.ip()), tcp)
+            .await
+            .expect("TLS");
+        let hello = legacy_read(&mut stream).await;
+        write_object(
+            &mut stream,
+            &decision_object(
+                1,
+                &hello.attempt_id,
+                protocol::limits::PROTOCOL_MAJOR,
+                a.node_id(),
+            ),
+        )
+        .await;
+    };
+    let (result, ()) = tokio::join!(opener_half, dialer_half);
+    match result {
+        Err(PairError::Protocol(_)) => {}
+        Ok(_) => panic!("a Decision cannot stand in for the reply Hello"),
+        Err(error) => panic!("expected a protocol refusal, got {error}"),
+    }
     let _ = std::fs::remove_dir_all(root);
 }

@@ -299,8 +299,7 @@ impl PairingDriver {
             return Err(self.failure());
         }
         let envelope = self.stream.read_frame().await?;
-        let decision = decision_of(&envelope)?;
-        let addressee = decision_addressee(&envelope)?;
+        let (decision, addressee) = decision_of(&envelope, self.fsm.attempt_id())?;
         let outputs = self.fsm.handle(PairingInput::RemoteDecision {
             approved: decision,
             peer_node_id: addressee,
@@ -407,22 +406,72 @@ pub async fn accept_one(
     listen_port: u16,
     local_display_name: &str,
 ) -> Result<PairingDriver, PairError> {
-    window.admit(now_ms).map_err(PairError::Rejected)?;
+    let mut handshake = AdmittedHandshake::new(window, now_ms)?;
     let config = pairing_server_config(identity)?;
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let (tcp, address) = listener.accept().await?;
     let accepted = acceptor.accept(tcp).await.map_err(PairError::Io)?;
+    // The TLS handshake concluded, so this is an attempt from here on, even if the caller
+    // drops the future before the ceremony's first message.
+    handshake.begin_ceremony();
     let result = accept_stream(
         accepted,
         identity,
-        window,
+        handshake.window(),
         Some(address.to_string()),
         listen_port,
         local_display_name,
     )
     .await;
-    window.finish();
+    drop(handshake);
     result
+}
+
+/// The window slot one `accept_one` handshake holds from `admit` to the end of its future.
+///
+/// `PairingWindow::admit` charges `pending + attempts` against a single budget, so the slot
+/// must never leak: an abandoned handshake *releases* it (`pending` only — a failed TLS
+/// accept is not an attempt), while a ceremony that has begun *spends* it (`finish`), even
+/// when the caller drops the future mid-ceremony. Both paths run from [`Drop`], and
+/// `PairingWindow::finish` saturates, so the slot is retired exactly once.
+struct AdmittedHandshake<'a> {
+    window: &'a mut PairingWindow,
+    stage: Stage,
+}
+
+enum Stage {
+    /// Admitted; the TLS handshake has not completed.
+    Admitted,
+    /// The ceremony is running: the window spends an attempt.
+    Ceremony,
+}
+
+impl<'a> AdmittedHandshake<'a> {
+    fn new(window: &'a mut PairingWindow, now_ms: u64) -> Result<Self, PairError> {
+        window.admit(now_ms).map_err(PairError::Rejected)?;
+        Ok(Self {
+            window,
+            stage: Stage::Admitted,
+        })
+    }
+
+    fn window(&self) -> &PairingWindow {
+        self.window
+    }
+
+    /// The TLS handshake completed and the ceremony is about to run.
+    fn begin_ceremony(&mut self) {
+        self.stage = Stage::Ceremony;
+    }
+}
+
+impl Drop for AdmittedHandshake<'_> {
+    fn drop(&mut self) {
+        match self.stage {
+            Stage::Admitted => self.window.release_pending(),
+            Stage::Ceremony => self.window.finish(),
+        }
+    }
 }
 
 /// Runs the opener's half of the ceremony on an already-handshaked `pair/1` stream.
@@ -452,10 +501,29 @@ pub async fn accept_stream(
 }
 
 /// Dials a window opener and runs the dialer's half of the ceremony.
+///
+/// `window` is one deadline for the whole dial — configuration, TCP, TLS and the
+/// ceremony — so a peer that accepts the connection and then says nothing cannot hold the
+/// caller past it. A dial that fails for its own reason keeps that error; only running out
+/// of time is [`PairError::Timeout`]. Dropping the returned future closes the socket.
 pub async fn dial(
     address: SocketAddr,
     identity: &NodeIdentity,
     window: Duration,
+    listen_port: u16,
+    local_display_name: &str,
+) -> Result<PairingDriver, PairError> {
+    tokio::time::timeout(
+        window,
+        dial_within(address, identity, listen_port, local_display_name),
+    )
+    .await
+    .map_err(|_| PairError::Timeout)?
+}
+
+async fn dial_within(
+    address: SocketAddr,
+    identity: &NodeIdentity,
     listen_port: u16,
     local_display_name: &str,
 ) -> Result<PairingDriver, PairError> {
@@ -467,16 +535,14 @@ pub async fn dial(
         .await
         .map_err(PairError::Io)?;
     let stream = Stream::Client(Box::new(connected));
-    let ceremony = dialer_ceremony(
+    dialer_ceremony(
         stream,
         identity,
         Some(address.to_string()),
         listen_port,
         local_display_name,
-    );
-    tokio::time::timeout(window, ceremony)
-        .await
-        .map_err(|_| PairError::Timeout)?
+    )
+    .await
 }
 
 async fn opener_ceremony(
@@ -840,23 +906,42 @@ fn hello_of(envelope: &PairingEnvelope) -> Result<RemoteHello, PairError> {
     }
 }
 
-fn decision_of(envelope: &PairingEnvelope) -> Result<bool, PairError> {
+/// The `PairingEnvelope.seq` every producer of this protocol writes for a `PairDecision`.
+///
+/// The field is not a counter: this ceremony writes `1` for both Hello and Decision and `2`
+/// only for the Reveal ([`write_reveal`]), and the peers already deployed do the same.
+/// Accepting the value the protocol actually sends keeps the guard interoperable — a new
+/// value would need a negotiated version that this envelope does not carry.
+const DECISION_SEQ: u64 = 1;
+
+/// The answer to this ceremony's prompt.
+///
+/// `PairDecision` carries no proof of its own, so the envelope is what ties it to the
+/// ceremony: the protocol's major version, the `attempt_id` both sides negotiated, and the
+/// sequence the protocol writes for a Decision. Only then is the payload read, which must
+/// name this node as its addressee.
+fn decision_of(
+    envelope: &PairingEnvelope,
+    attempt_id: &AttemptId,
+) -> Result<(bool, NodeId), PairError> {
+    if envelope.seq != DECISION_SEQ
+        || envelope.major != protocol::limits::PROTOCOL_MAJOR
+        || envelope.attempt_id.as_slice() != *attempt_id
+    {
+        return Err(PairError::Protocol(
+            "invalid decision sequence, version or attempt".into(),
+        ));
+    }
     match &envelope.payload {
-        Some(pairing_envelope::Payload::Decision(decision)) => Ok(decision.approved),
+        Some(pairing_envelope::Payload::Decision(decision)) => Ok((
+            decision.approved,
+            // `PairDecision.peer_node_id` is the addressee (see the ambiguity note in
+            // [`crate::pairing`]).
+            node_id_from_bytes(&decision.peer_node_id)?,
+        )),
         _ => Err(PairError::Protocol(
             "expected PairDecision on the pairing channel".into(),
         )),
-    }
-}
-
-/// The `peer_node_id` of a `PairDecision`, which this implementation reads as the
-/// **addressee** (see the ambiguity note in [`crate::pairing`]).
-fn decision_addressee(envelope: &PairingEnvelope) -> Result<NodeId, PairError> {
-    match &envelope.payload {
-        Some(pairing_envelope::Payload::Decision(decision)) => {
-            node_id_from_bytes(&decision.peer_node_id)
-        }
-        _ => Err(PairError::Protocol("expected PairDecision".into())),
     }
 }
 
@@ -939,12 +1024,64 @@ mod commitment_tests {
         let mut wrong = original.clone();
         wrong.major = protocol::limits::PROTOCOL_MAJOR + 1;
         assert!(reveal_of(&wrong, &context, true, &commitment).is_err());
+        let ceremony_attempt = context.window_attempt;
         let mut next = context;
         next.channel[0] ^= 1;
         assert!(reveal_of(&original, &next, true, &commitment).is_err());
         // Once Comparing begins only a Decision is accepted, never a replayed reveal.
-        assert!(decision_of(&original).is_err());
+        assert!(decision_of(&original, &ceremony_attempt).is_err());
         assert!(hello_of(&original).is_err());
+    }
+
+    /// The sequence/attempt/version the shipped ceremony actually writes for a Decision is
+    /// accepted, and every envelope that does not belong to this ceremony is refused before
+    /// the FSM sees a payload. `1` is what `PairingDriver::envelope`/`envelope_of` write;
+    /// `2` belongs to the Reveal, so it must not pass as a decision.
+    #[test]
+    fn a_decision_belongs_to_the_ceremony_that_asked_for_it() {
+        let attempt = [3u8; 16];
+        let decision = |seq: u64, attempt_id: &[u8], major: u32| PairingEnvelope {
+            seq,
+            attempt_id: attempt_id.to_vec(),
+            major,
+            minor: protocol::limits::PROTOCOL_MINOR,
+            payload: Some(pairing_envelope::Payload::Decision(
+                protocol::wire::PairDecision {
+                    approved: true,
+                    peer_node_id: vec![7; 32],
+                },
+            )),
+        };
+
+        let shipped = decision(1, &attempt, protocol::limits::PROTOCOL_MAJOR);
+        let (approved, addressee) =
+            decision_of(&shipped, &attempt).expect("the deployed producer's decision");
+        assert!(approved);
+        assert_eq!(addressee, NodeId::new([7; 32]));
+
+        let mut wrong_attempt = attempt;
+        wrong_attempt[0] ^= 1;
+        let refused = [
+            decision(2, &attempt, protocol::limits::PROTOCOL_MAJOR),
+            decision(0, &attempt, protocol::limits::PROTOCOL_MAJOR),
+            decision(1, &wrong_attempt, protocol::limits::PROTOCOL_MAJOR),
+            decision(1, &[], protocol::limits::PROTOCOL_MAJOR),
+            decision(1, &attempt, protocol::limits::PROTOCOL_MAJOR + 1),
+        ];
+        for envelope in refused {
+            assert!(
+                decision_of(&envelope, &attempt).is_err(),
+                "a decision outside this ceremony must be refused: seq={} len={}",
+                envelope.seq,
+                envelope.attempt_id.len()
+            );
+        }
+        let mut truncated = shipped.clone();
+        truncated.attempt_id.pop();
+        assert!(decision_of(&truncated, &attempt).is_err());
+        let mut not_a_decision = shipped.clone();
+        not_a_decision.payload = Some(pairing_envelope::Payload::Hello(PairHello::default()));
+        assert!(decision_of(&not_a_decision, &attempt).is_err());
     }
 
     #[test]
