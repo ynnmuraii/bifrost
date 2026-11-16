@@ -14,7 +14,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Receiver leases reject expired renewals and terminally invalid input batches release the receiver before the failure acknowledgement; local ownership respects `can_own` and required input capabilities.
 - Pairing uses one ceremony deadline and releases admission on early failure. A durable pairing remains paired if starting the link fails, and the window shows the correlated result or link warning.
 - Pending layout edits retain their original revision and author across restarts. Legacy or damaged pending files are preserved for manual resolution; save acknowledgements wait for durable completion without blocking the session loop.
-- Each window exposes an applied layout revision only after its local save succeeds; input, ping and release stay responsive while these layout writes wait for the configuration lock.
+- While a local layout write is pending, the window retains its previous view. After a failed attempt it shows the current in-memory layout and the error, allowing another edit; only a successful save acknowledgement confirms durability. Input, ping and release remain responsive while a layout write waits for the configuration lock.
 - A clipboard-follow request overtaken by an ownership change receives a correlated refusal, allowing a retry on the next entry without delivering to the former owner.
 - Native injection accounting retains possibly pressed input after an uncertain send and reports confirmed queue/send outcomes rather than assuming every requested release succeeded. This does not prove physical input was applied.
 - On Unix, tray readiness requires the live tray's readiness lock rather than a PID that may have been reused.
@@ -29,7 +29,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Приёмная аренда отклоняет просроченные продления, а при окончательно недопустимой пачке ввода освобождает приёмник до ответа об ошибке; локальное владение учитывает `can_own` и необходимые возможности ввода.
 - Сопряжение использует единый срок церемонии и освобождает слот при ранней ошибке. После сохранения доверия ошибка запуска связи не отменяет сопряжение: окно показывает связанный результат или предупреждение.
 - Отложенная правка схемы сохраняет исходные ревизию и автора после перезапуска. Старый или повреждённый файл правки сохраняется для ручного решения; подтверждение записи ждёт сохранения без блокировки цикла сеанса.
-- Окно показывает применённую ревизию схемы только после успешного локального сохранения; ввод, ping и освобождение управления остаются доступными, пока сохранение схемы ждёт блокировку config.toml.
+- Пока локальная запись схемы ожидает завершения, окно сохраняет прежний вид. После ошибки оно показывает текущую схему в памяти и ошибку, позволяя повторить правку; только успешное подтверждение записи гарантирует сохранение. Ввод, ping и освобождение управления остаются доступными, пока запись схемы ждёт блокировку config.toml.
 - Запрос буфера при смене владельца получает связанный отказ, поэтому при следующем входе можно повторить передачу без отправки прежнему владельцу.
 - Учёт нативного ввода сохраняет возможно нажатые клавиши и кнопки при неоднозначной отправке и сообщает подтверждённые результаты очереди или отправки, не считая каждый запрос отпускания успешным. Это не доказывает физическое применение ввода.
 - На Unix готовность значка в трее определяется блокировкой действующего процесса, а не PID, который мог быть использован повторно.

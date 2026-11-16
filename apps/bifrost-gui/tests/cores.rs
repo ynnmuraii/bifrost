@@ -866,25 +866,22 @@ fn the_first_owner_layout_apply_reaches_both_windows() {
     assert_eq!(follower_doc.revision, owner.view().editor.revision);
 }
 
+fn normalized_links(mut links: Vec<config::LinkConfig>, local: &str) -> Vec<config::LinkConfig> {
+    let local = config::node_id_from_hex(local).expect("local node id");
+    for link in &mut links {
+        for endpoint in [&mut link.from, &mut link.to] {
+            let node = config::parse_node_ref(&endpoint.node, &local).expect("link node");
+            endpoint.node = config::peer_reference(node.as_bytes());
+        }
+    }
+    links
+}
+
 /// A follower must not expose an uncommitted topology while its persistence worker is blocked.
 #[test]
 fn a_follower_keeps_its_committed_gui_topology_while_storage_is_locked() {
     use protocol::ipc::{self, gui_frame::Msg};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    fn normalized_links(
-        mut links: Vec<config::LinkConfig>,
-        local: &str,
-    ) -> Vec<config::LinkConfig> {
-        let local = config::node_id_from_hex(local).expect("local node id");
-        for link in &mut links {
-            for endpoint in [&mut link.from, &mut link.to] {
-                let node = config::parse_node_ref(&endpoint.node, &local).expect("link node");
-                endpoint.node = config::peer_reference(node.as_bytes());
-            }
-        }
-        links
-    }
 
     let _serial = serial();
     let mut lab = Lab::restored_owner_layout("follower-durability");
@@ -1141,6 +1138,136 @@ fn a_follower_keeps_its_committed_gui_topology_while_storage_is_locked() {
             expected_gui_link.bidirectional
         )
     );
+}
+
+/// After a real failed write, another normal GUI edit can use the current topology.
+#[test]
+fn a_new_gui_edit_recovers_after_a_layout_write_failure() {
+    let _serial = serial();
+    let lab = Lab::restored_owner_layout("gui-write-recovery");
+    let mut owner = bridge_for(lab.a_root());
+    wait_for(&mut owner, "the restored owner and initial map", |view| {
+        (view.status.as_ref().is_some_and(|status| {
+            status.connected && status.is_owner && status.layout_revision == 1
+        }) && view.editor.revision == 1
+            && view.editor.nodes.len() == 2)
+            .then_some(())
+    });
+
+    let config_path = lab.a_root().join("config/config.toml");
+    let original = std::fs::read(&config_path).expect("original configuration");
+    {
+        let _held = config::FileLock::acquire(&config_path).expect("configuration lock");
+        std::fs::remove_file(&config_path).expect("remove primary");
+        std::fs::create_dir(&config_path).expect("block the primary write");
+    }
+    let target = {
+        let editor = &owner.view().editor;
+        let this = editor
+            .nodes
+            .iter()
+            .position(|node| node.node_id == lab.a_id)
+            .unwrap();
+        bifrost_gui::map::Pt::new(
+            editor.placement[this].x + editor.shapes[this].w,
+            editor.placement[this].y + 12.5,
+        )
+    };
+    owner.view_mut().outcome = None;
+    owner.dispatch(
+        Action::MoveNode {
+            node_id: lab.b_id.clone(),
+            x: target.x,
+            y: target.y,
+        },
+        Instant::now(),
+    );
+    owner.dispatch(Action::DropNode(lab.b_id.clone()), Instant::now());
+    wait_for(&mut owner, "the write failure", |view| {
+        view.outcome.as_ref().filter(|outcome| !outcome.ok).cloned()
+    });
+    assert_eq!(
+        owner.view().outcome.as_ref().unwrap().text,
+        ui_text::text(owner.view().look.language, ui_text::Key::LayoutWriteFailed)
+    );
+    let applied = ctl(lab.a_root(), "layout show");
+    assert!(
+        applied
+            .split_whitespace()
+            .any(|field| field == "revision=2"),
+        "the rejected save must have reached the in-memory topology: {applied}"
+    );
+    {
+        let _held = config::FileLock::acquire(&config_path).expect("configuration lock");
+        std::fs::remove_dir(&config_path).expect("remove the write blocker");
+        std::fs::write(&config_path, original).expect("restore primary");
+    }
+
+    drop(owner);
+    let mut owner = bridge_for(lab.a_root());
+    wait_for(&mut owner, "a reconnected owner and map", |view| {
+        (view
+            .status
+            .as_ref()
+            .is_some_and(|status| status.connected && status.is_owner)
+            && view.editor.revision > 0
+            && view.editor.nodes.len() == 2)
+            .then_some(())
+    });
+    let target = {
+        let editor = &owner.view().editor;
+        let this = editor
+            .nodes
+            .iter()
+            .position(|node| node.node_id == lab.a_id)
+            .unwrap();
+        let peer = editor
+            .nodes
+            .iter()
+            .position(|node| node.node_id == lab.b_id)
+            .unwrap();
+        bifrost_gui::map::Pt::new(
+            editor.placement[this].x - editor.shapes[peer].w,
+            editor.placement[this].y + 12.5,
+        )
+    };
+    owner.view_mut().outcome = None;
+    owner.dispatch(
+        Action::MoveNode {
+            node_id: lab.b_id.clone(),
+            x: target.x,
+            y: target.y,
+        },
+        Instant::now(),
+    );
+    let draft: config::TopologyConfig =
+        toml::from_str(&owner.view().layout_toml()).expect("normal GUI draft");
+    let expected_links = normalized_links(draft.links, &lab.a_id);
+    assert_eq!(expected_links.len(), 1, "the new edit changes the edge");
+    owner.dispatch(Action::DropNode(lab.b_id.clone()), Instant::now());
+    let failure = wait_for(&mut owner, "the new edit's verdict", |view| {
+        if view.editor.revision == 3 && view.editor.save.sent.is_none() {
+            Some(None)
+        } else {
+            view.outcome
+                .as_ref()
+                .filter(|outcome| !outcome.ok)
+                .map(|outcome| Some(outcome.text.clone()))
+        }
+    });
+    assert!(
+        failure.is_none(),
+        "the normal edit was rejected: {failure:?}"
+    );
+    let saved = config::Config::load(&config_path).expect("durable configuration");
+    assert_eq!(saved.topology.revision, 3);
+    assert_eq!(
+        normalized_links(saved.topology.links, &lab.a_id),
+        expected_links
+    );
+    let visible: config::TopologyConfig =
+        toml::from_str(&owner.view().layout_toml()).expect("visible GUI topology");
+    assert_eq!(normalized_links(visible.links, &lab.a_id), expected_links);
 }
 
 /// The pairing wizard, driven through the view model, between two unpaired cores.

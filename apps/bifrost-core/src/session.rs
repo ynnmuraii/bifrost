@@ -709,7 +709,7 @@ pub struct Session {
     gui_status: Option<protocol::ipc::Status>,
     /// The last topology document sent to the GUI, including same-revision display changes.
     gui_topology: Option<protocol::ipc::TopologyDoc>,
-    /// Last GUI-visible document while an applied layout is waiting for durable storage.
+    /// Last finished GUI document while a newer applied layout write is pending.
     gui_layout_fence: Option<GuiLayoutFence>,
     /// This node's identity: the pairing ceremony needs the key and the certificate.
     identity: Arc<identity::NodeIdentity>,
@@ -2157,7 +2157,7 @@ impl Session {
         if self
             .gui_layout_fence
             .as_ref()
-            .is_none_or(|fence| self.persistence.layout_is_durable(fence.target))
+            .is_none_or(|fence| self.persistence.layout_write_finished(fence.target))
         {
             let document = self.gui_topology_doc_for(previous).await;
             self.gui_layout_fence = Some(GuiLayoutFence {
@@ -6450,21 +6450,41 @@ mod persistence_completion_tests {
         follower.manager.add_peer(owner_record).await.unwrap();
         owner.manager.add_peer(follower_record).await.unwrap();
         let connection_id = tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut owner_connection, mut follower_connection) = (None, None);
             loop {
-                if let Some(LinkEvent::Up {
-                    peer,
-                    connection_id,
-                    ..
-                }) = follower.session.link_events.recv().await
+                tokio::select! {
+                    event = owner.session.link_events.recv() => match event {
+                        Some(LinkEvent::Up { peer, connection_id, .. }) if peer == follower_id => {
+                            owner_connection = Some(connection_id);
+                        }
+                        Some(LinkEvent::Down { peer, .. }) if peer == follower_id => {
+                            owner_connection = None;
+                        }
+                        Some(_) => {}
+                        None => panic!("owner link events closed"),
+                    },
+                    event = follower.session.link_events.recv() => match event {
+                        Some(LinkEvent::Up { peer, connection_id, .. }) if peer == owner_id => {
+                            follower_connection = Some(connection_id);
+                        }
+                        Some(LinkEvent::Down { peer, .. }) if peer == owner_id => {
+                            follower_connection = None;
+                        }
+                        Some(_) => {}
+                        None => panic!("follower link events closed"),
+                    },
+                }
+                if owner_connection.is_some()
+                    && owner_connection == follower_connection
+                    && owner.manager.handle(&follower_id).await.is_some()
+                    && follower.manager.handle(&owner_id).await.is_some()
                 {
-                    if peer == owner_id {
-                        break connection_id;
-                    }
+                    break follower_connection.expect("matching authenticated connection");
                 }
             }
         })
         .await
-        .expect("authenticated follower connection");
+        .expect("authenticated connection on both peers");
         follower
             .session
             .layout_connections
@@ -6605,12 +6625,10 @@ mod persistence_completion_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gui_keeps_committed_layout_on_write_failure_until_retry_succeeds() {
+    async fn gui_exposes_failed_layout_with_error_after_the_write_finishes() {
         let mut fixture = test_support::build_coordinator("gui-fence-error").await;
         let path = fixture.session.paths.config_file();
-        let original_config = config::Config::load(&path).expect("fixture configuration");
         let previous = fixture.session.layout_state.applied();
-        let old_doc = fixture.session.gui_topology_doc().await;
         std::fs::remove_file(&path).expect("remove primary");
         std::fs::create_dir(&path).expect("block primary write");
         let reply = deferred(
@@ -6622,30 +6640,22 @@ mod persistence_completion_tests {
         assert!(
             matches!(&reply.await.unwrap(), ctl::Response::Error { code, .. } if code == "LAYOUT_WRITE_FAILED")
         );
-        assert_eq!(fixture.session.gui_topology_doc().await, old_doc);
-        let status = fixture.session.gui_status().await;
-        assert_eq!(status.layout_revision, previous.revision);
-        assert_eq!(status.last_error_code, "LAYOUT_WRITE_FAILED");
-        std::fs::remove_dir(&path).expect("remove write blocker");
-        original_config.save(&path).expect("restore primary");
-        fixture
-            .session
-            .persistence
-            .observe_layout(&fixture.session.layout_state, &fixture.session.layout);
-        fixture
-            .session
-            .persistence
-            .wait_layout(&fixture.session.layout_state)
-            .await
-            .unwrap()
-            .expect("retry succeeded");
+        let failed_pair = fixture.session.layout_state.applied();
         assert_eq!(
             fixture.session.gui_topology_doc().await.revision,
-            fixture.session.layout_state.applied().revision
+            failed_pair.revision
         );
-        assert_ne!(
+        let status = fixture.session.gui_status().await;
+        assert_eq!(status.layout_revision, failed_pair.revision);
+        assert_eq!(status.last_error_code, "LAYOUT_WRITE_FAILED");
+        fixture.session.publish_gui_state().await;
+        assert_eq!(
             fixture.session.gui_status().await.last_error_code,
             "LAYOUT_WRITE_FAILED"
+        );
+        assert_eq!(
+            fixture.session.gui_topology_doc().await.revision,
+            failed_pair.revision
         );
         fixture.close().await;
     }
@@ -6656,7 +6666,6 @@ mod persistence_completion_tests {
         let path = fixture.session.paths.config_file();
         let original_config = config::Config::load(&path).expect("fixture configuration");
         let initial = fixture.session.layout_state.applied();
-        let old_doc = fixture.session.gui_topology_doc().await;
         std::fs::remove_file(&path).expect("remove primary");
         std::fs::create_dir(&path).expect("block primary write");
         let first = deferred(
@@ -6669,6 +6678,7 @@ mod persistence_completion_tests {
             matches!(&first.await.unwrap(), ctl::Response::Error { code, .. } if code == "LAYOUT_WRITE_FAILED")
         );
         let failed_pair = fixture.session.layout_state.applied();
+        let failed_doc = fixture.session.gui_topology_doc().await;
         assert_eq!(
             fixture.session.gui_status().await.last_error_code,
             "LAYOUT_WRITE_FAILED"
@@ -6692,12 +6702,12 @@ mod persistence_completion_tests {
             "newer edit waits for its own write"
         );
         let status = fixture.session.gui_status().await;
-        assert_eq!(status.layout_revision, initial.revision);
+        assert_eq!(status.layout_revision, failed_pair.revision);
         assert_ne!(
             status.last_error_code, "LAYOUT_WRITE_FAILED",
             "an older failed intent must not be reported as this one"
         );
-        assert_eq!(fixture.session.gui_topology_doc().await, old_doc);
+        assert_eq!(fixture.session.gui_topology_doc().await, failed_doc);
         drop(held);
         assert!(matches!(second.await.unwrap(), ctl::Response::Status(_)));
         assert_eq!(

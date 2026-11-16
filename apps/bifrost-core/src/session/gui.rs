@@ -10,9 +10,9 @@
 //! # Pushes
 //!
 //! Once per turn, [`Session::publish_gui_state`] sends changed `Status` and `TopologyDoc`.
-//! While a layout write is pending or has failed, both report the last locally committed
-//! document; other session activity remains responsive. The live replicated topology and
-//! the durable acknowledgement are separate from this GUI view.
+//! While a layout write is pending, both report the view from the last finished write;
+//! other session activity remains responsive. After a failed write the current document is
+//! visible with its error, but this does not imply a durable acknowledgement.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -281,9 +281,8 @@ impl Session {
                         .map(|(code, _)| code.clone())
                 })
                 .or_else(|| {
-                    self.gui_layout_fence
-                        .as_ref()
-                        .is_some_and(|fence| self.persistence.layout_write_failed(fence.target))
+                    self.persistence
+                        .layout_write_failed(self.layout_state.applied())
                         .then(|| "LAYOUT_WRITE_FAILED".to_owned())
                 })
                 .or_else(|| {
@@ -394,16 +393,17 @@ impl Session {
             .collect()
     }
 
-    /// The last GUI-visible layout while the latest applied pair is not yet durable.
+    /// The last GUI-visible layout while the latest applied write is still pending.
     fn frozen_gui_layout(&self) -> Option<&super::GuiLayoutFence> {
         self.gui_layout_fence
             .as_ref()
-            .filter(|fence| !self.persistence.layout_is_durable(fence.target))
+            .filter(|fence| !self.persistence.layout_write_finished(fence.target))
     }
 
-    /// The layout editor's last locally committed document, with its displays and links.
+    /// The layout editor's document, with its displays and links.
     ///
-    /// While the current write is pending or failed, this returns the previous committed view.
+    /// A pending write keeps the prior finished view; a failed write exposes the current view
+    /// with an error so the editor can make a subsequent edit against the actual applied pair.
     pub(crate) async fn gui_topology_doc(&self) -> ipc::TopologyDoc {
         if let Some(fence) = self.frozen_gui_layout() {
             return fence.document.clone();
@@ -1086,7 +1086,7 @@ impl Session {
         if self
             .gui_layout_fence
             .as_ref()
-            .is_some_and(|fence| self.persistence.layout_is_durable(fence.target))
+            .is_some_and(|fence| self.persistence.layout_write_finished(fence.target))
         {
             self.gui_layout_fence = None;
         }

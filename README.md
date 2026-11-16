@@ -87,7 +87,7 @@ New peers use commitment/reveal SAS; a visible GUI/CLI warning identifies the le
 
 If the window reports that pairing was saved but the link could not start, trust was saved; the computers are paired even though the connection needs attention. A rejected or failed pairing is reported separately.
 
-Each computer's window shows a new applied layout revision only after that computer has saved it locally. If the configuration is locked by another writer, input, ping and release handling continue while that layout save waits.
+While a local layout write is pending, the window retains its previous view. If the attempt fails, it shows the current in-memory layout and the error, so you can correct the storage problem and edit again. Only a successful save acknowledgement confirms that the layout was saved locally. Input, ping and release handling continue while a layout write waits for the configuration lock.
 
 An older or damaged `layout.pending.toml` beside `config.toml` cannot be restored safely automatically; older files do not record the original base. Bifrost leaves that file untouched and reports that it needs manual resolution. Keep a copy, inspect the pending edit, and move the file out of the configuration directory before recreating the intended change; it is not applied automatically.
 

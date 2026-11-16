@@ -445,11 +445,15 @@ impl Persistence {
                 && state.durable_layout == Some(key)
         }
     }
-    /// Whether the newest written intent is durable and applies this GUI document.
-    pub fn layout_is_durable(&self, applied: Pair) -> bool {
+    /// The latest intent for this GUI document has finished, with success or failure.
+    pub fn layout_write_finished(&self, applied: Pair) -> bool {
         let state = self.intent.lock().expect("the intent slot");
-        state.submitted_layout == state.durable_layout
-            && state.durable_layout.is_some_and(|key| key.0 == applied)
+        state.submitted_layout.is_some_and(|key| {
+            key.0 == applied
+                && (state.durable_layout == Some(key)
+                    || state.failed_layout == Some(key)
+                    || state.worker_gone.is_some())
+        })
     }
 
     /// A write failure belonging to the current layout intent remains visible until recovery.
