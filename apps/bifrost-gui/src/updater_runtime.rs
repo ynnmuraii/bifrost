@@ -9,6 +9,58 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use ui_text::{fill, Key};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Notice<'a> {
+    Empty,
+    RestartGui,
+    RestartCore,
+    Remote {
+        requester: &'a str,
+        version: &'a str,
+        detail: &'a str,
+    },
+    Other(&'a str),
+}
+
+impl<'a> Notice<'a> {
+    pub(crate) fn parse(value: &'a str) -> Self {
+        if value.is_empty() {
+            Self::Empty
+        } else if value.starts_with("restart-gui-core:") {
+            Self::RestartCore
+        } else if value.starts_with("restart-gui:") {
+            Self::RestartGui
+        } else {
+            let mut fields = value.splitn(4, '\t');
+            if fields.next() == Some("remote-update") {
+                if let (Some(requester), Some(version), Some(detail)) =
+                    (fields.next(), fields.next(), fields.next())
+                {
+                    return Self::Remote {
+                        requester,
+                        version,
+                        detail,
+                    };
+                }
+            }
+            Self::Other(value)
+        }
+    }
+
+    pub(crate) fn visible(&self) -> bool {
+        !matches!(self, Self::Empty | Self::RestartGui | Self::RestartCore)
+    }
+}
+
+pub(crate) fn active_update_rows(status: &protocol::ipc::Status) -> bool {
+    status.update_nodes.iter().any(|row| {
+        matches!(
+            row.status.as_str(),
+            "pending" | "downloading" | "restarting"
+        )
+    })
+}
+
 pub(crate) static RESTART: AtomicBool = AtomicBool::new(false);
 static START_CORE: AtomicBool = AtomicBool::new(true);
 static TARGET: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -58,14 +110,11 @@ impl Runtime {
         });
     }
     pub fn action(&mut self, action: Action, bridge: &mut Bridge, ctx: &egui::Context) {
-        let mesh_busy = bridge.view().status.as_ref().is_some_and(|status| {
-            status.update_nodes.iter().any(|row| {
-                matches!(
-                    row.status.as_str(),
-                    "pending" | "downloading" | "restarting"
-                )
-            })
-        });
+        let mesh_busy = bridge
+            .view()
+            .status
+            .as_ref()
+            .is_some_and(active_update_rows);
         if mesh_busy
             && matches!(
                 action,
@@ -187,11 +236,9 @@ impl Runtime {
         }
         ctx.request_repaint_after(self.coordinator_due.saturating_duration_since(now));
         if self.external_core_restart.is_none()
-            && bridge
-                .view()
-                .status
-                .as_ref()
-                .is_some_and(|status| status.update_notice.starts_with("restart-gui-core:"))
+            && bridge.view().status.as_ref().is_some_and(|status| {
+                matches!(Notice::parse(&status.update_notice), Notice::RestartCore)
+            })
         {
             self.external_core_restart = Some(now);
             self.busy = true;
@@ -199,12 +246,9 @@ impl Runtime {
         }
         if let Some(started) = self.external_core_restart {
             // The old status is retained across disconnect; only the new core clears its notice.
-            if bridge
-                .view()
-                .status
-                .as_ref()
-                .is_some_and(|status| !status.update_notice.starts_with("restart-gui-core:"))
-            {
+            if bridge.view().status.as_ref().is_some_and(|status| {
+                !matches!(Notice::parse(&status.update_notice), Notice::RestartCore)
+            }) {
                 START_CORE.store(false, Ordering::Release);
                 RESTART.store(true, Ordering::Release);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -217,11 +261,9 @@ impl Runtime {
             }
         }
         if self.stopping.is_none()
-            && bridge
-                .view()
-                .status
-                .as_ref()
-                .is_some_and(|status| status.update_notice.starts_with("restart-gui:"))
+            && bridge.view().status.as_ref().is_some_and(|status| {
+                matches!(Notice::parse(&status.update_notice), Notice::RestartGui)
+            })
             && TARGET.get().is_some()
         {
             let paths = bridge.view().config.paths.clone();
@@ -386,6 +428,29 @@ pub(crate) fn restart(args: &[String]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_preserve_restart_prefix_and_legacy_remote_fallback() {
+        assert_eq!(Notice::parse("restart-gui:any suffix"), Notice::RestartGui);
+        assert_eq!(Notice::parse("restart-gui-core:"), Notice::RestartCore);
+        assert_eq!(Notice::parse("restart-gui-core:x\ty"), Notice::RestartCore);
+        assert_eq!(
+            Notice::parse("restart-gui-core"),
+            Notice::Other("restart-gui-core")
+        );
+        assert_eq!(
+            Notice::parse("remote-update\tpeer\t0.4.0\tfirst\tsecond"),
+            Notice::Remote {
+                requester: "peer",
+                version: "0.4.0",
+                detail: "first\tsecond"
+            }
+        );
+        assert_eq!(
+            Notice::parse("remote-update\tpeer\t0.4.0"),
+            Notice::Other("remote-update\tpeer\t0.4.0")
+        );
+    }
     #[test]
     fn restart_retains_config_flags() {
         let args = vec!["--root".into(), "scratch folder".into()];

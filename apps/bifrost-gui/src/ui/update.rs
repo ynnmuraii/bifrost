@@ -2,6 +2,7 @@
 use super::theme::{fam, font, Palette};
 use super::widgets::{self, Kind};
 use crate::updater::{Action as Update, State, RELEASES};
+use crate::updater_runtime::{active_update_rows, Notice};
 use crate::view_model::{Action, ViewModel};
 use eframe::egui;
 use ui_text::{fill, text, Key};
@@ -163,12 +164,7 @@ pub(super) fn settings(
 fn mesh_busy(vm: &ViewModel) -> bool {
     vm.status.as_ref().is_some_and(|status| {
         (!status.update_notice.is_empty() && status.update_nodes.is_empty())
-            || status.update_nodes.iter().any(|node| {
-                matches!(
-                    node.status.as_str(),
-                    "pending" | "downloading" | "restarting"
-                )
-            })
+            || active_update_rows(status)
     })
 }
 
@@ -180,18 +176,18 @@ fn checked_release(vm: &ViewModel) -> Option<&crate::updater::Release> {
 }
 
 fn remote_notice(lang: ui_text::Lang, notice: &str) -> String {
-    let mut fields = notice.splitn(4, '\t');
-    if fields.next() == Some("remote-update") {
-        if let (Some(requester), Some(version), Some(detail)) =
-            (fields.next(), fields.next(), fields.next())
-        {
-            let mut message = fill(lang, Key::RemoteUpdateFromVersion, &[&requester, &version]);
-            if !detail.is_empty() {
-                message.push_str(" · ");
-                message.push_str(detail);
-            }
-            return message;
+    if let Notice::Remote {
+        requester,
+        version,
+        detail,
+    } = Notice::parse(notice)
+    {
+        let mut message = fill(lang, Key::RemoteUpdateFromVersion, &[&requester, &version]);
+        if !detail.is_empty() {
+            message.push_str(" · ");
+            message.push_str(detail);
         }
+        return message;
     }
     fill(lang, Key::RemoteUpdateNotice, &[&notice])
 }
@@ -199,10 +195,7 @@ fn remote_notice(lang: ui_text::Lang, notice: &str) -> String {
 fn progress(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel) {
     let Some(status) = &vm.status else { return };
     let lang = vm.look.language;
-    if !status.update_notice.is_empty()
-        && !status.update_notice.starts_with("restart-gui:")
-        && !status.update_notice.starts_with("restart-gui-core:")
-    {
+    if Notice::parse(&status.update_notice).visible() {
         widgets::hint(ui, pal, &remote_notice(lang, &status.update_notice));
     }
     for node in &status.update_nodes {
@@ -256,10 +249,7 @@ fn notes_job(pal: &Palette, notes: &str, width: f32) -> egui::text::LayoutJob {
 }
 pub(super) fn notice(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
     let remote_notice = vm.status.as_ref().is_some_and(|status| {
-        !status.update_nodes.is_empty()
-            || (!status.update_notice.is_empty()
-                && !status.update_notice.starts_with("restart-gui:")
-                && !status.update_notice.starts_with("restart-gui-core:"))
+        !status.update_nodes.is_empty() || Notice::parse(&status.update_notice).visible()
     });
     if !vm.update_notice && !remote_notice && vm.unpair_notice.is_none() {
         return;
@@ -348,6 +338,28 @@ mod tests {
             remote_notice(ui_text::Lang::En, "Older core notice"),
             "Update request from another computer: Older core notice",
         );
+        assert_eq!(
+            remote_notice(
+                ui_text::Lang::En,
+                "remote-update\tLAPTOP\t0.4.0\tpart one\tpart two"
+            ),
+            format!(
+                "{} · part one\tpart two",
+                fill(
+                    ui_text::Lang::En,
+                    Key::RemoteUpdateFromVersion,
+                    &[&"LAPTOP", &"0.4.0"]
+                )
+            ),
+        );
+        assert_eq!(
+            remote_notice(ui_text::Lang::En, "remote-update\tLAPTOP\t0.4.0"),
+            fill(
+                ui_text::Lang::En,
+                Key::RemoteUpdateNotice,
+                &[&"remote-update\tLAPTOP\t0.4.0"],
+            ),
+        );
     }
 
     #[test]
@@ -376,6 +388,10 @@ mod tests {
         let status = vm.status.as_mut().unwrap();
         status.update_nodes.clear();
         status.update_notice = "LAPTOP".into();
+        assert!(
+            !active_update_rows(status),
+            "runtime only blocks for active rows"
+        );
         assert!(mesh_busy(&vm));
     }
 
