@@ -313,16 +313,48 @@ mod platform {
         }
         Ok(path)
     }
-    /// The tray's "icon is on screen" flag: a file holding the tray's pid.
+    /// The published marker has a lock held only while the tray reports readiness.
     pub struct Ready {
         path: PathBuf,
+        held: Mutex<Option<File>>,
     }
     impl Ready {
         pub fn set(&self, ready: bool) {
-            if ready {
-                let _ = fs::write(&self.path, std::process::id().to_string());
-            } else {
+            let Ok(mut held) = self.held.lock() else {
+                return;
+            };
+            if !ready {
                 let _ = fs::remove_file(&self.path);
+                *held = None;
+                return;
+            }
+            if held.is_some() {
+                return;
+            }
+            // Publish a new inode already locked. A reader probing a stale inode
+            // cannot briefly take the instance lock or block a starting tray.
+            let temporary = self.path.with_extension("ready.tmp");
+            let Ok(mut file) = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&temporary)
+            else {
+                return;
+            };
+            // SAFETY: file owns this live descriptor and flock only borrows it.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return;
+            }
+            if write!(file, "{}", std::process::id())
+                .and_then(|()| fs::rename(&temporary, &self.path))
+                .is_ok()
+            {
+                *held = Some(file);
+            } else {
+                let _ = fs::remove_file(temporary);
             }
         }
     }
@@ -363,6 +395,7 @@ mod platform {
             // Holding the lock, so whatever marker is here belongs to a dead tray.
             let ready = Ready {
                 path: directory.join("tray.ready"),
+                held: Mutex::new(None),
             };
             ready.set(false);
             Some(Arc::new(ready))
@@ -443,22 +476,29 @@ mod platform {
             }
         }
     }
-    /// The marker holds the tray's pid: a crash leaves the file behind, and a pid that is not
-    /// alive any more must not make a launcher believe an icon exists. (No lock probing: a
-    /// probe could make a tray that is starting at that moment see "already running".)
+    /// An unlocked marker is stale, even if its old PID now names a live process.
     pub fn tray_is_ready(namespace: &str) -> io::Result<bool> {
-        let text = match fs::read_to_string(directory(namespace)?.join("tray.ready")) {
-            Ok(text) => text,
+        let path = directory(namespace)?.join("tray.ready");
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
-        let Ok(pid) = text.trim().parse::<libc::pid_t>() else {
+        // SAFETY: file owns this live descriptor. A successful probe owns only
+        // the marker inode, never the role's instance lock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(false);
-        };
-        // SAFETY: signal 0 only checks that the process exists.
-        let alive = unsafe { libc::kill(pid, 0) } == 0
-            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        Ok(alive && pid > 0)
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            Ok(true)
+        } else {
+            Err(error)
+        }
     }
     pub fn signal_role(namespace: &str, role: Role) -> io::Result<()> {
         UnixStream::connect(directory(namespace)?.join(format!("{}.sock", role.name())))?
@@ -749,15 +789,31 @@ mod unix_tests {
     }
 
     #[test]
-    fn a_marker_left_by_a_dead_tray_is_not_readiness() {
+    fn a_reused_live_pid_without_a_ready_tray_is_not_readiness() {
         let namespace = format!("bifrost-stale-test-{}", std::process::id());
         let marker = platform::directory(&namespace).unwrap().join("tray.ready");
-        // A pid that cannot be alive: what a crashed tray leaves behind.
-        std::fs::write(&marker, i32::MAX.to_string()).unwrap();
-        assert!(!tray_is_ready_named(&namespace));
+        // An unrelated live process may have reused the PID of a crashed tray.
         std::fs::write(&marker, std::process::id().to_string()).unwrap();
+        assert!(!tray_is_ready_named(&namespace));
+        use std::os::fd::AsRawFd;
+        let stale_probe = std::fs::File::open(&marker).unwrap();
+        // SAFETY: this descriptor belongs to the test and is held until after
+        // the new marker is published.
+        assert_eq!(
+            unsafe { libc::flock(stale_probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        let InstanceOutcome::Started(guard) = acquire_named(Role::Tray, &namespace, false).unwrap()
+        else {
+            panic!("the stale marker must not hold the tray lock");
+        };
+        let ready = guard.tray_ready().unwrap();
+        ready.set(true);
         assert!(tray_is_ready_named(&namespace));
-        std::fs::remove_file(&marker).unwrap();
+        drop(stale_probe);
+        ready.set(false);
+        assert!(!tray_is_ready_named(&namespace));
+        drop(guard);
     }
 
     #[test]
