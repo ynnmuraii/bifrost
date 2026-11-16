@@ -307,7 +307,7 @@ fn pending_edit_survives_restart_with_its_stale_base_and_gui_id() {
     let deadline = Instant::now() + Duration::from_secs(10);
     let winning_revision: u64 = field(&winning, "revision").parse().expect("revision");
     while Instant::now() < deadline {
-        if config::Config::load(&harness.b.root.join("config/config.toml"))
+        if config::Config::load(harness.b.root.join("config/config.toml"))
             .is_ok_and(|config| config.topology.revision == winning_revision)
         {
             break;
@@ -315,7 +315,7 @@ fn pending_edit_survives_restart_with_its_stale_base_and_gui_id() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(
-        config::Config::load(&harness.b.root.join("config/config.toml"))
+        config::Config::load(harness.b.root.join("config/config.toml"))
             .expect("follower config")
             .topology
             .revision,
