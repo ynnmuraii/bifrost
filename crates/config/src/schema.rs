@@ -429,9 +429,26 @@ impl Config {
     }
 
     /// Serialize and write atomically (temp file, fsync, rename, `.bak`).
+    ///
+    /// The `.bak` rotation is gated on the document already on disk: only a primary that
+    /// still parses and validates may replace the backup. A damaged or half-written
+    /// primary therefore cannot destroy the copy [`Config::load`] would fall back to, and
+    /// the next successful save leaves both copies usable.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), ConfigError> {
         let text = self.to_toml()?;
-        crate::save_atomic(path.as_ref(), &text)
+        let accepts = |previous: &str| {
+            Config::from_str(previous)
+                .and_then(|config| config.validate())
+                .is_ok()
+        };
+        crate::save_atomic_with(
+            path.as_ref(),
+            &text,
+            crate::SaveOptions {
+                previous_is_usable: Some(&accepts),
+                mode: None,
+            },
+        )
     }
 
     /// The documented file locations for the current user.

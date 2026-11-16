@@ -199,6 +199,33 @@ mod tests {
             .expect("the OS lock is released when the last writer is done");
     }
 
+    /// SP-07: a locked update that recovered from `.bak` must not promote the damaged
+    /// primary into that backup.
+    #[test]
+    fn a_locked_update_after_backup_recovery_keeps_the_backup() {
+        let dir = temp_dir("lock-recovery");
+        let path = write_config(&dir);
+        let backup = crate::backup_path(&path);
+        let usable = fs::read_to_string(&path).expect("the initial configuration");
+        fs::write(&backup, &usable).expect("a usable backup");
+        fs::write(&path, "not valid TOML [").expect("a damaged primary");
+
+        update_locked(&path, |config| {
+            config.node.display_name = "HTPC".to_owned();
+        })
+        .expect("the update recovers the backup and saves");
+
+        let primary = Config::from_str(&fs::read_to_string(&path).expect("readable"))
+            .expect("the written primary parses");
+        primary.validate().expect("the written primary validates");
+        assert_eq!(primary.node.display_name, "HTPC");
+        assert_eq!(
+            fs::read_to_string(&backup).expect("the backup is still there"),
+            usable,
+            "the damaged primary must never replace the usable backup"
+        );
+    }
+
     /// An abandoned lock file never prevents the kernel from admitting a writer.
     #[test]
     fn an_abandoned_lock_file_is_reused() {

@@ -30,6 +30,13 @@ const FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const DIR_MODE: u32 = 0o700;
 
+/// Why a token file could not produce grants. Never carries file content.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadProblem {
+    Missing,
+    Unusable,
+}
+
 /// The on-disk shape of one grant (`[[grant]]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,40 +100,56 @@ pub struct PortalGrants {
 }
 
 impl PortalGrants {
-    /// Reads `path`; a missing file is an empty store, and a malformed one is an empty
-    /// store plus a warning — the documents make a broken file fall back rather than
-    /// stop the node («При ошибке разбора: загрузить `.bak`…»).
+    /// Reads `path`; a missing file is an empty store, and an unusable one falls back to
+    /// the validated `.bak` — the documents make a broken file fall back rather than stop
+    /// the node («При ошибке разбора: загрузить `.bak`…»).
+    ///
+    /// No parse error, document line or token reaches a log: the message carries paths and
+    /// nothing else, because a TOML error quotes the offending input. The store itself does
+    /// not remember which copy it came from: [`PortalGrants::save`] re-validates the primary
+    /// on disk before letting it replace the backup, so recovery needs no in-memory flag.
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Self {
-                    path: Some(path),
-                    by_interface: BTreeMap::new(),
+        let backup = config::backup_path(&path);
+        let by_interface = match Self::read_grants(&path) {
+            Ok(grants) => grants,
+            Err(problem) => match Self::read_grants(&backup) {
+                Ok(grants) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        backup = %backup.display(),
+                        "portal token file unusable; recovered the validated backup"
+                    );
+                    grants
                 }
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "cannot read the portal token file; starting empty");
-                return Self {
-                    path: Some(path),
-                    by_interface: BTreeMap::new(),
-                };
-            }
+                Err(_) => {
+                    if problem != ReadProblem::Missing {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "portal token file unusable and its backup is not usable either; starting empty"
+                        );
+                    }
+                    BTreeMap::new()
+                }
+            },
         };
-        match Self::parse(&text) {
-            Ok(mut grants) => {
-                grants.path = Some(path);
-                grants
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "malformed portal token file; starting empty");
-                Self {
-                    path: Some(path),
-                    by_interface: BTreeMap::new(),
-                }
-            }
+        Self {
+            path: Some(path),
+            by_interface,
         }
+    }
+
+    fn read_grants(path: &std::path::Path) -> Result<BTreeMap<String, StoredGrant>, ReadProblem> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ReadProblem::Missing
+            } else {
+                ReadProblem::Unusable
+            }
+        })?;
+        Self::parse(&text)
+            .map(|parsed| parsed.by_interface)
+            .map_err(|_| ReadProblem::Unusable)
     }
 
     /// Parses the document body.
@@ -243,8 +266,10 @@ impl PortalGrants {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
-        // Nothing to say and nothing to replace: do not create an empty secrets file.
-        if self.is_empty() && !path.exists() {
+        // Nothing to say and nothing to replace: do not create an empty secrets file. A
+        // validated backup is existing state: clearing the last recovered grant must land an
+        // empty primary, or the next load would resurrect the grant from `.bak`.
+        if self.is_empty() && !path.exists() && !config::backup_path(path).exists() {
             return Ok(());
         }
         if let Some(parent) = path
@@ -260,11 +285,19 @@ impl PortalGrants {
                     .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
             }
         }
-        config::save_atomic(path, &self.to_toml())
-            .map_err(|error| format!("cannot write the portal token file: {error}"))?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE))
-            .map_err(|error| format!("cannot set {FILE_MODE:o} on {}: {error}", path.display()))?;
+        let text = self.to_toml();
+        config::save_atomic_with(
+            path,
+            &text,
+            config::SaveOptions {
+                // A damaged primary must not become the backup: `.bak` is what `load`
+                // falls back to, so it may only be replaced by a document that parses.
+                previous_is_usable: Some(&|previous: &str| PortalGrants::parse(previous).is_ok()),
+                // Owner-only for the temporary file, the primary and the rotated backup.
+                mode: Some(FILE_MODE),
+            },
+        )
+        .map_err(|error| format!("cannot write the portal token file: {error}"))?;
         Ok(())
     }
 
@@ -426,6 +459,117 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("readable");
         assert!(text.contains("restore_token"), "{text}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SP-12: clearing a grant recovered from `.bak` must not resurrect it on the next load.
+    #[cfg(unix)]
+    #[test]
+    fn clearing_a_recovered_grant_writes_an_empty_primary() {
+        let dir = std::env::temp_dir().join(format!("bifrost-portal-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("portal-restore.toml");
+        let backup = config::backup_path(&path);
+
+        let mut usable = PortalGrants::default();
+        usable.accept(grant("input", "tok-a", "gnome-46"));
+        std::fs::write(&backup, usable.to_toml()).unwrap();
+        std::fs::write(&path, "broken [").unwrap();
+
+        let mut recovered = PortalGrants::load(&path);
+        assert_eq!(recovered.len(), 1);
+        recovered.clear();
+        recovered.save().expect("clearing the last recovered grant");
+
+        assert_eq!(
+            PortalGrants::load(&path).interfaces(),
+            Vec::<&str>::new(),
+            "an empty primary must win over the backup"
+        );
+        let primary = PortalGrants::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(primary.is_empty());
+        let kept = PortalGrants::parse(&std::fs::read_to_string(&backup).unwrap()).unwrap();
+        assert_eq!(kept.interfaces(), vec!["input"], "the backup is preserved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recovers_a_valid_backup_when_the_primary_is_malformed_or_missing() {
+        let dir = std::env::temp_dir().join(format!("bifrost-portal-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("portal-restore.toml");
+        let backup = config::backup_path(&path);
+        let mut usable = PortalGrants::default();
+        usable.accept(grant("input", "tok-a", "gnome-46"));
+        std::fs::write(&backup, usable.to_toml()).unwrap();
+
+        // A truncated primary must not hide the grants a valid backup still holds.
+        std::fs::write(&path, "[[grant]]\nportal_interface = \"inp").unwrap();
+        assert_eq!(PortalGrants::load(&path).interfaces(), vec!["input"]);
+
+        // A missing primary is the same fallback, not an empty store.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(PortalGrants::load(&path).interfaces(), vec!["input"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SP-12: after a recovery, the corrupt primary must not be promoted into `.bak`.
+    #[cfg(unix)]
+    #[test]
+    fn a_corrupt_primary_never_replaces_the_usable_backup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("bifrost-portal-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("portal-restore.toml");
+        let backup = config::backup_path(&path);
+
+        let mut usable = PortalGrants::default();
+        usable.accept(grant(
+            "org.freedesktop.portal.InputCapture",
+            "tok-a",
+            "gnome-46",
+        ));
+        std::fs::write(&backup, usable.to_toml()).unwrap();
+        std::fs::write(&path, "broken [").unwrap();
+
+        let mut recovered = PortalGrants::load(&path);
+        assert_eq!(recovered.len(), 1, "the backup's grant is recovered");
+        recovered.accept(grant(
+            "org.freedesktop.portal.RemoteDesktop",
+            "tok-b",
+            "gnome-46",
+        ));
+        recovered.save().expect("save after recovery");
+
+        let primary = PortalGrants::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let kept = PortalGrants::parse(&std::fs::read_to_string(&backup).unwrap()).unwrap();
+        assert_eq!(
+            primary.interfaces(),
+            vec![
+                "org.freedesktop.portal.InputCapture",
+                "org.freedesktop.portal.RemoteDesktop"
+            ]
+        );
+        assert_eq!(
+            kept.interfaces(),
+            vec!["org.freedesktop.portal.InputCapture"],
+            "the recovered primary must not replace the usable backup"
+        );
+
+        for file in [&path, &backup] {
+            assert_eq!(
+                std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{} must stay owner-only",
+                file.display()
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

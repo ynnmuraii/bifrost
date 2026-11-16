@@ -39,7 +39,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 
 use crate::schema::{Config, NetworkConfig, NodeConfig};
-use crate::{save_atomic, Paths};
+use crate::Paths;
 
 /// One address the platform offered, with what is known about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,8 +252,8 @@ pub fn ensure_config(paths: &Paths) -> Result<bool, String> {
         return Ok(false);
     }
     let config = default_config(listen);
-    let text = config.to_toml().map_err(|error| error.to_string())?;
-    save_atomic(&path, &text)
+    config
+        .save(&path)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(true)
 }
@@ -275,8 +275,9 @@ pub fn set_listen_address(paths: &Paths, address: Ipv4Addr) -> Result<(), String
         // file already carries is never taken away here.
         config.network.allow_any_interface = true;
     }
-    let text = config.to_toml().map_err(|error| error.to_string())?;
-    save_atomic(&path, &text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    config
+        .save(&path)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 /// `candidates` after the filters, ordered best-first.
@@ -450,7 +451,7 @@ fn platform_hostname() -> Option<String> {
 /// business (`identity::acl`, for keys; `identity::atomic::create_private_dir`,
 /// which `bifrost-core` runs over these very directories before it reads the
 /// configuration), so this only creates the directory — the same thing
-/// [`save_atomic`] would do, made explicit so the permission does not depend on
+/// [`crate::save_atomic`] would do, made explicit so the permission does not depend on
 /// the caller's umask.
 #[cfg(unix)]
 fn create_config_dir(path: &Path) -> std::io::Result<()> {
@@ -464,7 +465,7 @@ fn create_config_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Windows: create the directory, ACL left to the identity layer (see the Unix
-/// twin and [`save_atomic`]).
+/// twin and [`crate::save_atomic`]).
 #[cfg(windows)]
 fn create_config_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir_of(path))

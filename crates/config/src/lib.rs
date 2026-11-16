@@ -81,7 +81,7 @@ pub use hotkey::{Hotkey, HotkeyAction, HotkeyBindings, HotkeyError, Modifier};
 pub use lock::{update_locked, FileLock};
 pub use migrate::migrate_legacy_hotkeys;
 pub use paths::{default_paths, Paths};
-pub use save::save_atomic;
+pub use save::{backup_path, save_atomic, save_atomic_with, SaveOptions};
 pub use schema::{
     AppearanceConfig, Backend, BridgeDecision, BridgeEndpointConfig, BridgeRuleConfig,
     ClipboardConfig, ClipboardRoutingPolicy, ClipboardTransfer, Config, DiscoveryConfig,

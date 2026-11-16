@@ -228,6 +228,36 @@ fn load_recovers_valid_backup_without_accepting_invalid_backup() {
 }
 
 #[test]
+fn a_recovery_save_keeps_the_validated_backup() {
+    let root = temp_dir("recovery-save");
+    let path = root.join("config.toml");
+    let backup = root.join("config.toml.bak");
+    let text = "config_version = 2\n[node]\ndisplay_name = \"WORKSTATION\"\n[network]\nlisten_address = \"192.168.1.10\"\n";
+    std::fs::write(&backup, text).unwrap();
+    std::fs::write(&path, "not valid TOML [").unwrap();
+
+    let mut recovered = Config::load(&path).expect("a valid backup recovers a damaged primary");
+    recovered.node.display_name = "HTPC".to_owned();
+    recovered.save(&path).expect("save after recovery");
+
+    let primary = Config::from_str(&read(&path)).expect("the primary parses");
+    primary.validate().expect("the primary validates");
+    assert_eq!(primary.node.display_name, "HTPC");
+    assert_eq!(
+        read(&backup),
+        text,
+        "a rejected primary must never become the backup"
+    );
+
+    // Once the primary is valid again, the next save rotates it and both copies stay usable.
+    recovered.save(&path).expect("second save");
+    let kept = Config::from_str(&read(&backup)).expect("the rotated backup parses");
+    kept.validate().expect("the rotated backup validates");
+    assert_eq!(kept.node.display_name, "HTPC");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn first_run_recovers_missing_primary_before_creating_defaults() {
     let root = temp_dir("first-run-recovery");
     let paths = Paths::new(&root, &root, &root, None);
