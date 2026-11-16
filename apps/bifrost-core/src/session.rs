@@ -709,6 +709,8 @@ pub struct Session {
     gui_status: Option<protocol::ipc::Status>,
     /// The last topology document sent to the GUI, including same-revision display changes.
     gui_topology: Option<protocol::ipc::TopologyDoc>,
+    /// Last GUI-visible document while an applied layout is waiting for durable storage.
+    gui_layout_fence: Option<GuiLayoutFence>,
     /// This node's identity: the pairing ceremony needs the key and the certificate.
     identity: Arc<identity::NodeIdentity>,
     /// The resolved directories: where the trust record a committed pairing is written.
@@ -896,6 +898,7 @@ impl Session {
             gui_events,
             gui_status: None,
             gui_topology: None,
+            gui_layout_fence: None,
             identity,
             paths,
             pairing: pairing::Pairing::new(pairing_gate),
@@ -1907,6 +1910,7 @@ impl Session {
                 let parsed = crate::topology::config_from_wire(&document, self.node_id);
                 let validation = crate::topology::validate_wire(&document)
                     .and_then(|()| parsed.as_ref().map(|_| ()).map_err(Clone::clone));
+                let previous = self.layout_state.applied();
                 let outcome = self
                     .layout_state
                     .accept_topology(from, pair, || validation.clone());
@@ -1921,7 +1925,8 @@ impl Session {
                         self.layout_editing_disabled = None;
                         self.last_layout_error = None;
                         let layout = parsed.expect("accepted topology was converted");
-                        self.install_applied_layout(layout, pair, source);
+                        self.install_applied_layout(layout, pair, source, previous)
+                            .await;
                         after_layout_ack(
                             Arc::clone(&self.manager),
                             self.persistence.wait_layout(&self.layout_state),
@@ -1994,6 +1999,7 @@ impl Session {
                 let layout_toml = String::from_utf8_lossy(&edit.layout_toml).into_owned();
                 let checker = self.layout_checker();
                 let mut candidate = None;
+                let previous = self.layout_state.applied();
                 let outcome = self.layout_state.apply_edit(
                     &crate::layout::Edit {
                         expected: base,
@@ -2012,7 +2018,9 @@ impl Session {
                         self.layout_editing_disabled = None;
                         self.last_layout_error = None;
                         let layout = candidate.expect("applied layout was parsed");
-                        let document = self.install_applied_layout(layout, pair, source);
+                        let document = self
+                            .install_applied_layout(layout, pair, source, previous)
+                            .await;
                         let completion = self.persistence.wait_layout(&self.layout_state);
                         let _ = after_layout_publication(
                             Arc::clone(&self.manager),
@@ -2138,14 +2146,29 @@ impl Session {
     }
 
     /// Makes the accepted document the configuration source for routing, GUI, and persistence.
-    fn install_applied_layout(
+    async fn install_applied_layout(
         &mut self,
         mut layout: config::TopologyConfig,
         pair: crate::layout::Pair,
         source: LayoutSource,
+        previous: crate::layout::Pair,
     ) -> protocol::wire::Topology {
-        let author = pair.author.unwrap_or(self.node_id);
         let max_seen = self.layout_state.max_seen();
+        if self
+            .gui_layout_fence
+            .as_ref()
+            .is_none_or(|fence| self.persistence.layout_is_durable(fence.target))
+        {
+            let document = self.gui_topology_doc_for(previous).await;
+            self.gui_layout_fence = Some(GuiLayoutFence {
+                pair: previous,
+                document,
+                target: pair,
+            });
+        } else if let Some(fence) = &mut self.gui_layout_fence {
+            fence.target = pair;
+        }
+        let author = pair.author.unwrap_or(self.node_id);
         layout.revision = pair.revision;
         layout.author = identity::fingerprint(&author);
         layout.max_seen_revision = max_seen.revision;
@@ -2201,9 +2224,12 @@ impl Session {
                 "a pending layout edit stays aside while the winning revision is republished"
             );
         }
+        let previous = self.layout_state.applied();
         let published = self.layout_state.republish(self.node_id);
         let layout = self.layout.clone();
-        let wire = self.install_applied_layout(layout, published, LayoutSource::AUTO);
+        let wire = self
+            .install_applied_layout(layout, published, LayoutSource::AUTO, previous)
+            .await;
         tracing::info!(
             source = "auto",
             connection_id = tracing::field::Empty,
@@ -2507,6 +2533,7 @@ impl Session {
         };
         let checker = self.layout_checker();
         let mut candidate = None;
+        let previous = self.layout_state.applied();
         let outcome = self
             .layout_state
             .apply_edit(&edit, self.node_id, true, |text| {
@@ -2515,7 +2542,9 @@ impl Session {
             });
         if let crate::layout::EditOutcome::Applied(pair) = outcome {
             let layout = candidate.expect("applied pending layout was parsed");
-            let document = self.install_applied_layout(layout, pair, source);
+            let document = self
+                .install_applied_layout(layout, pair, source, previous)
+                .await;
             let layout_completion = self.persistence.wait_layout(&self.layout_state);
             let edit_id = self
                 .layout_state
@@ -2716,6 +2745,7 @@ impl Session {
         };
         let checker = self.layout_checker();
         let mut candidate = None;
+        let previous = self.layout_state.applied();
         let outcome = self
             .layout_state
             .apply_edit(&edit, self.node_id, is_coordinator, |text| {
@@ -2724,7 +2754,9 @@ impl Session {
             });
         if let crate::layout::EditOutcome::Applied(pair) = outcome {
             let layout = candidate.expect("applied layout was parsed");
-            let document = self.install_applied_layout(layout, pair, source);
+            let document = self
+                .install_applied_layout(layout, pair, source, previous)
+                .await;
             let completion = self.persistence.wait_layout(&self.layout_state);
             return after_layout_publication(
                 Arc::clone(&self.manager),
@@ -5136,6 +5168,12 @@ fn refusal_detail(code: protocol::wire::ErrorCode, layout_revision: u64) -> Stri
     )
 }
 
+struct GuiLayoutFence {
+    pair: crate::layout::Pair,
+    document: protocol::ipc::TopologyDoc,
+    target: crate::layout::Pair,
+}
+
 struct PendingResolution {
     edit_id: [u8; 16],
     generation: u64,
@@ -6202,6 +6240,7 @@ mod persistence_completion_tests {
         let held = config::FileLock::acquire(&config_path).expect("foreign writer");
         let started = owner.session.persistence.watch_layout_start();
         let initial = owner.session.layout_state.applied();
+        let initial_gui = owner.session.gui_topology_doc().await;
         let mut first = deferred(
             owner
                 .session
@@ -6219,6 +6258,11 @@ mod persistence_completion_tests {
                 .await,
         );
         let second_pair = owner.session.layout_state.applied();
+        assert_eq!(owner.session.gui_topology_doc().await, initial_gui);
+        assert_eq!(
+            owner.session.gui_status().await.layout_revision,
+            initial.revision
+        );
         assert!(
             first.try_recv().is_err(),
             "first response must wait for disk"
@@ -6244,6 +6288,14 @@ mod persistence_completion_tests {
         assert!(
             matches!(&second_response, ctl::Response::Status(status) if status == &format!("applied revision={}", second_pair.revision)),
             "{second_response:?}"
+        );
+        assert_eq!(
+            owner.session.gui_topology_doc().await.revision,
+            second_pair.revision
+        );
+        assert_eq!(
+            owner.session.gui_status().await.layout_revision,
+            second_pair.revision
         );
         let published = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -6362,6 +6414,301 @@ mod persistence_completion_tests {
         );
         owner.close().await;
         peer.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follower_gui_and_ack_wait_for_durable_topology_without_blocking_ping() {
+        use transport::convert::LayoutMessage;
+
+        let mut owner = test_support::build_live_coordinator("gui-fence-owner").await;
+        let mut follower = test_support::build_live("gui-fence-follower").await;
+        let owner_id = owner.identity.node_id();
+        let follower_id = follower.identity.node_id();
+        let initial = owner.session.layout_state.applied();
+        let save = deferred(
+            owner
+                .session
+                .layout_edit_document(document("owner-panel"), initial, LayoutSource::AUTO)
+                .await,
+        );
+        assert!(matches!(save.await.unwrap(), ctl::Response::Status(_)));
+        let document = owner.session.applied_document();
+        let revision = document.revision;
+        let any = "127.0.0.1:0".parse().unwrap();
+        let owner_addr = owner.manager.rebind_listener(any).await.unwrap();
+        let follower_addr = follower.manager.rebind_listener(any).await.unwrap();
+        let owner_record =
+            identity::TrustedPeer::paired(owner_id, "owner", Some(owner_addr.to_string()), 0);
+        let follower_record = identity::TrustedPeer::paired(
+            follower_id,
+            "follower",
+            Some(follower_addr.to_string()),
+            0,
+        );
+        follower.session.trust.trust(owner_record.clone());
+        owner.session.trust.trust(follower_record.clone());
+        follower.manager.add_peer(owner_record).await.unwrap();
+        owner.manager.add_peer(follower_record).await.unwrap();
+        let connection_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(LinkEvent::Up {
+                    peer,
+                    connection_id,
+                    ..
+                }) = follower.session.link_events.recv().await
+                {
+                    if peer == owner_id {
+                        break connection_id;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("authenticated follower connection");
+        follower
+            .session
+            .layout_connections
+            .insert(owner_id, connection_id);
+        let config_path = follower.session.paths.config_file();
+        let before = config::Config::load(&config_path)
+            .unwrap()
+            .topology
+            .revision;
+        let held = config::FileLock::acquire(&config_path).expect("foreign follower writer");
+        let started = follower.session.persistence.watch_layout_start();
+        owner
+            .manager
+            .handle(&follower_id)
+            .await
+            .expect("owner link")
+            .send_layout(LayoutMessage::Topology(document))
+            .await
+            .expect("send topology");
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(LinkEvent::Message {
+                    peer,
+                    message: Inbound::Layout(LayoutMessage::Topology(doc)),
+                }) = follower.session.link_events.recv().await
+                {
+                    if peer == owner_id {
+                        break doc;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("follower received topology on the authenticated link");
+        let mut invalid = received.clone();
+        invalid.revision = revision + 1;
+        invalid.nodes.clear();
+        follower
+            .session
+            .on_layout(owner_id, LayoutMessage::Topology(received))
+            .await;
+        started
+            .recv_timeout(Duration::from_secs(2))
+            .expect("follower persistence entered worker");
+        owner
+            .manager
+            .handle(&follower_id)
+            .await
+            .expect("owner link")
+            .send_layout(LayoutMessage::Topology(invalid))
+            .await
+            .expect("send invalid topology");
+        let rejected = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(LinkEvent::Message {
+                    peer,
+                    message: Inbound::Layout(LayoutMessage::Topology(doc)),
+                }) = follower.session.link_events.recv().await
+                {
+                    if peer == owner_id {
+                        break doc;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("follower received invalid higher topology");
+        follower
+            .session
+            .on_layout(owner_id, LayoutMessage::Topology(rejected))
+            .await;
+        assert_eq!(follower.session.layout_state.applied().revision, revision);
+        assert_eq!(
+            follower.session.layout_state.max_seen().revision,
+            revision + 1
+        );
+        assert_eq!(
+            config::Config::load(&config_path)
+                .unwrap()
+                .topology
+                .revision,
+            before
+        );
+        assert_eq!(follower.session.gui_status().await.layout_revision, before);
+        assert_eq!(follower.session.gui_topology_doc().await.revision, before);
+        assert!(matches!(
+            follower
+                .session
+                .handle_request("ping", LayoutSource::AUTO)
+                .await,
+            Handled::Reply(ctl::Response::Pong)
+        ));
+        let early_ack = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if let Some(LinkEvent::Message {
+                    message: Inbound::Layout(LayoutMessage::TopologyApplied { revision: seen, .. }),
+                    ..
+                }) = owner.session.link_events.recv().await
+                {
+                    if seen == revision {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(early_ack.is_err(), "follower acknowledged before its write");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(LinkEvent::Message {
+                    message: Inbound::Layout(LayoutMessage::TopologyApplied { revision: seen, .. }),
+                    ..
+                }) = owner.session.link_events.recv().await
+                {
+                    if seen == revision {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("durable follower acknowledgement");
+        assert_eq!(
+            config::Config::load(&config_path)
+                .unwrap()
+                .topology
+                .revision,
+            revision
+        );
+        assert_eq!(
+            follower.session.gui_status().await.layout_revision,
+            revision
+        );
+        assert_eq!(follower.session.gui_topology_doc().await.revision, revision);
+        owner.close().await;
+        follower.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gui_keeps_committed_layout_on_write_failure_until_retry_succeeds() {
+        let mut fixture = test_support::build_coordinator("gui-fence-error").await;
+        let path = fixture.session.paths.config_file();
+        let original_config = config::Config::load(&path).expect("fixture configuration");
+        let previous = fixture.session.layout_state.applied();
+        let old_doc = fixture.session.gui_topology_doc().await;
+        std::fs::remove_file(&path).expect("remove primary");
+        std::fs::create_dir(&path).expect("block primary write");
+        let reply = deferred(
+            fixture
+                .session
+                .layout_edit_document(document("new-panel"), previous, LayoutSource::AUTO)
+                .await,
+        );
+        assert!(
+            matches!(&reply.await.unwrap(), ctl::Response::Error { code, .. } if code == "LAYOUT_WRITE_FAILED")
+        );
+        assert_eq!(fixture.session.gui_topology_doc().await, old_doc);
+        let status = fixture.session.gui_status().await;
+        assert_eq!(status.layout_revision, previous.revision);
+        assert_eq!(status.last_error_code, "LAYOUT_WRITE_FAILED");
+        std::fs::remove_dir(&path).expect("remove write blocker");
+        original_config.save(&path).expect("restore primary");
+        fixture
+            .session
+            .persistence
+            .observe_layout(&fixture.session.layout_state, &fixture.session.layout);
+        fixture
+            .session
+            .persistence
+            .wait_layout(&fixture.session.layout_state)
+            .await
+            .unwrap()
+            .expect("retry succeeded");
+        assert_eq!(
+            fixture.session.gui_topology_doc().await.revision,
+            fixture.session.layout_state.applied().revision
+        );
+        assert_ne!(
+            fixture.session.gui_status().await.last_error_code,
+            "LAYOUT_WRITE_FAILED"
+        );
+        fixture.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_layout_does_not_make_a_newer_inflight_edit_look_failed() {
+        let mut fixture = test_support::build_coordinator("gui-fence-superseded-error").await;
+        let path = fixture.session.paths.config_file();
+        let original_config = config::Config::load(&path).expect("fixture configuration");
+        let initial = fixture.session.layout_state.applied();
+        let old_doc = fixture.session.gui_topology_doc().await;
+        std::fs::remove_file(&path).expect("remove primary");
+        std::fs::create_dir(&path).expect("block primary write");
+        let first = deferred(
+            fixture
+                .session
+                .layout_edit_document(document("failed-panel"), initial, LayoutSource::AUTO)
+                .await,
+        );
+        assert!(
+            matches!(&first.await.unwrap(), ctl::Response::Error { code, .. } if code == "LAYOUT_WRITE_FAILED")
+        );
+        let failed_pair = fixture.session.layout_state.applied();
+        assert_eq!(
+            fixture.session.gui_status().await.last_error_code,
+            "LAYOUT_WRITE_FAILED"
+        );
+        std::fs::remove_dir(&path).expect("remove write blocker");
+        original_config.save(&path).expect("restore primary");
+        let held = config::FileLock::acquire(&path).expect("foreign writer");
+        let started = fixture.session.persistence.watch_layout_start();
+        let mut second = deferred(
+            fixture
+                .session
+                .layout_edit_document(document("newer-panel"), failed_pair, LayoutSource::AUTO)
+                .await,
+        );
+        let second_pair = fixture.session.layout_state.applied();
+        started
+            .recv_timeout(Duration::from_secs(2))
+            .expect("newer write entered worker");
+        assert!(
+            second.try_recv().is_err(),
+            "newer edit waits for its own write"
+        );
+        let status = fixture.session.gui_status().await;
+        assert_eq!(status.layout_revision, initial.revision);
+        assert_ne!(
+            status.last_error_code, "LAYOUT_WRITE_FAILED",
+            "an older failed intent must not be reported as this one"
+        );
+        assert_eq!(fixture.session.gui_topology_doc().await, old_doc);
+        drop(held);
+        assert!(matches!(second.await.unwrap(), ctl::Response::Status(_)));
+        assert_eq!(
+            fixture.session.gui_topology_doc().await.revision,
+            second_pair.revision
+        );
+        assert_eq!(
+            config::Config::load(&path).unwrap().topology.revision,
+            second_pair.revision
+        );
+        fixture.close().await;
     }
 }
 

@@ -866,6 +866,283 @@ fn the_first_owner_layout_apply_reaches_both_windows() {
     assert_eq!(follower_doc.revision, owner.view().editor.revision);
 }
 
+/// A follower must not expose an uncommitted topology while its persistence worker is blocked.
+#[test]
+fn a_follower_keeps_its_committed_gui_topology_while_storage_is_locked() {
+    use protocol::ipc::{self, gui_frame::Msg};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn normalized_links(
+        mut links: Vec<config::LinkConfig>,
+        local: &str,
+    ) -> Vec<config::LinkConfig> {
+        let local = config::node_id_from_hex(local).expect("local node id");
+        for link in &mut links {
+            for endpoint in [&mut link.from, &mut link.to] {
+                let node = config::parse_node_ref(&endpoint.node, &local).expect("link node");
+                endpoint.node = config::peer_reference(node.as_bytes());
+            }
+        }
+        links
+    }
+
+    let _serial = serial();
+    let mut lab = Lab::restored_owner_layout("follower-durability");
+    let mut owner = bridge_for(lab.a_root());
+    let mut follower = bridge_for(lab.b_root());
+    wait_for(&mut owner, "the restored owner", |view| {
+        view.status
+            .as_ref()
+            .is_some_and(|status| {
+                status.connected && status.is_owner && status.layout_revision == 1
+            })
+            .then_some(())
+    });
+    wait_for(&mut owner, "the initial display map", |view| {
+        (view.editor.nodes.len() == 2).then_some(())
+    });
+    wait_for(&mut follower, "the initial follower document", |view| {
+        (view
+            .status
+            .as_ref()
+            .is_some_and(|status| status.connected && status.layout_revision == 1)
+            && view.editor.revision == 1)
+            .then_some(())
+    });
+    let follower_config = lab.b_root().join("config/config.toml");
+    wait_for(
+        &mut follower,
+        "the follower's durable initial revision",
+        |_| {
+            config::Config::load(&follower_config)
+                .ok()
+                .filter(|config| config.topology.revision == 1)
+        },
+    );
+    let held = config::FileLock::acquire(&follower_config).expect("foreign follower writer");
+    let target = {
+        let editor = &owner.view().editor;
+        let this = editor
+            .nodes
+            .iter()
+            .position(|node| node.node_id == lab.a_id)
+            .unwrap();
+        bifrost_gui::map::Pt::new(
+            editor.placement[this].x + editor.shapes[this].w,
+            editor.placement[this].y + 12.5,
+        )
+    };
+    owner.dispatch(
+        Action::MoveNode {
+            node_id: lab.b_id.clone(),
+            x: target.x,
+            y: target.y,
+        },
+        Instant::now(),
+    );
+    owner.dispatch(Action::DropNode(lab.b_id.clone()), Instant::now());
+    wait_for(&mut owner, "the owner's durable save reply", |view| {
+        (view.editor.revision == 2 && view.editor.save.sent.is_none()).then_some(())
+    });
+    let owner_saved =
+        config::Config::load(lab.a_root().join("config/config.toml")).expect("owner config");
+    assert_eq!(
+        (
+            owner_saved.topology.revision,
+            owner_saved.topology.links.len()
+        ),
+        (2, 1)
+    );
+    let expected_disk_links = normalized_links(owner_saved.topology.links, &lab.a_id);
+    let expected_gui_link = owner.view().editor.links[0].clone();
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let reply = ctl(lab.b_root(), "layout show");
+        let revision = reply
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("revision="))
+            .and_then(|value| value.parse::<u64>().ok())
+            .expect("layout revision");
+        if revision == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "follower did not receive the new topology"
+        );
+    }
+
+    let paths = config::Paths::new(
+        lab.b_root().join("config"),
+        lab.b_root().join("data"),
+        lab.b_root().join("state"),
+        Some(lab.b_root().join("run")),
+    );
+    let gui_endpoint = ::ipc::transport::gui_endpoint(&paths).expect("GUI endpoint");
+    let ctl_endpoint = ::ipc::transport::ctl_endpoint(&paths).expect("control endpoint");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for probes in 1..=3 {
+            follower.pump();
+            assert_eq!(
+                follower.view().editor.revision,
+                1,
+                "uncommitted document reached GUI push"
+            );
+            let mut gui =
+                ::ipc::GuiLink::new(::ipc::transport::connect(&gui_endpoint).await.unwrap());
+            gui.send(probes, Msg::GetStatus(ipc::GetStatus {}))
+                .await
+                .unwrap();
+            let status = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = gui.recv().await.unwrap();
+                    if frame.request_id == 0 {
+                        match &frame.msg {
+                            Some(Msg::Status(status)) => assert_eq!(
+                                status.layout_revision, 1,
+                                "uncommitted status was pushed"
+                            ),
+                            Some(Msg::TopologyDoc(doc)) => {
+                                assert_eq!(doc.revision, 1, "uncommitted document was pushed")
+                            }
+                            _ => {}
+                        }
+                    }
+                    if frame.request_id == probes {
+                        if let Some(Msg::Status(status)) = frame.msg {
+                            break status;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("status remains responsive");
+            assert_eq!(
+                status.layout_revision, 1,
+                "uncommitted revision reached GUI status"
+            );
+            gui.send(probes + 10_000, Msg::GetTopology(ipc::GetTopology {}))
+                .await
+                .unwrap();
+            let document = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = gui.recv().await.unwrap();
+                    if frame.request_id == 0 {
+                        match &frame.msg {
+                            Some(Msg::Status(status)) => assert_eq!(
+                                status.layout_revision, 1,
+                                "uncommitted status was pushed"
+                            ),
+                            Some(Msg::TopologyDoc(doc)) => {
+                                assert_eq!(doc.revision, 1, "uncommitted document was pushed")
+                            }
+                            _ => {}
+                        }
+                    }
+                    if frame.request_id == probes + 10_000 {
+                        if let Some(Msg::TopologyDoc(doc)) = frame.msg {
+                            break doc;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("GetTopology remains responsive");
+            assert_eq!(
+                document.revision, 1,
+                "uncommitted document reached GUI getter"
+            );
+            assert_eq!(
+                config::Config::load(&follower_config)
+                    .unwrap()
+                    .topology
+                    .revision,
+                1
+            );
+            let mut control = ::ipc::transport::connect(&ctl_endpoint).await.unwrap();
+            control.write_all(b"ping\n").await.unwrap();
+            let mut pong = String::new();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                BufReader::new(control).read_line(&mut pong),
+            )
+            .await
+            .expect("control ping remains responsive")
+            .unwrap();
+            assert!(pong.contains("pong"));
+        }
+    });
+    drop(held);
+    let follower_saved = wait_for(&mut follower, "the follower's durable revision 2", |view| {
+        if view.editor.revision != 2 || view.editor.links.len() != 1 {
+            return None;
+        }
+        config::Config::load(&follower_config)
+            .ok()
+            .filter(|config| config.topology.revision == 2)
+    });
+    assert_eq!(
+        normalized_links(follower_saved.topology.links, &lab.b_id),
+        expected_disk_links
+    );
+    let follower_link = &follower.view().editor.links[0];
+    assert_eq!(
+        (
+            &follower_link.id,
+            &follower_link.from,
+            &follower_link.to,
+            follower_link.bidirectional
+        ),
+        (
+            &expected_gui_link.id,
+            &expected_gui_link.from,
+            &expected_gui_link.to,
+            expected_gui_link.bidirectional
+        )
+    );
+    drop(owner);
+    drop(follower);
+    lab.a.stop();
+    lab.b.stop();
+    lab.b = Core::start(lab.b_root().to_owned(), "b-restarted", true);
+    let mut restarted = bridge_for(lab.b_root());
+    wait_for(
+        &mut restarted,
+        "the follower to restore the saved document without the owner",
+        |view| {
+            (view.connection.is_connected()
+                && view.status.as_ref().is_some_and(|status| !status.connected)
+                && view.editor.revision == 2
+                && view.editor.links.len() == 1)
+                .then_some(())
+        },
+    );
+    let restored = config::Config::load(&follower_config).expect("restored follower config");
+    assert_eq!(
+        normalized_links(restored.topology.links, &lab.b_id),
+        expected_disk_links
+    );
+    let restored_link = &restarted.view().editor.links[0];
+    assert_eq!(
+        (
+            &restored_link.id,
+            &restored_link.from,
+            &restored_link.to,
+            restored_link.bidirectional
+        ),
+        (
+            &expected_gui_link.id,
+            &expected_gui_link.from,
+            &expected_gui_link.to,
+            expected_gui_link.bidirectional
+        )
+    );
+}
+
 /// The pairing wizard, driven through the view model, between two unpaired cores.
 #[test]
 fn the_pairing_wizard_pairs_two_cores_through_the_view_model() {

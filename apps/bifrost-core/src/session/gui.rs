@@ -9,12 +9,10 @@
 //!
 //! # Pushes
 //!
-//! Once per turn of the loop, [`Session::publish_gui_state`] compares what the GUI would be
-//! told with what it was told last time and publishes only the difference: `Status` (the
-//! whole line: focus, ownership, the layout revision, the members, the capabilities this node
-//! is missing) and `TopologyDoc` (on every applied revision). The loop turns at most every
-//! 50 ms, so an open GUI never shows a stale screen, and a GUI nobody opened costs nothing
-//! but the comparison.
+//! Once per turn, [`Session::publish_gui_state`] sends changed `Status` and `TopologyDoc`.
+//! While a layout write is pending or has failed, both report the last locally committed
+//! document; other session activity remains responsive. The live replicated topology and
+//! the durable acknowledgement are separate from this GUI view.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -247,7 +245,9 @@ impl Session {
                 }
             })
             .collect();
-        let applied = self.layout_state.applied();
+        let applied = self
+            .frozen_gui_layout()
+            .map_or_else(|| self.layout_state.applied(), |fence| fence.pair);
         ipc::Status {
             role: if self.router.is_owner() {
                 "owner".to_owned()
@@ -279,6 +279,12 @@ impl Session {
                     self.last_layout_error
                         .as_ref()
                         .map(|(code, _)| code.clone())
+                })
+                .or_else(|| {
+                    self.gui_layout_fence
+                        .as_ref()
+                        .is_some_and(|fence| self.persistence.layout_write_failed(fence.target))
+                        .then(|| "LAYOUT_WRITE_FAILED".to_owned())
                 })
                 .or_else(|| {
                     self.persistence
@@ -388,12 +394,27 @@ impl Session {
             .collect()
     }
 
-    /// The layout editor's model: the applied revision, every member's displays and links.
+    /// The last GUI-visible layout while the latest applied pair is not yet durable.
+    fn frozen_gui_layout(&self) -> Option<&super::GuiLayoutFence> {
+        self.gui_layout_fence
+            .as_ref()
+            .filter(|fence| !self.persistence.layout_is_durable(fence.target))
+    }
+
+    /// The layout editor's last locally committed document, with its displays and links.
     ///
-    /// Built from the same [`Session::applied_wire`] the replication sends, so the GUI edits
-    /// exactly the document the peers hold.
+    /// While the current write is pending or failed, this returns the previous committed view.
     pub(crate) async fn gui_topology_doc(&self) -> ipc::TopologyDoc {
-        let applied = self.layout_state.applied();
+        if let Some(fence) = self.frozen_gui_layout() {
+            return fence.document.clone();
+        }
+        self.gui_topology_doc_for(self.layout_state.applied()).await
+    }
+
+    pub(super) async fn gui_topology_doc_for(
+        &self,
+        applied: crate::layout::Pair,
+    ) -> ipc::TopologyDoc {
         let online = self.manager.members().await;
         // The screens a desktop-anchored endpoint resolves to right now: «Весь рабочий стол
         // (авто)» is one line in the editor, and this is what it currently means. Empty for a
@@ -1062,6 +1083,13 @@ impl Session {
 
     /// Publishes `Status` and `TopologyDoc` when they changed since the last publish.
     pub(crate) async fn publish_gui_state(&mut self) {
+        if self
+            .gui_layout_fence
+            .as_ref()
+            .is_some_and(|fence| self.persistence.layout_is_durable(fence.target))
+        {
+            self.gui_layout_fence = None;
+        }
         if self.gui_events.receiver_count() == 0 {
             // Nobody is listening: computing the status would cost the loop for nothing. The
             // next GUI asks for it, and its own `GetStatus` sets `gui_status` as it answers.
@@ -1071,6 +1099,14 @@ impl Session {
         if self.gui_status.as_ref() != Some(&status) {
             self.gui_status = Some(status.clone());
             self.publish(Msg::Status(status));
+        }
+        if let Some(fence) = self.frozen_gui_layout() {
+            if self.gui_topology.as_ref() != Some(&fence.document) {
+                let document = fence.document.clone();
+                self.gui_topology = Some(document.clone());
+                self.publish(Msg::TopologyDoc(document));
+            }
+            return;
         }
         let document = self.gui_topology_doc().await;
         if self.gui_topology.as_ref() != Some(&document) {

@@ -66,6 +66,7 @@ struct Intent {
     submitted_layout: Option<(Pair, Pair)>,
     ownership_error: Option<String>,
     applied_layout_error: Option<String>,
+    failed_layout: Option<(Pair, Pair)>,
     pending_error: Option<String>,
     /// Unread notification for the session; independent of the durability state above.
     notice: Option<String>,
@@ -163,7 +164,7 @@ impl Persistence {
                                     .as_ref()
                                     .and_then(|intent| match &intent.action {
                                         PendingAction::ClearApplied(applied, max_seen)
-                                            if state.submitted_layout
+                                            if state.failed_layout
                                                 == Some((*applied, *max_seen)) =>
                                         {
                                             state.applied_layout_error.clone()
@@ -203,9 +204,11 @@ impl Persistence {
                             let mut state = worker_intent.lock().expect("the intent slot");
                             if let Some(problem) = &problem {
                                 state.applied_layout_error = Some(problem.clone());
+                                state.failed_layout = Some((applied, max_seen));
                                 state.notice = Some(problem.clone());
                             } else {
                                 state.applied_layout_error = None;
+                                state.failed_layout = None;
                                 state.durable_layout = Some((applied, max_seen));
                             }
                             state.layout_inflight = None;
@@ -419,12 +422,12 @@ impl Persistence {
         } else if state.layout_inflight == Some(key) && state.inflight_layout_waiter.is_none() {
             state.inflight_layout_waiter = Some(sender);
         } else if state.layout.is_none() && state.layout_inflight != Some(key) {
-            let result = state
-                .applied_layout_error
-                .clone()
-                .map_or(Err(CompletionError::Superseded), |problem| {
-                    Err(CompletionError::Io(problem))
-                });
+            let result = match (&state.applied_layout_error, state.failed_layout) {
+                (Some(problem), Some(failed)) if failed == key => {
+                    Err(CompletionError::Io(problem.clone()))
+                }
+                _ => Err(CompletionError::Superseded),
+            };
             let _ = sender.send(result);
         } else {
             let _ = sender.send(Err(CompletionError::Superseded));
@@ -441,6 +444,24 @@ impl Persistence {
             (state.submitted_layout.is_none() || state.submitted_layout == Some(key))
                 && state.durable_layout == Some(key)
         }
+    }
+    /// Whether the newest written intent is durable and applies this GUI document.
+    pub fn layout_is_durable(&self, applied: Pair) -> bool {
+        let state = self.intent.lock().expect("the intent slot");
+        state.submitted_layout == state.durable_layout
+            && state.durable_layout.is_some_and(|key| key.0 == applied)
+    }
+
+    /// A write failure belonging to the current layout intent remains visible until recovery.
+    pub fn layout_write_failed(&self, applied: Pair) -> bool {
+        let state = self.intent.lock().expect("the intent slot");
+        let durable = state.submitted_layout == state.durable_layout
+            && state.durable_layout.is_some_and(|key| key.0 == applied);
+        !durable
+            && (state.worker_gone.is_some()
+                || state
+                    .submitted_layout
+                    .is_some_and(|key| key.0 == applied && state.failed_layout == Some(key)))
     }
 
     fn pending_action(&self, action: PendingAction) -> tokio::sync::oneshot::Receiver<Completion> {

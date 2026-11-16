@@ -87,6 +87,8 @@ New peers use commitment/reveal SAS; a visible GUI/CLI warning identifies the le
 
 If the window reports that pairing was saved but the link could not start, trust was saved; the computers are paired even though the connection needs attention. A rejected or failed pairing is reported separately.
 
+Each computer's window shows a new applied layout revision only after that computer has saved it locally. If the configuration is locked by another writer, input, ping and release handling continue while that layout save waits.
+
 An older or damaged `layout.pending.toml` beside `config.toml` cannot be restored safely automatically; older files do not record the original base. Bifrost leaves that file untouched and reports that it needs manual resolution. Keep a copy, inspect the pending edit, and move the file out of the configuration directory before recreating the intended change; it is not applied automatically.
 
 Existing settings, pairing and the private key move from the old `lan-workspace` directories to `bifrost` automatically on the first 0.4.0 start; no new pairing is needed. Close Bifrost 0.3.x completely before installing 0.4.0. If the old directory is still in use, that start keeps using the old paths and the next start moves them. 0.4.0 cannot connect, pair or share input with 0.3.x, so update every computer; **do not downgrade to 0.3.x** afterwards.
