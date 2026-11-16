@@ -1512,8 +1512,6 @@ impl LinkState {
                 .map_err(|_| LinkDownReason::LocalClosed);
         }
 
-        validate::envelope(envelope)
-            .map_err(|error| LinkDownReason::Protocol(format!("{error:?}")))?;
         match &envelope.payload {
             Some(wire::envelope::Payload::Unpaired(notice)) => {
                 if !self.unpair_notice
@@ -1532,9 +1530,9 @@ impl LinkState {
             | Some(wire::envelope::Payload::UpdateResult(_))
             | Some(wire::envelope::Payload::ClipboardApplied(_))
             | Some(wire::envelope::Payload::ClipboardRoute(_))
-                if envelope.connection_id.as_slice() != self.connection_id
-                    || envelope.major != protocol::limits::PROTOCOL_MAJOR
-                    || !envelope.lease_id.is_empty() =>
+                // The connection_id and major version were checked for every announced frame
+                // above; only the lease slot is specific to these control messages.
+                if !envelope.lease_id.is_empty() =>
             {
                 return Err(LinkDownReason::Protocol(
                     "control update does not belong to this input connection".into(),

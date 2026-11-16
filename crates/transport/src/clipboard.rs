@@ -511,8 +511,6 @@ pub struct ClipboardConnection {
     connection_id: Option<[u8; 16]>,
     /// The last outbound `seq`; the dialer's `Bind` is `1`.
     out_seq: u64,
-    /// The last accepted inbound `seq`.
-    in_seq: u64,
     inbound: SeqValidator,
 }
 
@@ -536,13 +534,7 @@ impl ClipboardConnection {
     /// Receives one message, checking the version, the parent `connection_id`, the strictly
     /// increasing `seq` and the post-decode limits.
     pub async fn recv(&mut self) -> Result<ClipboardMessage, TransportError> {
-        recv_message(
-            &mut self.stream,
-            &mut self.connection_id,
-            &mut self.in_seq,
-            &mut self.inbound,
-        )
-        .await
+        recv_message(&mut self.stream, &mut self.connection_id, &mut self.inbound).await
     }
 
     /// Splits into the read half and the write half; the peer id and channel id stay on both.
@@ -556,7 +548,6 @@ impl ClipboardConnection {
             channel_id: self.channel_id,
             stream: read,
             connection_id: self.connection_id,
-            in_seq: self.in_seq,
             inbound: self.inbound,
         };
         let writer = ClipboardWriter {
@@ -574,11 +565,6 @@ impl ClipboardConnection {
     pub async fn close(mut self) {
         let _ = self.stream.shutdown().await;
     }
-
-    /// The last sequence numbers sent and accepted (out, in).
-    pub fn seq(&self) -> (u64, u64) {
-        (self.out_seq, self.in_seq)
-    }
 }
 
 /// The read half of a [`ClipboardConnection`].
@@ -589,20 +575,13 @@ pub struct ClipboardReader {
     pub channel_id: [u8; 16],
     stream: tokio::io::ReadHalf<Stream>,
     connection_id: Option<[u8; 16]>,
-    in_seq: u64,
     inbound: SeqValidator,
 }
 
 impl ClipboardReader {
     /// Receives one message; see [`ClipboardConnection::recv`].
     pub async fn recv(&mut self) -> Result<ClipboardMessage, TransportError> {
-        recv_message(
-            &mut self.stream,
-            &mut self.connection_id,
-            &mut self.in_seq,
-            &mut self.inbound,
-        )
-        .await
+        recv_message(&mut self.stream, &mut self.connection_id, &mut self.inbound).await
     }
 }
 
@@ -728,7 +707,6 @@ async fn write_frame_progress<W: tokio::io::AsyncWrite + Unpin>(
 async fn recv_message<R: AsyncRead + Unpin>(
     reader: &mut R,
     connection_id: &mut Option<[u8; 16]>,
-    in_seq: &mut u64,
     inbound: &mut SeqValidator,
 ) -> Result<ClipboardMessage, TransportError> {
     let envelope = read_frame(reader).await?;
@@ -768,7 +746,6 @@ async fn recv_message<R: AsyncRead + Unpin>(
     message
         .validate()
         .map_err(|violation| TransportError::Protocol(format!("clipboard: {violation}")))?;
-    *in_seq = envelope.seq;
     Ok(message)
 }
 
@@ -840,7 +817,6 @@ pub async fn dial_clipboard(
         stream: Stream::Client(Box::new(stream)),
         connection_id: Some(parent_connection_id),
         out_seq: 0,
-        in_seq: 0,
         inbound: SeqValidator::new(),
     };
     // «Первый Envelope отправляет дозванивающийся узел с seq=1 и ClipboardBind».
@@ -976,7 +952,6 @@ async fn handshake_clipboard(
         stream: Stream::Server(Box::new(stream)),
         connection_id: None,
         out_seq: 0,
-        in_seq: 0,
         inbound: SeqValidator::new(),
     };
     match tokio::time::timeout(ACCEPT_TIMEOUT, connection.recv()).await {
