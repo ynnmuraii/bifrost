@@ -65,6 +65,18 @@
 //!    консервативного ожидания 600 ms» is the backstop, and it is the only thing that
 //!    ends a release whose peer message never arrives. The ownership paths (S25/S26/S30)
 //!    release without a `Leave` and keep their documented `Released`/`CaptureReady` wait.
+//! 8. **`can_own` is two different facts, and only one of them is derived.** The local
+//!    node's claim gate is [`FocusRouter::effective_can_own`] — the configured
+//!    `node.can_own` policy AND the current source capability — computed on every call, so
+//!    a capability that disappears and returns restores it without a cumulative AND; the
+//!    same function is what `Hello.can_own` advertises. A *peer's* advertised bit is kept
+//!    verbatim from its `Hello` and never rewritten by a capability update: eligibility is
+//!    `advertised && live CAPTURE` at the read site, because `Hello.can_own` is that
+//!    peer's effective answer (`policy && capture && emergency`) and a `false` bit cannot
+//!    say which half failed. `CapabilitiesChanged` carries no `can_own` and no wire field
+//!    or reconnect step adds one, so an advertised `false` can only be replaced by a new
+//!    `Hello` from that peer: until then it stays refused (conservative limit, not a
+//!    defect), while a fresh authoritative `false` always binds immediately.
 //!
 //! # Times, and what is *not* here
 //!

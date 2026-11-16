@@ -216,7 +216,18 @@ impl Session {
                 .await;
             }
             Ok(ipc::HotkeyAction::ClaimOwnership) => {
-                self.claim().await;
+                // A hotkey has no request/response channel, so the FSM's own verdict is
+                // the only place a refusal can surface. `Claimed` is the accepted-async
+                // answer ("handed to the FSM"), not proof of ownership; a refusal
+                // (`CANNOT_OWN`) must not pass silently and look like a claim that is
+                // merely still in flight.
+                if let crate::ctl::Response::Error { code, detail } = self.claim().await {
+                    tracing::warn!(
+                        code = code.as_str(),
+                        detail = detail.as_str(),
+                        "claim hotkey refused"
+                    );
+                }
             }
             Ok(ipc::HotkeyAction::EmergencyRelease) => {
                 self.feed(fr::Input::Local(fr::LocalInput::Emergency)).await;

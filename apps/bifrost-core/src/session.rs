@@ -546,7 +546,6 @@ pub struct Session {
     ping_nonce: u64,
     node_id: NodeId,
     local_hello: protocol::wire::Hello,
-    configured_can_own: bool,
     peer_displays: BTreeMap<NodeId, (u64, Vec<protocol::wire::Display>)>,
     peer_system_names: BTreeMap<NodeId, String>,
     backend: String,
@@ -754,7 +753,6 @@ impl Session {
         ctl: ctl::Server,
         node_id: NodeId,
         local_hello: protocol::wire::Hello,
-        configured_can_own: bool,
         backend: String,
         trust: identity::TrustStore,
         layout: config::TopologyConfig,
@@ -842,7 +840,6 @@ impl Session {
             pending_edge_guard: None,
             agent_displays: Vec::new(),
             agent_displays_known: false,
-            configured_can_own,
             local_hello,
             peer_displays: BTreeMap::new(),
             peer_system_names: BTreeMap::new(),
@@ -3040,7 +3037,7 @@ impl Session {
             absolute_pointer: self.capabilities.absolute_pointer,
             emergency_hotkey: self.capabilities.emergency_hotkey,
         });
-        self.local_hello.can_own = self.configured_can_own && self.router.can_be_source();
+        self.local_hello.can_own = self.router.effective_can_own();
         self.local_hello.capabilities = routing::capability_bits(self.capabilities);
         self.local_hello
             .capabilities
@@ -4771,13 +4768,22 @@ impl Session {
         }
     }
 
-    /// `claim`: the user (GUI button or the claim hotkey) asks this node to own the
-    /// workspace.
+    /// `claim`: the user (GUI button, CLI, or the claim hotkey) asks this node to own
+    /// the workspace.
     ///
     /// `docs/05-protocol.md`: «Владение можно заявить с любого узла» — the FSM runs the
     /// whole claim itself (`OwnerClaim`, then self-grant after `claim_grant_timeout_ms`
-    /// when the current owner cannot answer), and a refusal (`CANNOT_OWN`,
-    /// `STALE_OWNER_SERIAL`) comes back as an `ERR` instead of a silent no-op.
+    /// when the current owner cannot answer). The one gate is the FSM's own
+    /// `FocusRouter::effective_can_own`; this method must not repeat that check. It
+    /// reports the FSM's *actual* verdict:
+    ///
+    /// * a local refusal is synchronous and arrives as `Notice::ClaimRefused`, mapped
+    ///   to `ERR CLAIM_REFUSED <code>` (`CANNOT_OWN` when the configured policy or the
+    ///   current source capability says no) — the CLI exits non-zero and the GUI gets a
+    ///   failed `OpResult`;
+    /// * `Response::Claimed` means "handed to the FSM": the grant, the self-grant or a
+    ///   later refusal from a peer all happen asynchronously, so acceptance is not an
+    ///   ownership claim.
     async fn claim(&mut self) -> ctl::Response {
         let now = self.now_ms();
         let outputs = self.router.handle(

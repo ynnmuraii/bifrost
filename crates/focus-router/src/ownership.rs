@@ -49,7 +49,11 @@ pub struct Ownership {
     /// `max_seen_serial`: persisted by core, never decreased
     /// (`docs/06-development-plan.md`, KVM-071).
     max_seen_serial: u64,
-    /// Our own `Hello.can_own`.
+    /// Our own `node.can_own` policy.
+    ///
+    /// This is the configured setting, not the effective predicate: the router
+    /// combines it with the live source capability in
+    /// `FocusRouter::effective_can_own`, which is also what `Hello.can_own` carries.
     can_own: bool,
     /// A claim of ours that is still in flight.
     pending_claim: Option<PendingClaim>,
@@ -106,9 +110,18 @@ impl Ownership {
         matches!(self.state, OwnershipState::Owner)
     }
 
-    /// `Hello.can_own` of this node.
+    /// The configured `node.can_own` policy.
     pub const fn can_own(&self) -> bool {
         self.can_own
+    }
+
+    /// Sets the configured `node.can_own` policy.
+    ///
+    /// The caller still owns the capability half of the predicate: see
+    /// `FocusRouter::effective_can_own`. Storing only the policy here is what lets a
+    /// capability change be applied and reversed without a cumulative AND.
+    pub fn set_configured_can_own(&mut self, can_own: bool) {
+        self.can_own = can_own;
     }
 
     /// `max_seen_serial`.

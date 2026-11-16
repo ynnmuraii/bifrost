@@ -73,6 +73,8 @@ impl PressedSet {
 /// A peer link as far as this layer cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Peer {
+    /// The last authoritative `Hello` from this peer, kept verbatim: `can_own` is the
+    /// peer's own advertisement, `capabilities` is refreshed by `CapabilitiesChanged`.
     hello: Option<PeerHello>,
     online: bool,
 }
@@ -211,6 +213,15 @@ impl<I: Identifiers> FocusRouter<I> {
         self
     }
 
+    /// `node.can_own` from the configuration: the user's policy, separate from the
+    /// live capabilities. [`Self::effective_can_own`] combines the two on every
+    /// query, so an adapter that loses and regains capture recovers the predicate
+    /// instead of leaving a cumulative AND behind.
+    pub fn with_configured_can_own(mut self, can_own: bool) -> Self {
+        self.ownership.set_configured_can_own(can_own);
+        self
+    }
+
     /// Restores the persisted ownership counters.
     pub fn with_persisted_ownership(
         mut self,
@@ -297,6 +308,15 @@ impl<I: Identifiers> FocusRouter<I> {
     }
 
     /// Refreshes a live peer's adapter capabilities without changing membership.
+    ///
+    /// `CapabilitiesChanged` carries capability bits only, never `Hello.can_own`, so
+    /// the advertised bit is left exactly as the peer stated it. Eligibility is derived
+    /// at the read site ([`Self::peer_can_own`]) as `advertised && live CAPTURE`: losing
+    /// capture revokes it at once, and a returning capture restores only what the peer
+    /// last advertised. Inferring the policy from the wire bit would be wrong — a peer's
+    /// `Hello.can_own` is its *effective* answer (`policy && capture && emergency`), so a
+    /// `false` bit cannot distinguish "may not own" from "could not capture at Hello
+    /// time". A peer that never advertised `true` stays ineligible until a fresh `Hello`.
     pub fn set_peer_capabilities(&mut self, peer: NodeId, capabilities: Capabilities) {
         if let Some(hello) = self
             .peers
@@ -304,8 +324,19 @@ impl<I: Identifiers> FocusRouter<I> {
             .and_then(|entry| entry.hello.as_mut())
         {
             hello.capabilities = capabilities;
-            hello.can_own &= capabilities.capture;
         }
+    }
+
+    /// Whether `peer`'s last advertisement plus its live capabilities allow it to own.
+    ///
+    /// `Hello.can_own` alone is a snapshot taken when the Hello was written; a live
+    /// capability loss must revoke eligibility before the next Hello (there is none on
+    /// this link), and the `CAPTURE` half is therefore applied here on every read.
+    fn peer_can_own(&self, peer: &NodeId) -> bool {
+        self.peers
+            .get(peer)
+            .and_then(|entry| entry.hello)
+            .is_some_and(|hello| hello.can_own && hello.capabilities.capture)
     }
 
     /// Startup: claim ownership when `claim_on_startup` is set.
@@ -330,6 +361,16 @@ impl<I: Identifiers> FocusRouter<I> {
         self.own_capabilities.receiver_ready()
     }
 
+    /// The one "may own" predicate: the configured `node.can_own` policy AND the
+    /// current source capability (capture plus the emergency-hotkey requirement).
+    ///
+    /// Both the local claim and the `Hello.can_own` this node advertises must use
+    /// this, and it is computed on every call: a capability that goes false and then
+    /// true again restores it, which a stored `policy &= capture` would not.
+    pub fn effective_can_own(&self) -> bool {
+        self.ownership.can_own() && self.can_be_source()
+    }
+
     /// Handles one input at `now_ms` and returns the outputs it produced.
     pub fn handle(&mut self, now_ms: u64, input: Input) -> Vec<Output> {
         let mut out = Vec::new();
@@ -344,6 +385,21 @@ impl<I: Identifiers> FocusRouter<I> {
             } => Some((*from, *lease_id)),
             _ => None,
         };
+        // A ready link frame can overtake the deadline timer due in the same turn
+        // (`now == deadline` already expired). The FSM is the authority for every
+        // caller, so the frames a live receiver may accept are preceded by the
+        // deadline check here rather than only in core's `select!`.
+        if matches!(
+            &input,
+            Input::Net {
+                message: Message::LeaseRenew { .. }
+                    | Message::InputBatch { .. }
+                    | Message::EnterCommit { .. },
+                ..
+            }
+        ) {
+            self.expire_due_receiver(now_ms, &mut out);
+        }
         match input {
             Input::TimerExpired(timer) => self.on_timer(now_ms, timer, &mut out),
             Input::Hello { peer, hello } => self.on_hello(now_ms, peer, hello, &mut out),
@@ -443,6 +499,9 @@ impl<I: Identifiers> FocusRouter<I> {
     // ---------------------------------------------------------------- ownership
 
     fn on_hello(&mut self, now_ms: u64, peer: NodeId, hello: PeerHello, out: &mut Vec<Output>) {
+        // A `Hello` is authoritative and replaces the previous one whole: a fresh
+        // `can_own = false` must revoke eligibility even if an older advertisement said
+        // `true`, and only a fresh `can_own = true` can restore it.
         self.peers.insert(
             peer,
             Peer {
@@ -635,7 +694,10 @@ impl<I: Identifiers> FocusRouter<I> {
     }
 
     fn begin_claim(&mut self, now_ms: u64, reason: ClaimReason, out: &mut Vec<Output>) {
-        if !self.ownership.can_own() {
+        // Refuse before any broadcast or self-grant: whether a peer could answer is
+        // not what decides this, and with no peers the self-grant timer would
+        // otherwise hand ownership to a node that cannot capture.
+        if !self.effective_can_own() {
             out.push(Output::Notice(Notice::ClaimRefused {
                 code: Some(ErrorCode::CannotOwn),
             }));
@@ -673,12 +735,7 @@ impl<I: Identifiers> FocusRouter<I> {
         out: &mut Vec<Output>,
     ) {
         let _ = on_claim;
-        let peer_can_own = self
-            .peers
-            .get(&from)
-            .and_then(|peer| peer.hello)
-            .map(|hello| hello.can_own)
-            .unwrap_or(false);
+        let peer_can_own = self.peer_can_own(&from);
         if let Err(code) = self.ownership.accepts_claim_from(&from, peer_can_own) {
             out.push(Output::Send {
                 peer: from,
@@ -966,9 +1023,13 @@ impl<I: Identifiers> FocusRouter<I> {
                 }));
             }
             PendingOwnership::SelfGrant { .. } => {
-                // The release has landed; the claim must still exist and still win (a
-                // refusal or a higher pair may have arrived while we were releasing).
-                if self.ownership.pending_claim().is_some() && self.claim_still_wins() {
+                // The release has landed; the claim must still exist, still win and
+                // still be backed by the current capability (a capability that went
+                // away while we were releasing must not be self-granted).
+                if self.effective_can_own()
+                    && self.ownership.pending_claim().is_some()
+                    && self.claim_still_wins()
+                {
                     if let Some((serial, owner)) = self.ownership.self_grant() {
                         out.push(Output::Broadcast(Message::OwnerState {
                             serial,
@@ -977,8 +1038,9 @@ impl<I: Identifiers> FocusRouter<I> {
                         }));
                     }
                 } else {
+                    let code = (!self.effective_can_own()).then_some(ErrorCode::CannotOwn);
                     self.ownership.abandon_claim();
-                    out.push(Output::Notice(Notice::ClaimRefused { code: None }));
+                    out.push(Output::Notice(Notice::ClaimRefused { code }));
                 }
             }
         }
@@ -1073,16 +1135,12 @@ impl<I: Identifiers> FocusRouter<I> {
             }
             Timer::ReceiverLeaseDeadline => {
                 if let LeaseSlot::Receiver(lease) = &self.lease {
-                    if lease.state == ReceiverState::Active {
-                        // «Active --> Expired: deadline passed or suspend or lock»
+                    if lease.state == ReceiverState::Active && now_ms >= lease.deadline_ms {
+                        // «Active --> Expired: deadline passed or suspend or lock». A
+                        // timer arm that a renew has since superseded is stale: only a
+                        // deadline that `now` has actually reached expires the lease.
                         let lease_id = lease.lease_id;
-                        out.push(Output::Agent(AgentCommand::ReleaseSession { lease_id }));
-                        if let Some(lease) = self.lease.receiver_mut() {
-                            lease.state = ReceiverState::Expired;
-                        }
-                        self.burned.insert(lease_id);
-                        out.push(Output::CancelTimer(Timer::ReceiverChallenge));
-                        out.push(Output::CancelTimer(Timer::RepeatGuard));
+                        self.retire_receiver(lease_id, out);
                         out.push(Output::Notice(Notice::LeaseExpired { lease_id }));
                     }
                 }
@@ -1121,6 +1179,15 @@ impl<I: Identifiers> FocusRouter<I> {
                     return;
                 };
                 if now_ms < claim.deadline_ms {
+                    return;
+                }
+                // A capability lost while the claim was in flight must not let the
+                // self-grant timer hand ownership to a node that cannot capture.
+                if !self.effective_can_own() {
+                    self.ownership.abandon_claim();
+                    out.push(Output::Notice(Notice::ClaimRefused {
+                        code: Some(ErrorCode::CannotOwn),
+                    }));
                     return;
                 }
                 if !self.claim_still_wins() {
@@ -1743,6 +1810,41 @@ impl<I: Identifiers> FocusRouter<I> {
 
     // ---------------------------------------------------------------- receiver
 
+    /// Expires a live receiver lease whose deadline `now_ms` has reached.
+    ///
+    /// Only `Active` expires: `Prepared` holds a placeholder `deadline_ms` (its own
+    /// bound is the prepare timeout). Uses the same release/burn/cancel teardown as
+    /// the deadline timer, because both are terminal for the lease id.
+    fn expire_due_receiver(&mut self, now_ms: u64, out: &mut Vec<Output>) {
+        let lease_id = match &self.lease {
+            LeaseSlot::Receiver(lease)
+                if lease.state == ReceiverState::Active && now_ms >= lease.deadline_ms =>
+            {
+                lease.lease_id
+            }
+            _ => return,
+        };
+        self.retire_receiver(lease_id, out);
+        out.push(Output::Notice(Notice::LeaseExpired { lease_id }));
+    }
+
+    /// Terminal receiver retirement: release the session-owned ledger, burn the id
+    /// and cancel the live timers.
+    ///
+    /// Callers append their own notice or acknowledgement, because those differ
+    /// (`LeaseExpired`, `ReceiverAborted`, the invalid-batch `Failed` ACK); only the
+    /// state retirement is shared.
+    fn retire_receiver(&mut self, lease_id: LeaseId, out: &mut Vec<Output>) {
+        out.push(Output::Agent(AgentCommand::ReleaseSession { lease_id }));
+        if let Some(lease) = self.lease.receiver_mut() {
+            lease.state = ReceiverState::Expired;
+        }
+        self.burned.insert(lease_id);
+        out.push(Output::CancelTimer(Timer::ReceiverLeaseDeadline));
+        out.push(Output::CancelTimer(Timer::ReceiverChallenge));
+        out.push(Output::CancelTimer(Timer::RepeatGuard));
+    }
+
     fn on_enter_prepare(
         &mut self,
         now_ms: u64,
@@ -1886,7 +1988,11 @@ impl<I: Identifiers> FocusRouter<I> {
         }
         let last_input_batch_seq = lease.last_input_batch_seq;
         match lease.apply_renew(&nonce, self.timing.lease_ttl_ms) {
-            Some(deadline) => {
+            // A candidate whose `issue + ttl` `now` has already reached buys no time,
+            // even while the current deadline is still in the future: the deadline is
+            // anchored to the issue time, never re-anchored to the arrival. The nonce
+            // was consumed, so a replay cannot try again.
+            Some(deadline) if deadline > now_ms => {
                 lease.deadline_ms = deadline;
                 lease.note_activity(now_ms);
                 out.push(Output::Send {
@@ -1907,9 +2013,10 @@ impl<I: Identifiers> FocusRouter<I> {
                     deadline_ms: now_ms.saturating_add(Timing::REPEAT_GUARD_MS),
                 });
             }
-            None => {
-                // Unknown/stale nonce, or the lease is no longer active: the deadline is
-                // untouched, so a late renew cannot revive an expired lease.
+            _ => {
+                // Unknown/stale nonce, an expired candidate, or the lease is no longer
+                // active: the deadline is untouched, the lease is not revived and the
+                // repeat guard is not re-armed.
                 out.push(Output::Send {
                     peer: from,
                     message: Message::LeaseStatus {
@@ -1945,10 +2052,11 @@ impl<I: Identifiers> FocusRouter<I> {
             });
             out.push(Output::Notice(Notice::Rejected { peer: from, code }));
         };
-        let Some(lease) = self.lease.receiver_mut() else {
+        let Some(lease) = self.lease.receiver() else {
             self.mismatch(from, lease_id, out);
             return;
         };
+        // Addressing first: a foreign lease or peer must never abort the current one.
         if lease.source != from || lease.lease_id != lease_id {
             self.mismatch(from, lease_id, out);
             return;
@@ -1956,14 +2064,27 @@ impl<I: Identifiers> FocusRouter<I> {
         if !lease.accepts_input() {
             return reject(out, ErrorCode::LeaseExpired);
         }
-        if events.is_empty() || events.len() > 128 {
-            return reject(out, ErrorCode::InvalidFrame);
+        let last_input_batch_seq = lease.last_input_batch_seq;
+        let invalid = if events.is_empty() || events.len() > 128 {
+            Some(ErrorCode::InvalidFrame)
+        } else if input_batch_seq <= last_input_batch_seq {
+            Some(ErrorCode::InvalidSequence)
+        } else {
+            None
+        };
+        if let Some(code) = invalid {
+            // A malformed batch from the live lease is terminal for it: release,
+            // burn and cancel the timers *before* the `Failed` ACK, because the
+            // source treats that status as its abort signal and assumes the
+            // receiver's own lease is already dead. A repeated invalid batch finds
+            // the lease `Expired` and only repeats the acknowledgement.
+            self.retire_receiver(lease_id, out);
+            return reject(out, code);
         }
-        if input_batch_seq <= lease.last_input_batch_seq {
-            return reject(out, ErrorCode::InvalidSequence);
+        if let Some(lease) = self.lease.receiver_mut() {
+            lease.last_input_batch_seq = input_batch_seq;
+            lease.note_activity(now_ms);
         }
-        lease.last_input_batch_seq = input_batch_seq;
-        lease.note_activity(now_ms);
         out.push(Output::ArmTimer {
             timer: Timer::RepeatGuard,
             deadline_ms: now_ms.saturating_add(Timing::REPEAT_GUARD_MS),

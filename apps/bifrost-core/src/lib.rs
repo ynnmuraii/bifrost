@@ -502,12 +502,30 @@ async fn run_async(
     peers.sort();
     peers.dedup();
 
+    // The FSM owns the effective `can_own` predicate, so it is built before the Hello
+    // it advertises: `Hello.can_own` and the local claim then share one function
+    // instead of two expressions that can drift apart.
+    let timing = focus_router::Timing {
+        prepare_timeout_ms: u64::from(config.timing.prepare_timeout_ms),
+        lease_ttl_ms: u64::from(config.timing.lease_ttl_ms),
+        claim_grant_timeout_ms: u64::from(config.workspace.claim_grant_timeout_ms),
+    };
+    // `SequentialIds` is the replay/test source; production ids are random16
+    // (`docs/05-protocol.md`), and a counter that restarts at 1 after a crash makes a peer
+    // answer `LEASE_MISMATCH` because it remembers the burned ids.
+    let ids = ids::RandomIds::new()?;
+    let mut router = FocusRouter::new(node_id, timing, ids, session.fsm)
+        .with_claim_on_startup(config.node.claim_on_startup)
+        .with_configured_can_own(config.node.can_own)
+        .with_require_emergency_hotkey(config.input.require_emergency_hotkey);
+    if let Some(owner) = owner_pair(&config) {
+        router = router.with_persisted_ownership(config.workspace.owner_claim_serial, Some(owner));
+    }
+
     let mut local_hello = routing::hello(
         node_id,
         config.node.display_name.as_str(),
-        config.node.can_own
-            && session.capabilities.capture
-            && (!config.input.require_emergency_hotkey || session.capabilities.emergency_hotkey),
+        router.effective_can_own(),
         session.capabilities,
         session.session_kind,
         routing::Gossip {
@@ -581,25 +599,6 @@ async fn run_async(
         (None, events)
     };
 
-    // The sibling change to `focus_router::Timing` removed `repeat_guard_ms`; the
-    // literal names every field it has today, so a new field would break the build
-    // here rather than silently take a default.
-    let timing = focus_router::Timing {
-        prepare_timeout_ms: u64::from(config.timing.prepare_timeout_ms),
-        lease_ttl_ms: u64::from(config.timing.lease_ttl_ms),
-        claim_grant_timeout_ms: u64::from(config.workspace.claim_grant_timeout_ms),
-    };
-    // `SequentialIds` is the replay/test source; production ids are random16
-    // (`docs/05-protocol.md`), and a counter that restarts at 1 after a crash makes a peer
-    // answer `LEASE_MISMATCH` because it remembers the burned ids.
-    let ids = ids::RandomIds::new()?;
-    let mut router = FocusRouter::new(node_id, timing, ids, session.fsm)
-        .with_claim_on_startup(config.node.claim_on_startup)
-        .with_require_emergency_hotkey(config.input.require_emergency_hotkey);
-    if let Some(owner) = owner_pair(&config) {
-        router = router.with_persisted_ownership(config.workspace.owner_claim_serial, Some(owner));
-    }
-
     let endpoint =
         ctl::endpoint(private_root(paths)).map_err(|error| format!("control endpoint: {error}"))?;
     let server = ctl::Server::bind(&endpoint)
@@ -659,7 +658,6 @@ async fn run_async(
         server,
         node_id,
         session_hello,
-        config.node.can_own,
         session.backend,
         trust,
         // The layout document and the pointer gain: what edge-triggered transitions

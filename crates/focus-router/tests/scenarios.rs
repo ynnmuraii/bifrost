@@ -1051,6 +1051,70 @@ fn s16_prepared_timeout_burns_id_and_refuses_late_commit() {
     );
 }
 #[test]
+fn node_without_capture_cannot_claim_ownership() {
+    let mut caps = capabilities();
+    caps.capture = false;
+    let mut r = FocusRouter::new(LOCAL, Timing::default(), SequentialIds::default(), caps);
+    let out = r.handle(1, claim());
+    assert!(out.contains(&notice(Notice::ClaimRefused {
+        code: Some(ErrorCode::CannotOwn)
+    })));
+    assert!(!out
+        .iter()
+        .any(|effect| matches!(effect, Output::Broadcast(Message::OwnerClaim { .. }))));
+    assert!(!r.is_owner());
+}
+
+#[test]
+fn receiver_deadline_is_enforced_before_input_and_renew() {
+    for input in [
+        net(batch(1, 1)),
+        net(Message::LeaseRenew {
+            lease_id: L,
+            nonce: id(1),
+        }),
+    ] {
+        let mut r = active();
+        let out = r.handle(512, input);
+        assert!(out.contains(&release(L)), "expired receiver must release");
+        assert!(!out.iter().any(|effect| matches!(
+            effect,
+            Output::Agent(AgentCommand::Inject { .. })
+                | Output::Send {
+                    message: Message::LeaseStatus { accepted: true, .. },
+                    ..
+                }
+        )));
+        assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Expired);
+    }
+}
+
+#[test]
+fn stale_challenge_cannot_move_a_live_deadline_into_the_past() {
+    let mut r = active();
+    r.handle(100, Input::TimerExpired(Timer::ReceiverChallenge));
+    let newer = r.lease().receiver().unwrap().challenges.last().unwrap().0;
+    r.handle(
+        101,
+        net(Message::LeaseRenew {
+            lease_id: L,
+            nonce: newer,
+        }),
+    );
+    let deadline = r.lease().receiver().unwrap().deadline_ms;
+    assert!(deadline > 511);
+    let out = r.handle(
+        511,
+        net(Message::LeaseRenew {
+            lease_id: L,
+            nonce: id(1),
+        }),
+    );
+    assert_eq!(out, vec![status(id(1), false, 0)]);
+    assert_eq!(r.lease().receiver().unwrap().deadline_ms, deadline);
+}
+
+#[test]
 fn s17_renew_deadline_is_anchored_to_challenge_issue_time() {
     let mut r = active();
     let out = r.handle(
@@ -1114,6 +1178,229 @@ fn s19_expired_receiver_cannot_be_revived() {
     assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Expired);
 }
 #[test]
+fn invalid_input_releases_receiver_before_failed_ack() {
+    for (seq, count) in [(5, 1), (6, 0), (6, 129)] {
+        let mut r = active();
+        r.handle(20, net(batch(5, 1)));
+        let out = r.handle(21, net(batch(seq, count)));
+        let release_at = out
+            .iter()
+            .position(|effect| *effect == release(L))
+            .expect("invalid batch must release the receiver");
+        let ack_at = out
+            .iter()
+            .position(|effect| {
+                matches!(
+                    effect,
+                    Output::Send {
+                        message: Message::InjectAck {
+                            status: InjectStatus::Failed,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+            .expect("invalid batch must be acknowledged as failed");
+        assert!(release_at < ack_at);
+        assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Expired);
+    }
+}
+
+#[test]
+fn receiver_deadline_gate_expires_at_the_deadline_not_after_it() {
+    // One tick before the deadline the lease is still live.
+    let mut r = active();
+    let out = r.handle(511, net(batch(1, 1)));
+    assert!(out
+        .iter()
+        .any(|effect| matches!(effect, Output::Agent(AgentCommand::Inject { .. }))));
+    assert_eq!(r.focus(), FocusState::Remote);
+
+    // `now == deadline` is already expired: input is not injected.
+    let mut r = active();
+    let out = r.handle(512, net(batch(1, 1)));
+    assert!(out.contains(&release(L)));
+    assert!(!out
+        .iter()
+        .any(|effect| matches!(effect, Output::Agent(AgentCommand::Inject { .. }))));
+    assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Expired);
+
+    // ...and neither is a renew, even before the deadline timer is serviced.
+    let mut r = active();
+    let out = r.handle(
+        513,
+        net(Message::LeaseRenew {
+            lease_id: L,
+            nonce: id(1),
+        }),
+    );
+    assert!(out.contains(&release(L)));
+    assert!(out.contains(&status(id(1), false, 0)));
+    assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Expired);
+}
+
+#[test]
+fn prepared_placeholder_deadline_is_not_expired_by_the_active_gate() {
+    let mut r = prepared();
+    let out = r.handle(511, net(batch(1, 1)));
+    assert!(!out.contains(&release(L)));
+    assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Prepared);
+    // `Prepared` is bounded by the prepare timeout, not by the deadline gate.
+    assert!(r
+        .handle(212, Input::TimerExpired(Timer::PrepareTimeout))
+        .contains(&release(L)));
+}
+
+#[test]
+fn stale_deadline_timer_after_a_rearm_does_not_expire() {
+    let mut r = active();
+    r.handle(100, Input::TimerExpired(Timer::ReceiverChallenge));
+    let newer = r.lease().receiver().unwrap().challenges.last().unwrap().0;
+    let out = r.handle(
+        101,
+        net(Message::LeaseRenew {
+            lease_id: L,
+            nonce: newer,
+        }),
+    );
+    assert!(out.contains(&status(newer, true, 0)));
+    assert_eq!(r.lease().receiver().unwrap().deadline_ms, 600);
+    // The arm for the old deadline (512) is stale now; the current one is 600.
+    let out = r.handle(512, Input::TimerExpired(Timer::ReceiverLeaseDeadline));
+    assert!(!out.contains(&release(L)));
+    assert!(!out
+        .iter()
+        .any(|effect| matches!(effect, Output::Notice(Notice::LeaseExpired { .. }))));
+    assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Active);
+    assert!(r
+        .handle(600, Input::TimerExpired(Timer::ReceiverLeaseDeadline))
+        .contains(&release(L)));
+}
+
+#[test]
+fn an_expired_renew_candidate_is_refused_while_the_current_deadline_is_live() {
+    // The current deadline (512) has not arrived, but this nonce was issued at 11
+    // and its `issue + ttl` (511) is already in the past: it buys no time.
+    let mut r = active();
+    assert_eq!(
+        r.handle(
+            511,
+            net(Message::LeaseRenew {
+                lease_id: L,
+                nonce: id(1),
+            })
+        ),
+        vec![status(id(1), false, 0)]
+    );
+    assert_eq!(r.lease().receiver().unwrap().deadline_ms, 512);
+}
+
+#[test]
+fn a_rejected_renew_does_not_arm_the_repeat_guard() {
+    let mut r = active();
+    assert_eq!(
+        r.handle(
+            500,
+            net(Message::LeaseRenew {
+                lease_id: L,
+                nonce: N,
+            })
+        ),
+        vec![status(N, false, 0)]
+    );
+}
+
+#[test]
+fn foreign_malformed_batch_does_not_abort_the_current_lease() {
+    let mut r = active();
+    r.handle(20, net(batch(5, 1)));
+    for input in [
+        Input::Net {
+            from: OTHER,
+            message: batch(5, 1),
+        },
+        Input::Net {
+            from: OTHER,
+            message: batch(6, 0),
+        },
+        Input::Net {
+            from: PEER,
+            message: Message::InputBatch {
+                lease_id: id(99),
+                input_batch_seq: 6,
+                events: Vec::new(),
+            },
+        },
+    ] {
+        let out = r.handle(21, input);
+        assert!(!out.contains(&release(L)));
+        assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Active);
+        assert_eq!(r.lease().receiver().unwrap().last_input_batch_seq, 5);
+        assert!(out
+            .iter()
+            .any(|effect| matches!(effect, Output::Notice(Notice::LeaseMismatch { .. }))));
+    }
+    // The matching lease still accepts its next batch.
+    let out = r.handle(22, net(batch(6, 1)));
+    assert!(out.iter().any(|effect| matches!(
+        effect,
+        Output::Agent(AgentCommand::Inject {
+            input_batch_seq: 6,
+            ..
+        })
+    )));
+}
+
+#[test]
+fn invalid_batch_retirement_is_idempotent_and_bounded_by_released() {
+    let mut r = active();
+    r.handle(20, net(batch(5, 1)));
+    r.handle(21, net(batch(6, 0)));
+    assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Expired);
+    assert_eq!(r.lease().receiver().unwrap().last_input_batch_seq, 5);
+    // A repeated invalid batch is rejected again but releases nothing twice.
+    let out = r.handle(22, net(batch(6, 0)));
+    assert!(!out.contains(&release(L)));
+    assert!(out.iter().any(|effect| matches!(
+        effect,
+        Output::Send {
+            message: Message::InjectAck {
+                status: InjectStatus::Failed,
+                ..
+            },
+            ..
+        }
+    )));
+    // The slot is not reusable before the agent confirms the release.
+    let out = r.handle(23, net(prepare(id(2), 1)));
+    assert!(!out.iter().any(|effect| matches!(
+        effect,
+        Output::Agent(AgentCommand::PrepareInject { lease_id, .. }) if *lease_id == id(2)
+    )));
+    r.handle(24, Input::Agent(AgentEvent::Released { lease_id: L }));
+    assert!(r.lease().is_idle());
+    let out = r.handle(25, net(prepare(id(2), 1)));
+    assert!(out.iter().any(|effect| matches!(
+        effect,
+        Output::Agent(AgentCommand::PrepareInject { lease_id, .. }) if *lease_id == id(2)
+    )));
+    // The retired id stays burned.
+    let out = r.handle(26, net(prepare(L, 1)));
+    assert!(out.iter().any(|effect| matches!(
+        effect,
+        Output::Send {
+            message: Message::EnterAck {
+                lease_id,
+                accepted: false,
+                ..
+            },
+            ..
+        } if *lease_id == L
+    )));
+}
+
+#[test]
 fn s20_invalid_batches_fail_without_injection() {
     for (seq, count, code) in [
         (4, 1, ErrorCode::InvalidSequence),
@@ -1124,9 +1411,12 @@ fn s20_invalid_batches_fail_without_injection() {
         let mut r = active();
         r.handle(20, net(batch(5, 1)));
         let out = r.handle(21, net(batch(seq, count)));
+        // Terminal for the lease: the receiver's ledger is released before the
+        // `Failed` ACK, so the source's abort and this side converge.
         assert_eq!(
             effects(&out),
             vec![
+                release(L),
                 send(Message::InjectAck {
                     lease_id: L,
                     input_batch_seq: seq,
@@ -1138,6 +1428,7 @@ fn s20_invalid_batches_fail_without_injection() {
             ]
         );
         assert_eq!(r.lease().receiver().unwrap().last_input_batch_seq, 5);
+        assert_eq!(r.lease().receiver().unwrap().state, ReceiverState::Expired);
     }
 }
 #[test]
