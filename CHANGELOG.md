@@ -7,12 +7,30 @@ Each release is described in English and Russian. / Каждый выпуск о
 ### English
 
 - Input, clipboard and pairing frame readers use one bounded buffer instead of copying each payload into a second allocation; wire validation and error behavior are unchanged.
-- Added stream-framing boundary checks and mutation-verified benchmark-oracle tests for terminated integer overflow, non-finite coordinates and partial injection batches.
+- The agent rejects input for a locally released injection lease, releases session state on IPC writer failure, and stops software repeat when an injection batch is incomplete or fails.
+- Saving recovered configuration and portal grants preserves the last valid backup instead of replacing it with a corrupt primary; portal-grant temporary and backup files are owner-only on Unix.
+- The benchmark seed report rejects an empty or fully filtered matrix cohort before creating either output file.
+- The X11 PNG clipboard integration test requires an explicit isolated-Xvfb opt-in; an opted-in test fails rather than silently skipping an unavailable display.
+- Receiver leases reject expired renewals and terminally invalid input batches release the receiver before the failure acknowledgement; local ownership respects `can_own` and required input capabilities.
+- Pairing uses one ceremony deadline and releases admission on early failure. A durable pairing remains paired if starting the link fails, and the window shows the correlated result or link warning.
+- Pending layout edits retain their original revision and author across restarts. Legacy or damaged pending files are preserved for manual resolution; save acknowledgements wait for durable completion without blocking the session loop.
+- A clipboard-follow request overtaken by an ownership change receives a correlated refusal, allowing a retry on the next entry without delivering to the former owner.
+- Native injection accounting retains possibly pressed input after an uncertain send and reports confirmed queue/send outcomes rather than assuming every requested release succeeded. This does not prove physical input was applied.
+- On Unix, tray readiness requires the live tray's readiness lock rather than a PID that may have been reused.
 
 ### Русский
 
 - Читатели кадров ввода, буфера обмена и сопряжения используют один ограниченный буфер без копирования payload во второе выделение памяти; wire-валидация и обработка ошибок не изменены.
-- Добавлены проверки границ потоковых кадров и проверенные мутациями тесты benchmark-оракула для завершённых переполненных целых, неконечных координат и частично применённых пачек.
+- Агент отклоняет ввод для локально освобождённой аренды, освобождает состояние сеанса при ошибке записи IPC и останавливает программный повтор при неполном или неудачном применении пачки.
+- При сохранении восстановленных настроек и разрешений портала последняя исправная резервная копия не заменяется повреждённым основным файлом; временные и резервные файлы разрешений доступны только владельцу на Unix.
+- Отчёт benchmark отклоняет пустую или полностью отфильтрованную матрицу до создания выходных файлов.
+- Интеграционный X11 PNG-тест буфера обмена требует явного разрешения для изолированного Xvfb; при нём недоступный дисплей считается ошибкой, а не пропуском.
+- Приёмная аренда отклоняет просроченные продления, а при окончательно недопустимой пачке ввода освобождает приёмник до ответа об ошибке; локальное владение учитывает `can_own` и необходимые возможности ввода.
+- Сопряжение использует единый срок церемонии и освобождает слот при ранней ошибке. После сохранения доверия ошибка запуска связи не отменяет сопряжение: окно показывает связанный результат или предупреждение.
+- Отложенная правка схемы сохраняет исходные ревизию и автора после перезапуска. Старый или повреждённый файл правки сохраняется для ручного решения; подтверждение записи ждёт сохранения без блокировки цикла сеанса.
+- Запрос буфера при смене владельца получает связанный отказ, поэтому при следующем входе можно повторить передачу без отправки прежнему владельцу.
+- Учёт нативного ввода сохраняет возможно нажатые клавиши и кнопки при неоднозначной отправке и сообщает подтверждённые результаты очереди или отправки, не считая каждый запрос отпускания успешным. Это не доказывает физическое применение ввода.
+- На Unix готовность значка в трее определяется блокировкой действующего процесса, а не PID, который мог быть использован повторно.
 
 ## 0.4.0 — 2026-10-30
 

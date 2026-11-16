@@ -85,6 +85,10 @@ Pairing requests and synchronized unpairing require **0.3.1 on both computers**.
 
 New peers use commitment/reveal SAS; a visible GUI/CLI warning identifies the less-protected legacy pairing ceremony. Always compare the codes on both screens. Clipboard restart detection requires capability 14 on both peers; legacy peers retain same-process reconnect replay protection, but cannot detect a peer process restart.
 
+If the window reports that pairing was saved but the link could not start, trust was saved; the computers are paired even though the connection needs attention. A rejected or failed pairing is reported separately.
+
+An older or damaged `layout.pending.toml` beside `config.toml` cannot be restored safely automatically; older files do not record the original base. Bifrost leaves that file untouched and reports that it needs manual resolution. Keep a copy, inspect the pending edit, and move the file out of the configuration directory before recreating the intended change; it is not applied automatically.
+
 Existing settings, pairing and the private key move from the old `lan-workspace` directories to `bifrost` automatically on the first 0.4.0 start; no new pairing is needed. Close Bifrost 0.3.x completely before installing 0.4.0. If the old directory is still in use, that start keeps using the old paths and the next start moves them. 0.4.0 cannot connect, pair or share input with 0.3.x, so update every computer; **do not downgrade to 0.3.x** afterwards.
 
 Directory overrides are handled separately: `--state-dir` or `--runtime-dir` does not prevent the default settings and identity directories from migrating. `--root` keeps the whole profile isolated, and arbitrary explicit directory paths remain unchanged. Legacy default paths passed by a 0.3.x updater are translated to the effective migrated paths before the tray, window or core starts.
@@ -92,6 +96,8 @@ Directory overrides are handled separately: `--state-dir` or `--runtime-dir` doe
 **Clipboard destinations:** sharing is opt-in; once enabled, `clipboard.policy = "follow"` is the default. Copying keeps text on its origin until the cursor settles on another computer (first key/button press or `clipboard.settle_ms`, default 700 ms, clamped to 200–3000). Passing through a screen does not overwrite its clipboard. History’s **Send to…** sends only to the chosen online trusted computer; sending the current copied item stops it following until the next copy. Sending an older row leaves the current carry intact. Settings can restore `"broadcast"` for copies made on this computer; the source’s policy applies even when the keyboard is on another computer. Secret-marked text is never carried or stored.
 
 For routed input, capable peers acknowledge application before the first press is released (up to 150 ms). Native local input is never held: observed key/button presses or the dwell trigger delivery, and an explicit return to local triggers it immediately. Wayland may not expose local key presses, so an automatic return there uses the dwell. Pasting locally before the transfer completes can still paste the previous clipboard, especially with large text.
+
+If ownership changes while a clipboard-follow delivery is being requested, the former owner is refused and the current item can be requested again on a later entry.
 
 **Clipboard images:** supported on Windows, X11 and KDE Wayland with data-control; GNOME Wayland remains unsupported. Enable clipboard sharing and its separate image option on both computers (`clipboard.images`, off by default). Linux passes PNG through unchanged; Windows converts DIB images locally and publishes PNG + DIBV5 on apply. Text wins when an item also contains text, and secret-marked images are refused before image reads. The default PNG limit is 16 MiB (configurable up to 32 MiB), with a separate default rate of 8 MiB/s. Images follow the same destination policy but never enter history. Windows native decode is bounded to 16384 pixels per axis and 128 MiB of RGBA; additional APNG frames are rejected there.
 
@@ -132,11 +138,17 @@ The executable is `target/release/bifrost` (`bifrost.exe` on Windows). `xvfb` an
 ```sh
 cargo build --workspace
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --target-dir target/clippy -- -D warnings
 cargo test --workspace
 ```
 
-Do **not** run ignored tests on your everyday desktop: some intentionally drive real input. Linux CI runs tests under `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`.
+Do **not** run ignored tests on your everyday desktop: some intentionally drive real input. The X11 PNG clipboard integration test only runs when explicitly enabled inside a dedicated Xvfb, never against a working desktop. For the full Linux suite, create an isolated Xvfb and set the opt-in inside it:
+
+```sh
+xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 BIFROST_X11_TEST_ISOLATED=1 cargo test --workspace
+```
+
+Without the opt-in, the PNG integration test is skipped; with it, an unavailable display fails the test.
 
 ## License
 
