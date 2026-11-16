@@ -36,7 +36,7 @@
 //!   input) and `EMERGENCY_HOTKEY` only when `GlobalShortcuts` registered the
 //!   combination.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use crate::backend::wayland_barriers::{self, BarrierSegment, Zone};
 use crate::backend::{ClipboardChange, Event, Injected, Ready, Refusal, Released, POLL_TICK};
@@ -262,8 +262,6 @@ pub struct Wayland {
     buffered: Vec<InputEvent>,
     /// Events already mapped to the agent vocabulary, waiting for `next_event`.
     pending: VecDeque<Event>,
-    pressed_keys: HashSet<(u16, u16)>,
-    pressed_buttons: HashSet<MouseButton>,
     /// Source-side autorepeat filter (KVM-036): EIS repeats a held key on the compositor's
     /// own schedule, and those repeats must not reach the wire.
     repeats: RepeatFilter,
@@ -461,8 +459,6 @@ impl Wayland {
             relative_cursor: None,
             buffered: Vec::new(),
             pending,
-            pressed_keys: HashSet::new(),
-            pressed_buttons: HashSet::new(),
             repeats: RepeatFilter::new(),
             clipboard,
         };
@@ -816,27 +812,6 @@ impl Wayland {
             None
         };
         let actual = outcome.actual.or(relative_actual);
-        for event in events.iter().take(outcome.applied_count) {
-            match event {
-                InputEvent::Key { key, state } => {
-                    if state.is_down() {
-                        self.pressed_keys.insert((key.page, key.usage));
-                    } else {
-                        self.pressed_keys.remove(&(key.page, key.usage));
-                    }
-                }
-                InputEvent::Button { button, state } => {
-                    if state.is_down() {
-                        self.pressed_buttons.insert(*button);
-                    } else {
-                        self.pressed_buttons.remove(button);
-                    }
-                }
-                InputEvent::PointerAbsolute(_)
-                | InputEvent::PointerRelative { .. }
-                | InputEvent::Scroll { .. } => {}
-            }
-        }
         Injected {
             applied: outcome.applied_count,
             os_error: outcome
@@ -854,11 +829,9 @@ impl Wayland {
         self.receiving = false;
         let outcome = self.injector.release_all();
         let released = Released {
-            keys: self.pressed_keys.len() as u32,
-            buttons: self.pressed_buttons.len() as u32,
+            keys: outcome.released_keys as u32,
+            buttons: outcome.released_buttons as u32,
         };
-        self.pressed_keys.clear();
-        self.pressed_buttons.clear();
         if let Some(error) = outcome.os_error {
             tracing::warn!(%error, "releasing the emulated devices failed");
         }
@@ -886,12 +859,6 @@ impl Wayland {
         let applied = self.inject(&events).await.applied;
         let key_total = keys.len().min(applied) as u32;
         let button_total = applied.saturating_sub(keys.len()) as u32;
-        for key in keys {
-            self.pressed_keys.remove(&(key.page, key.usage));
-        }
-        for button in buttons {
-            self.pressed_buttons.remove(button);
-        }
         Released {
             keys: key_total,
             buttons: button_total,

@@ -102,6 +102,25 @@ impl InjectStatus {
     pub fn is_total_failure(&self) -> bool {
         self.applied == 0 && self.requested > 0
     }
+
+    /// Count confirmed key/button releases in a batch containing those Up events.
+    /// Missing events come from the plan's per-event record accounting, not a
+    /// presumed prefix or this process's possibly empty pressed ledger.
+    #[must_use]
+    pub fn confirmed_release_counts(&self, keys: usize, buttons: usize) -> (usize, usize) {
+        let (missing_keys, missing_buttons) =
+            self.not_injected
+                .iter()
+                .fold((0usize, 0usize), |(keys, buttons), event| match event {
+                    InputEvent::Key { state, .. } if state.is_up() => (keys + 1, buttons),
+                    InputEvent::Button { state, .. } if state.is_up() => (keys, buttons + 1),
+                    _ => (keys, buttons),
+                });
+        (
+            keys.saturating_sub(missing_keys),
+            buttons.saturating_sub(missing_buttons),
+        )
+    }
 }
 
 impl fmt::Display for InjectStatus {
@@ -209,6 +228,27 @@ impl Injector {
     }
 
     fn inject_planned(&mut self, plan: &Plan, events: &[InputEvent]) -> InjectStatus {
+        self.inject_planned_with(plan, events, |inputs| {
+            // SAFETY: all INPUT records are initialized and tagged before this call.
+            unsafe {
+                SetLastError(WIN32_ERROR(0));
+                let accepted = SendInput(inputs, size_of::<INPUT>() as i32) as usize;
+                let error = if accepted < inputs.len() {
+                    GetLastError()
+                } else {
+                    WIN32_ERROR(0)
+                };
+                (accepted, error)
+            }
+        })
+    }
+
+    fn inject_planned_with(
+        &mut self,
+        plan: &Plan,
+        events: &[InputEvent],
+        send: impl FnOnce(&[INPUT]) -> (usize, WIN32_ERROR),
+    ) -> InjectStatus {
         let inputs: Vec<INPUT> = plan.records.iter().copied().map(record_to_input).collect();
         let total_records = inputs.len();
 
@@ -226,22 +266,11 @@ impl Injector {
         let declared_motions = plan.motion_count();
         synth::expect_motions(declared_motions);
 
-        // SAFETY: `SendInput` takes a slice of fully initialised `INPUT` records
-        // and their byte size; every record is tagged with `INJECT_TAG` so our own
-        // hooks can recognise it. `SetLastError(0)` makes the error below
-        // meaningful even when the API does not touch it.
-        let accepted = unsafe {
-            SetLastError(WIN32_ERROR(0));
-            SendInput(&inputs, size_of::<INPUT>() as i32) as usize
-        };
-
+        let (accepted, raw_error) = send(&inputs);
         // Do not leave motion tokens behind for events that were never injected.
         synth::expect_motions(motion_budget_adjustment(plan, accepted, declared_motions));
-
         let error = if accepted < total_records {
-            // SAFETY: read-only query of the calling thread's last error.
-            let raw = unsafe { GetLastError() };
-            Some(classify(raw))
+            Some(classify(raw_error))
         } else {
             None
         };
@@ -483,6 +512,74 @@ pub fn keyboard_timing() -> (u32, u32) {
 mod tests {
     use super::{classify, motion_budget_adjustment, InjectErrorKind, Plan, Record};
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, WIN32_ERROR};
+
+    #[test]
+    fn fake_native_send_counts_only_confirmed_release_events() {
+        use input_model::{HidKey, InputEvent, KeyState, MouseButton};
+        let unsupported = HidKey {
+            page: 0xffff,
+            usage: 1,
+        };
+        let mapped = HidKey::keyboard(4);
+        let key_up = |key| InputEvent::Key {
+            key,
+            state: KeyState::Up,
+        };
+        let button_up = InputEvent::Button {
+            button: MouseButton::Left,
+            state: KeyState::Up,
+        };
+        let desktop = crate::inject_plan::VirtualDesktop {
+            left: 0,
+            top: 0,
+            width: 100,
+            height: 100,
+        };
+
+        // A new process can have an empty ledger while core still supplies old
+        // keys. The unmapped first event must not hide the later accepted events.
+        let events = [key_up(unsupported), key_up(mapped), button_up];
+        let plan = crate::inject_plan::plan(&events, desktop);
+        let mut injector = super::Injector::new();
+        let status = injector.inject_planned_with(&plan, &events, |inputs| {
+            assert_eq!(inputs.len(), 2);
+            (2, WIN32_ERROR(0))
+        });
+        assert_eq!(status.applied, 2);
+        assert_eq!(status.confirmed_release_counts(2, 1), (1, 1));
+        assert_eq!(status.not_injected, [key_up(unsupported)]);
+
+        // A diagonal wheel spans two records. Acceptance of only one of those
+        // records must not make the later button look accepted.
+        let events = [
+            key_up(unsupported),
+            key_up(mapped),
+            InputEvent::Scroll {
+                h120: 120,
+                v120: 120,
+            },
+            button_up,
+        ];
+        let plan = crate::inject_plan::plan(&events, desktop);
+        let mut injector = super::Injector::new();
+        injector.ledger.mark_held(unsupported);
+        injector.ledger.mark_held(mapped);
+        injector.ledger.mark_held_button(MouseButton::Left);
+        let status = injector.inject_planned_with(&plan, &events, |inputs| {
+            assert_eq!(inputs.len(), 4);
+            (2, WIN32_ERROR(5))
+        });
+        assert_eq!(status.applied, 1);
+        assert_eq!(status.confirmed_release_counts(2, 1), (1, 0));
+        assert!(status.error.is_some());
+        assert!(injector.ledger.holds_key(unsupported));
+        assert!(!injector.ledger.holds_key(mapped));
+        assert!(injector.ledger.holds_button(MouseButton::Left));
+
+        let status = injector.inject_planned_with(&plan, &events, |_| (0, WIN32_ERROR(5)));
+        assert_eq!(status.confirmed_release_counts(2, 1), (0, 0));
+        assert!(injector.ledger.holds_button(MouseButton::Left));
+    }
 
     #[test]
     fn rejected_motion_budget_is_retracted_for_every_accepted_count() {

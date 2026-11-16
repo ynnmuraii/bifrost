@@ -10,9 +10,9 @@
 //!
 //! [`X11Injector`] drives the X server through the **XTest** extension
 //! (`XTestFakeKeyEvent` / `XTestFakeButtonEvent` / `XTestFakeMotionEvent`) and
-//! flushes the request buffer. Every event it actually pushed is recorded in a
-//! [`PressedLedger`] so a watchdog (or an emergency abort) can always release the
-//! keys and buttons that are currently down.
+//! flushes the request buffer. Possibly pressed input is tracked in a
+//! [`PressedLedger`] so recovery can retry releases after an ambiguous failure.
+//! A successful flush does not prove that the server physically applied input.
 //!
 //! Key identity is layout-independent, per **ADR-006**: HID usage -> Linux evdev
 //! code (via `input-model`) -> X11 keycode of the *current XKB keymap*. Under the

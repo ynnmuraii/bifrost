@@ -17,7 +17,7 @@
 //!   device is paused). [`WaylandInjector::pump`] keeps that state current, and
 //!   [`WaylandInjector::inject`] refuses to emit on a paused device.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -131,11 +131,15 @@ pub struct WaylandCapabilities {
 /// Result of one [`WaylandInjector::inject`] batch.
 #[derive(Debug)]
 pub struct InjectOutcome {
-    /// How many events were handed to the EIS server before the first failure.
+    /// Events confirmed queued by a successful flush; zero if the flush failed.
     pub applied_count: usize,
+    /// Key releases confirmed by the EIS connection during `release_all`.
+    pub released_keys: usize,
+    /// Button releases confirmed by the EIS connection during `release_all`.
+    pub released_buttons: usize,
     /// The failure that stopped the batch, if any.
     pub os_error: Option<WaylandError>,
-    /// The last absolute position that was actually delivered.
+    /// The last absolute position in a successfully flushed batch.
     pub actual: Option<Position>,
 }
 
@@ -143,12 +147,14 @@ impl InjectOutcome {
     fn ok() -> Self {
         Self {
             applied_count: 0,
+            released_keys: 0,
+            released_buttons: 0,
             os_error: None,
             actual: None,
         }
     }
 
-    /// `true` when every event in the batch was applied.
+    /// `true` when no queue or connection error was reported.
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.os_error.is_none()
@@ -234,14 +240,17 @@ pub struct WaylandInjector {
     compositor: Option<Compositor>,
     versions: PortalVersions,
     restore_token: Option<String>,
-    pressed_keys: BTreeSet<u16>,
-    pressed_buttons: BTreeSet<u16>,
+    // A true value marks a queued Up; retire it only after a successful flush.
+    pressed_keys: BTreeMap<u16, bool>,
+    pressed_buttons: BTreeMap<u16, bool>,
     scroll_remainder: (i32, i32),
     cursor: Option<Position>,
     started: Instant,
     ei_error: Option<reis::Error>,
     last_inject_report: Option<Instant>,
     applied_edges: input_model::EdgeCounters,
+    #[cfg(test)]
+    fail_input_flush: bool,
 }
 
 impl WaylandInjector {
@@ -454,14 +463,16 @@ impl WaylandInjector {
             compositor,
             versions,
             restore_token,
-            pressed_keys: BTreeSet::new(),
-            pressed_buttons: BTreeSet::new(),
+            pressed_keys: BTreeMap::new(),
+            pressed_buttons: BTreeMap::new(),
             scroll_remainder: (0, 0),
             cursor: None,
             started: Instant::now(),
             ei_error: None,
             last_inject_report: None,
             applied_edges: input_model::EdgeCounters::default(),
+            #[cfg(test)]
+            fail_input_flush: false,
         };
         injector.refresh_selection();
         injector.log_selection();
@@ -502,16 +513,37 @@ impl WaylandInjector {
         self.applied_edges = input_model::EdgeCounters::default();
     }
 
+    fn flush_input(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_input_flush) {
+            return Err(std::io::Error::other("injected EIS flush failure"));
+        }
+        self.connection.flush().map_err(Into::into)
+    }
+
+    fn finish_input_flush(&mut self, succeeded: bool) {
+        for pressed in [&mut self.pressed_keys, &mut self.pressed_buttons] {
+            if succeeded {
+                pressed.retain(|_, pending_up| !*pending_up);
+            } else {
+                for pending_up in pressed.values_mut() {
+                    *pending_up = false;
+                }
+            }
+        }
+    }
+
     /// Emulates a batch of events, each committed in its own `ei_device.frame`.
     ///
     /// One frame per event keeps the events in order and satisfies the protocol's
     /// "at most one absolute motion / one scroll per frame" rules by construction.
     ///
-    /// `applied_count` counts the events written to the EIS socket; `os_error` is set
-    /// when an event could not be encoded or when the write/flush failed, in which case
-    /// the counted events did not reach the compositor.
+    /// `applied_count` counts queued events confirmed by a successful connection
+    /// flush; a failed flush reports zero because the sent prefix is unknown.
+    /// A flush does not prove physical application by the compositor.
     pub fn inject(&mut self, events: &[InputEvent]) -> InjectOutcome {
         let mut outcome = InjectOutcome::ok();
+        let previous_cursor = self.cursor;
         for event in events {
             let index = self.device_for_event(*event);
             self.active_device = index;
@@ -524,7 +556,6 @@ impl WaylandInjector {
             match self.apply(*event) {
                 Ok(actual) => {
                     outcome.applied_count += 1;
-                    self.applied_edges.record(event);
                     if actual.is_some() {
                         outcome.actual = actual;
                     }
@@ -535,8 +566,17 @@ impl WaylandInjector {
                 }
             }
         }
-        if let Err(error) = self.connection.flush() {
-            outcome.os_error = Some(WaylandError::Io(error.into()));
+        let flushed = self.flush_input();
+        self.finish_input_flush(flushed.is_ok());
+        if let Err(error) = flushed {
+            outcome.applied_count = 0;
+            outcome.actual = None;
+            self.cursor = previous_cursor;
+            outcome.os_error = Some(WaylandError::Io(error));
+        } else {
+            for event in events.iter().take(outcome.applied_count) {
+                self.applied_edges.record(event);
+            }
         }
         let now = Instant::now();
         if self
@@ -573,41 +613,61 @@ impl WaylandInjector {
         outcome
     }
 
-    /// Releases every key and button this injector still holds down.
-    ///
-    /// A paused device is neutral by protocol, so the ledger is simply dropped then.
+    /// Releases queued keys and buttons; an unconfirmed release stays retryable.
     pub fn release_all(&mut self) -> InjectOutcome {
         let mut outcome = InjectOutcome::ok();
-        for (index, codes, keyboard) in [
-            (self.selection.keyboard, self.pressed_keys.clone(), true),
-            (self.selection.button, self.pressed_buttons.clone(), false),
-        ] {
-            if let Some(index) = index {
-                if self.devices[index].emulating {
-                    self.active_device = Some(index);
-                    for code in codes {
-                        if keyboard {
-                            if let Some(interface) = self.keyboard.as_ref() {
-                                interface.key(u32::from(code), ei::keyboard::KeyState::Released);
-                            }
-                            self.pressed_keys.remove(&code);
-                        } else {
-                            if let Some(interface) = self.button.as_ref() {
-                                interface
-                                    .button(u32::from(code), ei::button::ButtonState::Released);
-                            }
-                            self.pressed_buttons.remove(&code);
-                        }
-                        self.commit_frame();
-                        outcome.applied_count += 1;
-                    }
+        let mut keys = std::mem::take(&mut self.pressed_keys);
+        if !keys.is_empty() {
+            if let Some(index) = self
+                .selection
+                .keyboard
+                .filter(|&i| self.devices[i].emulating && self.keyboard.is_some())
+            {
+                self.active_device = Some(index);
+                for (&code, pending_up) in &mut keys {
+                    self.keyboard
+                        .as_ref()
+                        .unwrap()
+                        .key(u32::from(code), ei::keyboard::KeyState::Released);
+                    *pending_up = true;
+                    self.commit_frame();
+                    outcome.released_keys += 1;
                 }
+            } else {
+                outcome.os_error = Some(WaylandError::DevicePaused);
             }
         }
-        self.pressed_keys.clear();
-        self.pressed_buttons.clear();
-        if let Err(error) = self.connection.flush() {
-            outcome.os_error = Some(WaylandError::Io(error.into()));
+        self.pressed_keys = keys;
+        let mut buttons = std::mem::take(&mut self.pressed_buttons);
+        if !buttons.is_empty() {
+            if let Some(index) = self
+                .selection
+                .button
+                .filter(|&i| self.devices[i].emulating && self.button.is_some())
+            {
+                self.active_device = Some(index);
+                for (&code, pending_up) in &mut buttons {
+                    self.button
+                        .as_ref()
+                        .unwrap()
+                        .button(u32::from(code), ei::button::ButtonState::Released);
+                    *pending_up = true;
+                    self.commit_frame();
+                    outcome.released_buttons += 1;
+                }
+            } else {
+                outcome.os_error.get_or_insert(WaylandError::DevicePaused);
+            }
+        }
+        self.pressed_buttons = buttons;
+        outcome.applied_count = outcome.released_keys + outcome.released_buttons;
+        let flushed = self.flush_input();
+        self.finish_input_flush(flushed.is_ok());
+        if let Err(error) = flushed {
+            outcome.applied_count = 0;
+            outcome.released_keys = 0;
+            outcome.released_buttons = 0;
+            outcome.os_error = Some(WaylandError::Io(error));
         }
         self.scroll_remainder = (0, 0);
         outcome
@@ -716,7 +776,7 @@ impl WaylandInjector {
         self.devices.iter().any(|device| device.resumed)
     }
 
-    /// The last absolute position that was successfully injected.
+    /// The last absolute position in a successfully flushed batch.
     #[must_use]
     pub fn cursor(&self) -> Option<Position> {
         self.cursor
@@ -973,11 +1033,14 @@ impl WaylandInjector {
                     .ok_or(WaylandError::MissingInterface {
                         interface: "ei_keyboard",
                     })?;
-                keyboard.key(u32::from(code), key_state(state));
                 if state.is_down() {
-                    self.pressed_keys.insert(code);
-                } else {
-                    self.pressed_keys.remove(&code);
+                    self.pressed_keys.insert(code, false);
+                }
+                keyboard.key(u32::from(code), key_state(state));
+                if state.is_up() {
+                    if let Some(pending_up) = self.pressed_keys.get_mut(&code) {
+                        *pending_up = true;
+                    }
                 }
                 self.commit_frame();
                 Ok(None)
@@ -987,11 +1050,14 @@ impl WaylandInjector {
                 let interface = self.button.as_ref().ok_or(WaylandError::MissingInterface {
                     interface: "ei_button",
                 })?;
-                interface.button(u32::from(code), button_state(state));
                 if state.is_down() {
-                    self.pressed_buttons.insert(code);
-                } else {
-                    self.pressed_buttons.remove(&code);
+                    self.pressed_buttons.insert(code, false);
+                }
+                interface.button(u32::from(code), button_state(state));
+                if state.is_up() {
+                    if let Some(pending_up) = self.pressed_buttons.get_mut(&code) {
+                        *pending_up = true;
+                    }
                 }
                 self.commit_frame();
                 Ok(None)
@@ -1172,7 +1238,7 @@ mod tests {
             let mut converter: Option<EisRequestConverter> = None;
             let mut buttons = Vec::new();
             let mut frames = 0;
-            while frames < 8 {
+            while frames < 14 {
                 context.read().expect("read client requests");
                 while let Some(request) = context.pending_request() {
                     let reis::PendingRequestResult::Request(request) = request else {
@@ -1288,7 +1354,40 @@ mod tests {
         let released = injector.release_all();
         assert!(released.os_error.is_none());
         assert_eq!(released.applied_count, 3);
+        assert_eq!((released.released_keys, released.released_buttons), (0, 3));
         assert_eq!(injector.release_all().applied_count, 0);
+        // The server is an in-process EIS peer. A failed client flush may have
+        // sent any prefix; retrying release must still queue an Up.
+        injector.fail_input_flush = true;
+        let failed = injector.inject(&click);
+        assert_eq!(failed.applied_count, 0);
+        assert!(failed.os_error.is_some());
+        let retried = injector.release_all();
+        assert!(retried.os_error.is_none());
+        assert_eq!(retried.applied_count, 1);
+        assert_eq!((retried.released_keys, retried.released_buttons), (0, 1));
+        assert!(injector
+            .inject(&[edge(MouseButton::Left, KeyState::Down)])
+            .is_ok());
+        injector.fail_input_flush = true;
+        let failed_release = injector.release_all();
+        assert!(failed_release.os_error.is_some());
+        assert_eq!(
+            (
+                failed_release.released_keys,
+                failed_release.released_buttons
+            ),
+            (0, 0)
+        );
+        let retried_release = injector.release_all();
+        assert!(retried_release.os_error.is_none());
+        assert_eq!(
+            (
+                retried_release.released_keys,
+                retried_release.released_buttons
+            ),
+            (0, 1)
+        );
         let buttons = tokio::time::timeout(std::time::Duration::from_secs(3), server)
             .await
             .expect("bounded server observation")
@@ -1304,7 +1403,13 @@ mod tests {
                 (274, Press),
                 (272, Released),
                 (273, Released),
-                (274, Released)
+                (274, Released),
+                (272, Press),
+                (272, Released),
+                (272, Released),
+                (272, Press),
+                (272, Released),
+                (272, Released)
             ]
         );
     }
@@ -1331,9 +1436,10 @@ mod tests {
             let mut handshake = EisHandshaker::new(&context, 1);
             let mut converter: Option<EisRequestConverter> = None;
             let mut scroll_device = None;
+            let mut keys = Vec::new();
             let mut scrolls: Vec<(bool, i32, i32)> = Vec::new();
             let mut frames = 0usize;
-            while scrolls.len() < 4 || frames < 4 {
+            while scrolls.len() < 4 || keys.len() < 7 || frames < 11 {
                 context.read().expect("read client requests");
                 while let Some(request) = context.pending_request() {
                     let reis::PendingRequestResult::Request(request) = request else {
@@ -1363,6 +1469,7 @@ mod tests {
                                     keyboard.resumed();
                                 }
                                 EisRequest::Ready(ready) => ready.device.resumed(),
+                                EisRequest::KeyboardKey(key) => keys.push((key.key, key.state)),
                                 EisRequest::ScrollDiscrete(scroll) => scrolls.push((
                                     Some(&scroll.device) == scroll_device.as_ref(),
                                     scroll.discrete_dx,
@@ -1392,7 +1499,7 @@ mod tests {
                 context.flush().expect("flush server");
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            (scrolls, frames)
+            (scrolls, keys, frames)
         });
         let mut injector = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -1432,10 +1539,31 @@ mod tests {
         // The last stage of the counter chain: the wheel the injector actually applied.
         assert_eq!(injector.applied_edges().wheel_v, 4);
         assert_eq!(injector.applied_edges().wheel_h, 1);
-        let (scrolls, frames) = tokio::time::timeout(std::time::Duration::from_secs(3), server)
-            .await
-            .expect("bounded server observation")
-            .expect("server task");
+        // A separate keyboard device loses its flush after Down+Up. The
+        // conservative ledger must queue another Up on the same connection.
+        let key = |state| InputEvent::Key {
+            key: HidKey::keyboard(4),
+            state,
+        };
+        injector.fail_input_flush = true;
+        let failed = injector.inject(&[key(KeyState::Down), key(KeyState::Up)]);
+        assert_eq!(failed.applied_count, 0);
+        assert!(failed.os_error.is_some());
+        let retried = injector.release_all();
+        assert!(retried.os_error.is_none());
+        assert_eq!((retried.released_keys, retried.released_buttons), (1, 0));
+        assert!(injector.inject(&[key(KeyState::Down)]).is_ok());
+        assert!(injector
+            .inject(&[key(KeyState::Up), key(KeyState::Down)])
+            .is_ok());
+        let released = injector.release_all();
+        assert!(released.os_error.is_none());
+        assert_eq!((released.released_keys, released.released_buttons), (1, 0));
+        let (scrolls, keys, frames) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), server)
+                .await
+                .expect("bounded server observation")
+                .expect("server task");
         assert_eq!(
             scrolls,
             [
@@ -1448,7 +1576,23 @@ mod tests {
                 (true, 0, 120),
             ]
         );
-        assert_eq!(frames, 4, "one frame per emulated scroll request");
+        use eis::keyboard::KeyState::{Press, Released};
+        assert_eq!(
+            keys,
+            [
+                (30, Press),
+                (30, Released),
+                (30, Released),
+                (30, Press),
+                (30, Released),
+                (30, Press),
+                (30, Released),
+            ]
+        );
+        assert_eq!(
+            frames, 11,
+            "each emulated scroll and key edge has its own frame"
+        );
     }
 
     /// One detent in, one detent out: the whole unit chain this backend owns, with the wire's

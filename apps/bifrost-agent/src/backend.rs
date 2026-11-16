@@ -299,12 +299,12 @@ pub struct Injected {
     pub actual: Option<Position>,
 }
 
-/// Keys and buttons a release actually let go of.
+/// Release requests confirmed by the native API or connection, not physical state.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Released {
-    /// Keys released.
+    /// Confirmed key releases.
     pub keys: u32,
-    /// Buttons released.
+    /// Confirmed button releases.
     pub buttons: u32,
 }
 

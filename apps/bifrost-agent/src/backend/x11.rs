@@ -396,7 +396,7 @@ impl X11 {
                 let result = injector.inject(events);
                 Injected {
                     applied: result.applied_count,
-                    os_error: result.os_error.clone().unwrap_or_default(),
+                    os_error: result.os_error.unwrap_or_default(),
                     actual: result.actual,
                 }
             }
@@ -427,12 +427,13 @@ impl X11 {
             button: *button,
             state: input_model::KeyState::Up,
         }));
-        if let Ok(injector) = self.injector_mut() {
-            let _ = injector.inject(&events);
-        }
+        let applied = self
+            .injector_mut()
+            .map(|injector| injector.inject(&events).applied_count)
+            .unwrap_or(0);
         Released {
-            keys: keys.len() as u32,
-            buttons: buttons.len() as u32,
+            keys: keys.len().min(applied) as u32,
+            buttons: applied.saturating_sub(keys.len()) as u32,
         }
     }
 
@@ -617,14 +618,14 @@ fn hotkey_event(action: u8) -> Event {
     })
 }
 
-/// Releases everything the injector still holds, counting what actually went up.
+/// Releases possible presses, counting only successful connection flushes.
 fn release_counts(injector: &mut X11Injector) -> Released {
-    let keys_before = injector.pressed_keys().len();
-    let buttons_before = injector.pressed_buttons().len();
+    let keys_before = injector.ledger().key_count();
+    let buttons_before = injector.ledger().button_count();
     let _ = injector.release_all();
     Released {
-        keys: keys_before.saturating_sub(injector.pressed_keys().len()) as u32,
-        buttons: buttons_before.saturating_sub(injector.pressed_buttons().len()) as u32,
+        keys: keys_before.saturating_sub(injector.ledger().key_count()) as u32,
+        buttons: buttons_before.saturating_sub(injector.ledger().button_count()) as u32,
     }
 }
 

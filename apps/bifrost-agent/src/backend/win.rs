@@ -561,9 +561,10 @@ impl Win {
         if !status.is_complete() {
             tracing::warn!(%status, "recovery release was not fully applied");
         }
+        let (keys, buttons) = status.confirmed_release_counts(keys.len(), buttons.len());
         Released {
-            keys: keys.len() as u32,
-            buttons: buttons.len() as u32,
+            keys: keys as u32,
+            buttons: buttons as u32,
         }
     }
 
