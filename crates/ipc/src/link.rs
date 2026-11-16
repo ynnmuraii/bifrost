@@ -199,6 +199,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AgentSplit<S> {
         self.sender.clone()
     }
 
+    /// The underlying writer failure, if the independent writer has stopped.
+    pub fn writer_failure(&self) -> Option<String> {
+        self.failure.borrow().clone()
+    }
+
     pub async fn send(&self, message: agent_frame::Msg) -> Result<(), IpcError> {
         if self.failure.borrow().is_some() {
             return Err(IpcError::Closed);

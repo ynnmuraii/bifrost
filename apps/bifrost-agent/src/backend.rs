@@ -501,6 +501,8 @@ pub struct Dry {
     /// exactly as the real capture hook stops producing events when the OS hook is torn
     /// down.
     armed: bool,
+    #[cfg(test)]
+    pub(crate) capture_started: bool,
     /// Optional no-desktop fault harness controls; never injects OS input.
     control_dir: Option<PathBuf>,
     local_passthrough: u64,
@@ -521,6 +523,10 @@ pub struct Dry {
     pub(crate) clipboard_apply_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     #[cfg(test)]
     pub(crate) clipboard_apply_started: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(test)]
+    pub(crate) injected_outcome: Option<Injected>,
+    #[cfg(test)]
+    pub(crate) injected_batches: Vec<Vec<InputEvent>>,
 }
 
 /// The `--dry-clipboard-dir` hook: a clipboard made of files.
@@ -886,6 +892,8 @@ impl Dry {
             },
             capturing: false,
             armed: false,
+            #[cfg(test)]
+            capture_started: false,
             control_dir: std::env::var_os("BIFROST_DRY_CONTROL_DIR").map(PathBuf::from),
             local_passthrough: 0,
             control_pointer_jitter: false,
@@ -899,6 +907,10 @@ impl Dry {
             clipboard_apply_gate: None,
             #[cfg(test)]
             clipboard_apply_started: None,
+            #[cfg(test)]
+            injected_outcome: None,
+            #[cfg(test)]
+            injected_batches: Vec::new(),
             dry_displays,
         }
     }
@@ -1526,6 +1538,17 @@ impl Backend {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn dry_capture_armed(&self) -> bool {
+        match self {
+            Backend::Dry(dry) => dry.armed,
+            #[cfg(windows)]
+            Backend::Win(_) => false,
+            #[cfg(target_os = "linux")]
+            Backend::X11(_) | Backend::Wayland(_) => false,
+        }
+    }
+
     /// Starts (or re-arms) capture.
     pub async fn begin_capture(
         &mut self,
@@ -1540,6 +1563,10 @@ impl Backend {
                 // outside a remote source lease, and `TEMPORARY` is exactly that window, so
                 // emitting them there would consume the aid before the lease exists.
                 dry.capturing = kind.is_suppressed();
+                #[cfg(test)]
+                {
+                    dry.capture_started = true;
+                }
                 // Every kind of capture produces events while it is armed.
                 // `Observe` included: that is what `--dry-motion` rides on.
                 dry.armed = true;
@@ -1594,6 +1621,13 @@ impl Backend {
     pub async fn inject(&mut self, events: &[InputEvent]) -> Injected {
         match self {
             Backend::Dry(dry) => {
+                #[cfg(test)]
+                {
+                    dry.injected_batches.push(events.to_vec());
+                    if let Some(outcome) = dry.injected_outcome.take() {
+                        return outcome;
+                    }
+                }
                 if let Some(dir) = &dry.control_dir {
                     use std::fmt::Write as _;
                     use std::io::Write as _;

@@ -151,7 +151,7 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
     let mut watchdog = watchdog_at_ready(attach.core_silence_ms, now_ms(started));
 
     let mut link = link.into_split();
-    let stop = loop_forever(
+    run_session(
         &mut link,
         &mut backend,
         &ready,
@@ -163,12 +163,6 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
         ClipboardState::new(),
     )
     .await?;
-
-    // Both endings leave nothing of this session behind (rules 4, 6, 10; S2).
-    if let Stop::LostCore = stop {
-        // The loop is over, so nothing can inject any more; the state still goes with it.
-        release_everything(&mut backend, &mut None, &mut None, &mut None, &mut None).await;
-    }
     tracing::info!("agent exiting");
     Ok(())
 }
@@ -224,6 +218,39 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
+    link: &mut AgentSplit<S>,
+    backend: &mut Backend,
+    ready: &backend::Ready,
+    mode: i32,
+    repeat_mode: i32,
+    watchdog: &mut Watchdog,
+    started: Instant,
+    dev_capture_injected: bool,
+    clipboard: ClipboardState,
+) -> anyhow::Result<Stop> {
+    let result = loop_forever(
+        link,
+        backend,
+        ready,
+        mode,
+        repeat_mode,
+        watchdog,
+        started,
+        dev_capture_injected,
+        clipboard,
+    )
+    .await;
+    if !matches!(result, Ok(Stop::Shutdown)) {
+        release_everything(backend, &mut None, &mut None, &mut None, &mut None).await;
+    }
+    if let Some(error) = link.writer_failure() {
+        return Err(anyhow::anyhow!(error));
+    }
+    result
+}
+
 /// The loop in one place so every exit path releases through the same code.
 #[allow(clippy::too_many_arguments)]
 async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
@@ -246,6 +273,7 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
     let mut self_timeout: Option<(Instant, Vec<u8>)> = None;
     // A lease the backend is currently holding state for.
     let mut held_lease: Option<Vec<u8>> = None;
+    let mut injection_lease: Option<Vec<u8>> = None;
     // Captured events waiting for the next tick, so one tick is one batch.
     let mut batch: Vec<LocalEvent> = Vec::new();
     // KVM-036: with `ReceiverSoftware` this agent repeats a held key itself, at the OS rate
@@ -306,6 +334,9 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                 let frame = match received {
                     Ok(frame) => frame,
                     Err(error) => {
+                        if let Some(writer_error) = link.writer_failure() {
+                            return Err(anyhow::anyhow!(writer_error));
+                        }
                         tracing::warn!(%error, "IPC ended; releasing capture and ledger");
                         return Ok(Stop::LostCore);
                     }
@@ -327,7 +358,7 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if let Some(stop) = handle_message(
                     link, backend, ready, message, &mut deadline, &mut self_timeout,
-                    &mut held_lease, &mut batch, &mut displays, &mut repeat,
+                    &mut held_lease, &mut injection_lease, &mut batch, &mut displays, &mut repeat,
                     &mut clipboard, dev_capture_injected, &mut injection_metrics, now,
                 ).await? {
                     return Ok(stop);
@@ -360,22 +391,7 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
             }
             event = backend.next_event() => {
                 let now = now_ms(started);
-                // KVM-036: one repeat per interval, injected like any other key event, so it
-                // travels the same ledger and the same cleanup as the original press.
-                if let Some(engine) = repeat.as_mut() {
-                    if let Some(key) = engine.due(now) {
-                        let events = [input_model::InputEvent::Key {
-                            key,
-                            state: input_model::KeyState::Down,
-                        }];
-                        let injected = backend.inject(&events).await;
-                        tracing::debug!(
-                            applied = injected.applied,
-                            repeats = engine.repeats(),
-                            "software repeat"
-                        );
-                    }
-                }
+                service_repeat(backend, &mut repeat, now).await;
                 if let Some(event) = event {
                     handle_backend_event(
                         link,
@@ -385,6 +401,7 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                         &mut self_timeout,
                         event,
                         &mut held_lease,
+                        &mut injection_lease,
                         &mut batch,
                         &mut at_edge,
                         &mut activation,
@@ -406,6 +423,7 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
             &mut deadline,
             &mut self_timeout,
             &mut held_lease,
+            &mut injection_lease,
             &mut released_after_silence,
             watchdog,
             now,
@@ -426,6 +444,27 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await?;
         injection_metrics.publish(false);
+    }
+}
+
+async fn service_repeat(
+    backend: &mut Backend,
+    repeat: &mut Option<crate::repeat::SoftwareRepeat>,
+    now: u64,
+) {
+    if let Some(engine) = repeat.as_mut() {
+        if let Some(key) = engine.due(now) {
+            let events = [input_model::InputEvent::Key {
+                key,
+                state: input_model::KeyState::Down,
+            }];
+            let injected = backend.inject(&events).await;
+            tracing::debug!(
+                applied = injected.applied,
+                repeats = engine.repeats(),
+                "software repeat"
+            );
+        }
     }
 }
 
@@ -455,6 +494,7 @@ async fn service_timers<S: AsyncRead + AsyncWrite + Unpin>(
     deadline: &mut Option<(Instant, Vec<u8>)>,
     self_timeout: &mut Option<(Instant, Vec<u8>)>,
     held_lease: &mut Option<Vec<u8>>,
+    injection_lease: &mut Option<Vec<u8>>,
     released_after_silence: &mut bool,
     watchdog: &mut Watchdog,
     now: u64,
@@ -468,6 +508,7 @@ async fn service_timers<S: AsyncRead + AsyncWrite + Unpin>(
             // The lease is over: the repeat engine, the deadlines and the held lease all go
             // with it, or the engine keeps injecting a key that was just released (batch-3
             // audit, F12).
+            *injection_lease = None;
             forget_lease_state(repeat, deadline, self_timeout, held_lease);
             let released = backend.release_session().await;
             link.send(Msg::DeadlineExpired(DeadlineExpired { lease_id }))
@@ -501,6 +542,7 @@ async fn service_timers<S: AsyncRead + AsyncWrite + Unpin>(
             silence_ms = watchdog.silence_ms(now),
             "core silent past the limit; releasing locally"
         );
+        *injection_lease = None;
         release_everything(backend, repeat, deadline, self_timeout, held_lease).await;
     }
     Ok(())
@@ -530,6 +572,7 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
     deadline: &mut Option<(Instant, Vec<u8>)>,
     self_timeout: &mut Option<(Instant, Vec<u8>)>,
     held_lease: &mut Option<Vec<u8>>,
+    injection_lease: &mut Option<Vec<u8>>,
     batch: &mut Vec<LocalEvent>,
     displays: &mut crate::displays::DisplaysState,
     repeat: &mut Option<crate::repeat::SoftwareRepeat>,
@@ -563,7 +606,9 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                 .await
             {
                 Ok(()) => {
-                    *held_lease = Some(begin.lease_id.clone());
+                    if !begin.lease_id.is_empty() || injection_lease.is_none() {
+                        *held_lease = Some(begin.lease_id.clone());
+                    }
                     if kind == input_model::CaptureKind::Temporary && begin.self_timeout_ms > 0 {
                         *self_timeout = Some((
                             Instant::now()
@@ -614,12 +659,30 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                 // so the acknowledgement is `AgentReady`.
                 Ok(()) => {
                     *held_lease = Some(prepare.lease_id.clone());
+                    *deadline = None;
+                    *injection_lease = Some(prepare.lease_id.clone());
                     link.send(Msg::Ready(ready.to_ipc())).await?;
                 }
                 Err(detail) => send_error(link, "CAPTURE_FAILED", &detail).await?,
             }
         }
         Msg::Inject(inject) => {
+            if injection_lease.as_ref() != Some(&inject.lease_id)
+                || deadline
+                    .as_ref()
+                    .is_some_and(|(due, _)| Instant::now() >= *due)
+            {
+                link.send(Msg::InjectResult(InjectResult {
+                    lease_id: inject.lease_id.clone(),
+                    input_batch_seq: inject.input_batch_seq,
+                    applied_count: 0,
+                    os_error: "injection lease is not live".to_owned(),
+                    actual: None,
+                    applied_edges: None,
+                }))
+                .await?;
+                return Ok(None);
+            }
             let events: Vec<input_model::InputEvent> = inject
                 .events
                 .iter()
@@ -644,10 +707,15 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                 injected.applied,
                 !injected.os_error.is_empty(),
             );
-            // The engine follows what actually went to the OS: the most recent held key is
-            // the one the OS would repeat.
             if let Some(engine) = repeat.as_mut() {
-                engine.applied(&events, now);
+                if injected.applied == events.len()
+                    && events.len() == inject.events.len()
+                    && injected.os_error.is_empty()
+                {
+                    engine.applied(&events, now);
+                } else {
+                    engine.stop();
+                }
             }
             batch.clear();
             injection_metrics.publish(false);
@@ -668,6 +736,14 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
             .await?;
         }
         Msg::ArmDeadline(arm) => {
+            if injection_lease.as_ref() != Some(&arm.lease_id)
+                || deadline
+                    .as_ref()
+                    .is_some_and(|(due, _)| Instant::now() >= *due)
+            {
+                tracing::debug!("ignoring deadline for an inactive injection lease");
+                return Ok(None);
+            }
             // Rule 4: `remaining_ms` is at most 1000 and the clock is ours.
             let remaining = u64::from(arm.remaining_ms).clamp(1, 1000);
             *deadline = Some((
@@ -705,6 +781,7 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         Msg::ReleaseSession(release) => {
+            *injection_lease = None;
             forget_lease_state(repeat, deadline, self_timeout, held_lease);
             let released = backend.release_session().await;
             link.send(Msg::Released(Released {
@@ -780,6 +857,7 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
         Msg::Shutdown(_) => {
             retire_local_copy(link, clipboard);
             tracing::info!("shutdown requested by core");
+            *injection_lease = None;
             release_everything(backend, repeat, deadline, self_timeout, held_lease).await;
             return Ok(Some(Stop::Shutdown));
         }
@@ -1549,6 +1627,7 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
     self_timeout: &mut Option<(Instant, Vec<u8>)>,
     event: Event,
     held_lease: &mut Option<Vec<u8>>,
+    injection_lease: &mut Option<Vec<u8>>,
     batch: &mut Vec<LocalEvent>,
     at_edge: &mut bool,
     pending_activation: &mut Option<ipc::PortalActivation>,
@@ -1610,6 +1689,7 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
             *pending_activation = None;
             // Rule 3: agent restores local control itself, then tells core.
             tracing::warn!("emergency combination: releasing local capture");
+            *injection_lease = None;
             let lease_id = release_everything(backend, repeat, deadline, self_timeout, held_lease)
                 .await
                 .unwrap_or_default();
@@ -1629,6 +1709,7 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
                 distance_px = ?distance_px,
                 "physical input on the receiver: releasing the lease locally"
             );
+            *injection_lease = None;
             let lease_id = release_everything(backend, repeat, deadline, self_timeout, held_lease)
                 .await
                 .unwrap_or_default();
@@ -2020,6 +2101,117 @@ mod tests {
 
     const HOTKEY: &str = "Ctrl+Alt+Shift+F12";
 
+    struct FailWrites(tokio::io::DuplexStream);
+
+    impl AsyncRead for FailWrites {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for FailWrites {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("forced IPC write failure")))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn session_write_failure_releases_capture_and_returns_error() {
+        let harness = Harness::new().await;
+        let mut backend = harness.backend;
+        let ready = harness.ready;
+        let (agent_io, core_io) = duplex(4096);
+        let mut agent = AgentLink::new(FailWrites(agent_io), FRAME_MAJOR, FRAME_MINOR).into_split();
+        let mut core = AgentLink::new(core_io, FRAME_MAJOR, FRAME_MINOR);
+        core.send(Msg::BeginCapture(ipc::BeginCapture {
+            kind: ipc::CaptureKind::Remote as i32,
+            lease_id: lease(1),
+            self_timeout_ms: 0,
+            dev_capture_injected: false,
+        }))
+        .await
+        .unwrap();
+        let mut watchdog = watchdog_at_ready(500, 0);
+        let result = run_session(
+            &mut agent,
+            &mut backend,
+            &ready,
+            AgentMode::Normal as i32,
+            ipc::RepeatMode::ReceiverSoftware as i32,
+            &mut watchdog,
+            Instant::now(),
+            false,
+            ClipboardState::new(),
+        )
+        .await;
+        let Backend::Dry(dry) = &backend else {
+            panic!("dry backend required")
+        };
+        assert!(
+            dry.capture_started,
+            "fixture must actually arm capture before failure"
+        );
+        assert!(
+            !backend.dry_capture_armed(),
+            "failed IPC must release capture"
+        );
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("write error must propagate"),
+        };
+        assert!(format!("{error:#}").contains("forced IPC write failure"));
+    }
+
+    #[tokio::test]
+    async fn session_eof_releases_capture() {
+        let harness = Harness::new().await;
+        let mut backend = harness.backend;
+        let ready = harness.ready;
+        backend
+            .begin_capture(input_model::CaptureKind::Remote, false)
+            .await
+            .unwrap();
+        assert!(backend.dry_capture_armed());
+        let (agent_io, core_io) = duplex(4096);
+        let mut agent = AgentLink::new(agent_io, FRAME_MAJOR, FRAME_MINOR).into_split();
+        drop(core_io);
+        let mut watchdog = watchdog_at_ready(500, 0);
+        let result = run_session(
+            &mut agent,
+            &mut backend,
+            &ready,
+            AgentMode::Normal as i32,
+            ipc::RepeatMode::ReceiverSoftware as i32,
+            &mut watchdog,
+            Instant::now(),
+            false,
+            ClipboardState::new(),
+        )
+        .await;
+        assert!(matches!(result, Ok(Stop::LostCore)));
+        assert!(!backend.dry_capture_armed());
+    }
+
     #[tokio::test]
     async fn failed_changed_selection_invalidates_reported_a_for_size_and_read_errors() {
         for error in [
@@ -2163,6 +2355,7 @@ mod tests {
         deadline: Option<(Instant, Vec<u8>)>,
         self_timeout: Option<(Instant, Vec<u8>)>,
         held: Option<Vec<u8>>,
+        injection_lease: Option<Vec<u8>>,
         batch: Vec<LocalEvent>,
         at_edge: bool,
         activation: Option<ipc::PortalActivation>,
@@ -2211,6 +2404,7 @@ mod tests {
                 deadline: None,
                 self_timeout: None,
                 held: None,
+                injection_lease: None,
                 batch: Vec::new(),
                 at_edge: false,
                 activation: None,
@@ -2226,6 +2420,15 @@ mod tests {
             }
         }
 
+        async fn prepare(&mut self, id: u8) {
+            self.send(Msg::PrepareInject(ipc::PrepareInject {
+                lease_id: lease(id),
+                ..Default::default()
+            }))
+            .await;
+            assert!(matches!(self.recv().await, Msg::Ready(_)));
+        }
+
         async fn send(&mut self, message: Msg) {
             handle_message(
                 &mut self.agent,
@@ -2235,6 +2438,7 @@ mod tests {
                 &mut self.deadline,
                 &mut self.self_timeout,
                 &mut self.held,
+                &mut self.injection_lease,
                 &mut self.batch,
                 &mut self.displays,
                 &mut self.repeat,
@@ -2271,6 +2475,7 @@ mod tests {
                 &mut self.self_timeout,
                 event,
                 &mut self.held,
+                &mut self.injection_lease,
                 &mut self.batch,
                 &mut self.at_edge,
                 &mut self.activation,
@@ -3647,6 +3852,12 @@ mod tests {
                     }))
                     .await
                     .unwrap();
+                    core.send(Msg::PrepareInject(ipc::PrepareInject {
+                        lease_id: lease(4),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap();
                     core.send(Msg::Inject(ipc::Inject {
                         lease_id: lease(4),
                         input_batch_seq: 17,
@@ -3688,6 +3899,7 @@ mod tests {
                                 assert_eq!(answer.lease_id, lease(3));
                                 released = true;
                             }
+                            Msg::Ready(_) => {}
                             Msg::InjectResult(answer) => {
                                 assert_eq!(answer.input_batch_seq, 17);
                                 assert_eq!(answer.applied_count, 1);
@@ -3845,6 +4057,12 @@ mod tests {
                     .await
                     .expect("native operation starts")
                     .unwrap();
+                core.send(Msg::PrepareInject(ipc::PrepareInject {
+                    lease_id: lease(7),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
                 core.send(Msg::Ping(ipc::Ping { nonce: 73 })).await.unwrap();
                 core.send(Msg::ArmDeadline(ipc::ArmDeadline {
                     lease_id: lease(7),
@@ -3866,6 +4084,7 @@ mod tests {
                                 expired = true;
                             }
                             Msg::GameGuardSignals(_) => {}
+                            Msg::Ready(_) => {}
                             other => panic!("clipboard must remain pending: {other:?}"),
                         }
                     }
@@ -3930,6 +4149,162 @@ mod tests {
         Instant::now() + Duration::from_millis(ms)
     }
 
+    #[tokio::test]
+    async fn incomplete_injection_never_generates_software_repeat() {
+        fn key(usage: u32, down: bool) -> ipc::LocalEvent {
+            ipc::LocalEvent {
+                ev: Some(ipc::local_event::Ev::Key(ipc::HidKey {
+                    usage_page: 7,
+                    usage,
+                    down,
+                })),
+                ..Default::default()
+            }
+        }
+        for (events, applied, error) in [
+            (vec![key(5, true)], 0, "failed"),
+            (vec![key(5, true), key(6, true)], 1, ""),
+            (vec![key(4, false)], 0, "failed"),
+            (vec![ipc::LocalEvent::default()], 0, ""),
+        ] {
+            let mut harness = Harness::new().await;
+            harness.prepare(1).await;
+            harness
+                .send(Msg::Inject(ipc::Inject {
+                    lease_id: lease(1),
+                    input_batch_seq: 1,
+                    events: vec![key(4, true)],
+                }))
+                .await;
+            assert!(
+                matches!(harness.recv().await, Msg::InjectResult(result) if result.applied_count == 1)
+            );
+            let Backend::Dry(dry) = &mut harness.backend else {
+                panic!("dry backend required")
+            };
+            dry.injected_outcome = Some(Injected {
+                applied,
+                os_error: error.to_owned(),
+                actual: None,
+            });
+            harness
+                .send(Msg::Inject(ipc::Inject {
+                    lease_id: lease(1),
+                    input_batch_seq: 2,
+                    events,
+                }))
+                .await;
+            assert!(matches!(harness.recv().await, Msg::InjectResult(_)));
+            let Backend::Dry(dry) = &harness.backend else {
+                panic!("dry backend required")
+            };
+            let before = dry.injected_batches.len();
+            service_repeat(&mut harness.backend, &mut harness.repeat, 10_000).await;
+            let Backend::Dry(dry) = &harness.backend else {
+                panic!("dry backend required")
+            };
+            assert!(
+                dry.injected_batches[before..]
+                    .iter()
+                    .flatten()
+                    .all(|event| !matches!(
+                        event,
+                        input_model::InputEvent::Key {
+                            state: input_model::KeyState::Down,
+                            ..
+                        }
+                    )),
+                "incomplete input must not produce a later down"
+            );
+        }
+        let mut harness = Harness::new().await;
+        harness.prepare(1).await;
+        harness
+            .send(Msg::Inject(ipc::Inject {
+                lease_id: lease(1),
+                input_batch_seq: 1,
+                events: vec![key(4, true)],
+            }))
+            .await;
+        assert!(
+            matches!(harness.recv().await, Msg::InjectResult(result) if result.applied_count == 1)
+        );
+        service_repeat(&mut harness.backend, &mut harness.repeat, 10_000).await;
+        let Backend::Dry(dry) = &harness.backend else {
+            panic!("dry backend required")
+        };
+        assert!(
+            matches!(dry.injected_batches.last().map(Vec::as_slice), Some([
+            input_model::InputEvent::Key { key, state: input_model::KeyState::Down }
+        ]) if *key == input_model::HidKey::keyboard(4)),
+            "successful down must repeat"
+        );
+    }
+
+    #[tokio::test]
+    async fn injection_after_emergency_does_not_reopen_the_lease() {
+        let mut harness = Harness::new().await;
+        harness
+            .send(Msg::PrepareInject(ipc::PrepareInject {
+                lease_id: lease(1),
+                ..Default::default()
+            }))
+            .await;
+        assert!(matches!(harness.recv().await, Msg::Ready(_)));
+        harness.event(Event::Emergency).await;
+        assert!(matches!(harness.recv().await, Msg::Emergency(_)));
+        harness
+            .send(Msg::Inject(ipc::Inject {
+                lease_id: lease(1),
+                input_batch_seq: 1,
+                events: vec![ipc::LocalEvent {
+                    monotonic_us: 0,
+                    ev: Some(ipc::local_event::Ev::Key(ipc::HidKey {
+                        usage_page: 7,
+                        usage: 4,
+                        down: true,
+                    })),
+                }],
+            }))
+            .await;
+        let Msg::InjectResult(result) = harness.recv().await else {
+            panic!("expected correlated injection failure");
+        };
+        assert_eq!(result.lease_id, lease(1));
+        assert_eq!(result.input_batch_seq, 1);
+        assert_eq!(result.applied_count, 0);
+        assert!(!result.os_error.is_empty());
+        harness
+            .send(Msg::ArmDeadline(ipc::ArmDeadline {
+                lease_id: lease(1),
+                remaining_ms: 1000,
+            }))
+            .await;
+        assert!(harness.deadline.is_none());
+        harness.quiet().await;
+        harness.prepare(2).await;
+        harness
+            .send(Msg::Inject(ipc::Inject {
+                lease_id: lease(2),
+                input_batch_seq: 0,
+                events: vec![ipc::LocalEvent {
+                    monotonic_us: 0,
+                    ev: Some(ipc::local_event::Ev::Pointer(ipc::PointerAbs {
+                        display_id: String::new(),
+                        x: 100.0,
+                        y: 100.0,
+                    })),
+                }],
+            }))
+            .await;
+        let Msg::InjectResult(result) = harness.recv().await else {
+            panic!("expected fresh entry warp result");
+        };
+        assert_eq!(result.lease_id, lease(2));
+        assert_eq!(result.input_batch_seq, 0);
+        assert_eq!(result.applied_count, 1);
+    }
+
     /// Batch-3 audit (F12): the lease deadline is a release path, and it has to stop the
     /// software repeat engine like `EndCapture`/`ReleaseSession` do.
     ///
@@ -3940,6 +4315,7 @@ mod tests {
     #[tokio::test]
     async fn the_deadline_release_stops_the_software_repeat() {
         let mut harness = Harness::new().await;
+        harness.prepare(1).await;
         // An injection lease with a deadline that is already due, and a key in the engine's
         // slot: `Inject` is what feeds the engine (`engine.applied`).
         harness
@@ -3985,6 +4361,7 @@ mod tests {
             &mut harness.deadline,
             &mut harness.self_timeout,
             &mut harness.held,
+            &mut harness.injection_lease,
             &mut released_after_silence,
             &mut watchdog,
             harness.clock,
@@ -4091,6 +4468,7 @@ mod tests {
             }))
             .await;
         harness.recv().await;
+        harness.prepare(1).await;
         harness
             .send(Msg::ArmDeadline(ipc::ArmDeadline {
                 lease_id: lease(1),
@@ -4120,6 +4498,7 @@ mod tests {
     #[tokio::test]
     async fn arm_deadline_uses_the_agents_own_clock_within_the_protocol_bound() {
         let mut harness = Harness::new().await;
+        harness.prepare(3).await;
         harness
             .send(Msg::ArmDeadline(ipc::ArmDeadline {
                 lease_id: lease(3),
@@ -4165,6 +4544,7 @@ mod tests {
             }))
             .await;
         harness.recv().await;
+        harness.prepare(4).await;
         harness
             .send(Msg::ArmDeadline(ipc::ArmDeadline {
                 lease_id: lease(4),
@@ -4198,6 +4578,7 @@ mod tests {
             }))
             .await;
         harness.recv().await;
+        harness.prepare(4).await;
         harness
             .send(Msg::ArmDeadline(ipc::ArmDeadline {
                 lease_id: lease(4),
@@ -4259,6 +4640,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observing_capture_does_not_replace_the_injection_permit() {
+        let mut harness = Harness::new().await;
+        harness.prepare(7).await;
+        harness
+            .send(Msg::BeginCapture(ipc::BeginCapture {
+                kind: ipc::CaptureKind::Observe as i32,
+                lease_id: Vec::new(),
+                self_timeout_ms: 0,
+                dev_capture_injected: false,
+            }))
+            .await;
+        assert!(matches!(harness.recv().await, Msg::CaptureReady(_)));
+        harness
+            .send(Msg::EndCapture(ipc::EndCapture {
+                lease_id: Vec::new(),
+                replay_buffered_locally: true,
+            }))
+            .await;
+        assert!(matches!(harness.recv().await, Msg::Released(_)));
+        harness
+            .send(Msg::Inject(ipc::Inject {
+                lease_id: lease(7),
+                input_batch_seq: 0,
+                events: vec![ipc::LocalEvent {
+                    ev: Some(ipc::local_event::Ev::Pointer(ipc::PointerAbs {
+                        display_id: String::new(),
+                        x: 10.0,
+                        y: 20.0,
+                    })),
+                    ..Default::default()
+                }],
+            }))
+            .await;
+        assert!(
+            matches!(harness.recv().await, Msg::InjectResult(result) if result.applied_count == 1)
+        );
+        harness.event(Event::Emergency).await;
+        assert!(
+            matches!(harness.recv().await, Msg::Emergency(event) if event.lease_id == lease(7))
+        );
+    }
+
+    #[tokio::test]
     async fn empty_lease_capture_release_preserves_receiver_state() {
         let mut harness = Harness::new().await;
         harness
@@ -4304,8 +4728,120 @@ mod tests {
             harness.repeat.as_ref().unwrap().holding(),
             Some(input_model::HidKey::keyboard(0x04))
         );
+        harness
+            .send(Msg::Inject(ipc::Inject {
+                lease_id: lease(7),
+                input_batch_seq: 2,
+                events: vec![ipc::LocalEvent {
+                    ev: Some(ipc::local_event::Ev::Key(ipc::HidKey {
+                        usage_page: 7,
+                        usage: 4,
+                        down: false,
+                    })),
+                    ..Default::default()
+                }],
+            }))
+            .await;
+        assert!(
+            matches!(harness.recv().await, Msg::InjectResult(result) if result.applied_count == 1)
+        );
         // Dry injection has no native ledger. The assertions above exercise the real
         // session-owned receiver state; native EIS pressed-state needs a compositor.
+    }
+
+    #[tokio::test]
+    async fn expired_deadline_blocks_input_before_timer_service() {
+        let mut harness = Harness::new().await;
+        harness.prepare(7).await;
+        harness.deadline = Some((Instant::now(), lease(7)));
+        harness
+            .send(Msg::Inject(ipc::Inject {
+                lease_id: lease(7),
+                input_batch_seq: 1,
+                events: vec![ipc::LocalEvent {
+                    ev: Some(ipc::local_event::Ev::Pointer(ipc::PointerAbs {
+                        display_id: String::new(),
+                        x: 10.0,
+                        y: 20.0,
+                    })),
+                    ..Default::default()
+                }],
+            }))
+            .await;
+        assert!(matches!(harness.recv().await, Msg::InjectResult(result)
+            if result.applied_count == 0 && !result.os_error.is_empty()));
+        harness
+            .send(Msg::ArmDeadline(ipc::ArmDeadline {
+                lease_id: lease(7),
+                remaining_ms: 1000,
+            }))
+            .await;
+        assert!(harness.deadline.as_ref().unwrap().0 <= Instant::now());
+    }
+
+    #[tokio::test]
+    async fn deadline_silence_and_takeover_retire_injection_permit() {
+        for path in 0..3 {
+            let mut harness = Harness::new().await;
+            harness.prepare(7).await;
+            if path == 2 {
+                harness
+                    .event(Event::LocalTakeover {
+                        reason: "key",
+                        distance_px: None,
+                    })
+                    .await;
+                assert!(matches!(harness.recv().await, Msg::LocalInput(_)));
+            } else {
+                if path == 0 {
+                    harness.deadline = Some((Instant::now(), lease(7)));
+                }
+                let mut released = false;
+                let mut watchdog = Watchdog::for_core_silence_ms(300, 0).unwrap();
+                service_timers(
+                    &mut harness.agent,
+                    &mut harness.backend,
+                    &mut harness.repeat,
+                    &mut harness.deadline,
+                    &mut harness.self_timeout,
+                    &mut harness.held,
+                    &mut harness.injection_lease,
+                    &mut released,
+                    &mut watchdog,
+                    if path == 1 { 301 } else { 0 },
+                )
+                .await
+                .unwrap();
+                if path == 0 {
+                    assert!(matches!(harness.recv().await, Msg::DeadlineExpired(_)));
+                } else {
+                    assert!(released);
+                }
+            }
+            harness
+                .send(Msg::ArmDeadline(ipc::ArmDeadline {
+                    lease_id: lease(7),
+                    remaining_ms: 1000,
+                }))
+                .await;
+            assert!(harness.deadline.is_none());
+            harness
+                .send(Msg::Inject(ipc::Inject {
+                    lease_id: lease(7),
+                    input_batch_seq: 1,
+                    events: vec![ipc::LocalEvent {
+                        ev: Some(ipc::local_event::Ev::Key(ipc::HidKey {
+                            usage_page: 7,
+                            usage: 4,
+                            down: true,
+                        })),
+                        ..Default::default()
+                    }],
+                }))
+                .await;
+            assert!(matches!(harness.recv().await, Msg::InjectResult(result)
+                if result.applied_count == 0 && !result.os_error.is_empty()));
+        }
     }
 
     /// Rule 9 (KVM-035): the receiver hands its ledger back *before* core hears about the
@@ -4341,6 +4877,7 @@ mod tests {
     #[tokio::test]
     async fn the_repeat_guard_stops_the_software_engine() {
         let mut harness = Harness::new().await;
+        harness.prepare(9).await;
         harness
             .send(Msg::Inject(ipc::Inject {
                 lease_id: lease(9),
