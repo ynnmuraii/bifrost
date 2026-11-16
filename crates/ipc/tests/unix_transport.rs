@@ -93,12 +93,7 @@ async fn a_runtime_directory_owned_by_another_uid_is_rejected() {
     if uid != 0 {
         return; // Changing ownership requires root; the Linux Docker gate runs as root.
     }
-    assert!(std::process::Command::new("chown")
-        .arg("1")
-        .arg(&temp.dir)
-        .status()
-        .expect("chown")
-        .success());
+    std::os::unix::fs::chown(&temp.dir, Some(1), None).expect("chown");
     assert!(transport::listen(&temp.endpoint).is_err());
     assert_eq!(mode(&temp.dir), 0o755, "foreign permissions are untouched");
 }
