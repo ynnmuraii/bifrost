@@ -26,7 +26,6 @@ on:
       - 'docs/**'
       - 'packaging/README_RU.txt'
       - '.gitignore'
-      - 'scripts/**'
       - '**/*.png'
       - '**/*.svg'
   pull_request:
@@ -35,7 +34,6 @@ on:
       - 'docs/**'
       - 'packaging/README_RU.txt'
       - '.gitignore'
-      - 'scripts/**'
       - '**/*.png'
       - '**/*.svg'
 
