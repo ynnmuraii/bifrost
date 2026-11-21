@@ -18,6 +18,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - A clipboard-follow request overtaken by an ownership change receives a correlated refusal, allowing a retry on the next entry without delivering to the former owner.
 - Native injection accounting retains possibly pressed input after an uncertain send and reports confirmed queue/send outcomes rather than assuming every requested release succeeded. This does not prove physical input was applied.
 - On Unix, tray readiness requires the live tray's readiness lock rather than a PID that may have been reused.
+- A core start heals a listen address that a DHCP change invalidated while the app was off: it adopts the only replacement on the same /24 of the same non-overlay adapter and persists it; otherwise it exits naming the available addresses instead of a bare bind error.
 
 ### Русский
 
@@ -33,6 +34,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Запрос буфера при смене владельца получает связанный отказ, поэтому при следующем входе можно повторить передачу без отправки прежнему владельцу.
 - Учёт нативного ввода сохраняет возможно нажатые клавиши и кнопки при неоднозначной отправке и сообщает подтверждённые результаты очереди или отправки, не считая каждый запрос отпускания успешным. Это не доказывает физическое применение ввода.
 - На Unix готовность значка в трее определяется блокировкой действующего процесса, а не PID, который мог быть использован повторно.
+- Старт ядра излечивает адрес прослушивания, устаревший после смены DHCP при выключенном приложении: принимается единственная замена в той же /24 того же физического адаптера и сохраняется в конфигурации; иначе — явный отказ со списком доступных адресов вместо безликой ошибки бинда.
 
 ## 0.4.0 — 2026-10-30
 
