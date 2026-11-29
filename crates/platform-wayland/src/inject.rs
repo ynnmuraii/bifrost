@@ -17,7 +17,6 @@
 //!   device is paused). [`WaylandInjector::pump`] keeps that state current, and
 //!   [`WaylandInjector::inject`] refuses to emit on a paused device.
 
-use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -131,7 +130,7 @@ pub struct WaylandCapabilities {
 /// Result of one [`WaylandInjector::inject`] batch.
 #[derive(Debug)]
 pub struct InjectOutcome {
-    /// Events confirmed queued by a successful flush; zero if the flush failed.
+    /// How many events were queued before the first failure; not a compositor ACK.
     pub applied_count: usize,
     /// Key releases confirmed by the EIS connection during `release_all`.
     pub released_keys: usize,
@@ -219,6 +218,101 @@ fn route_event(selection: DeviceSelection, event: InputEvent) -> Option<usize> {
     }
 }
 
+/// Queued ups are not evidence of delivery until the entire socket flush succeeds.
+#[derive(Default)]
+struct InjectionLedger {
+    held: input_model::PressedState,
+    queued_ups: input_model::PressedState,
+}
+
+impl InjectionLedger {
+    fn remember_releases(&mut self, events: &[InputEvent]) {
+        for event in events {
+            match *event {
+                InputEvent::Key {
+                    key,
+                    state: KeyState::Up,
+                } => {
+                    self.held.keys.insert(key);
+                }
+                InputEvent::Button {
+                    button,
+                    state: KeyState::Up,
+                } => {
+                    self.held.buttons.insert(button);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn queued(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Key { key, state } => {
+                self.held.keys.insert(key);
+                if state.is_down() {
+                    self.queued_ups.keys.remove(&key);
+                } else {
+                    self.queued_ups.keys.insert(key);
+                }
+            }
+            InputEvent::Button { button, state } => {
+                self.held.buttons.insert(button);
+                if state.is_down() {
+                    self.queued_ups.buttons.remove(&button);
+                } else {
+                    self.queued_ups.buttons.insert(button);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn flushed(&mut self, succeeded: bool) {
+        if succeeded {
+            self.held
+                .keys
+                .retain(|key| !self.queued_ups.keys.contains(key));
+            self.held
+                .buttons
+                .retain(|button| !self.queued_ups.buttons.contains(button));
+        }
+        self.queued_ups.keys.clear();
+        self.queued_ups.buttons.clear();
+    }
+
+    fn paused(&mut self, selection: DeviceSelection, index: usize) {
+        if selection.keyboard == Some(index) {
+            self.held.keys.clear();
+            self.queued_ups.keys.clear();
+        }
+        if selection.button == Some(index) {
+            self.held.buttons.clear();
+            self.queued_ups.buttons.clear();
+        }
+    }
+
+    fn holds_on(&self, selection: DeviceSelection, index: usize) -> bool {
+        (selection.keyboard == Some(index) && !self.held.keys.is_empty())
+            || (selection.button == Some(index) && !self.held.buttons.is_empty())
+    }
+
+    fn releases(&self) -> Vec<InputEvent> {
+        self.held
+            .keys
+            .iter()
+            .map(|key| InputEvent::Key {
+                key: *key,
+                state: KeyState::Up,
+            })
+            .chain(self.held.buttons.iter().map(|button| InputEvent::Button {
+                button: *button,
+                state: KeyState::Up,
+            }))
+            .collect()
+    }
+}
+
 /// EIS sender that merges independently advertised interfaces from one seat.
 pub struct WaylandInjector {
     session: Option<Session<RemoteDesktop>>,
@@ -240,17 +334,14 @@ pub struct WaylandInjector {
     compositor: Option<Compositor>,
     versions: PortalVersions,
     restore_token: Option<String>,
-    // A true value marks a queued Up; retire it only after a successful flush.
-    pressed_keys: BTreeMap<u16, bool>,
-    pressed_buttons: BTreeMap<u16, bool>,
+    ledger: InjectionLedger,
+    release_target_lost: bool,
     scroll_remainder: (i32, i32),
     cursor: Option<Position>,
     started: Instant,
     ei_error: Option<reis::Error>,
     last_inject_report: Option<Instant>,
     applied_edges: input_model::EdgeCounters,
-    #[cfg(test)]
-    fail_input_flush: bool,
 }
 
 impl WaylandInjector {
@@ -463,16 +554,14 @@ impl WaylandInjector {
             compositor,
             versions,
             restore_token,
-            pressed_keys: BTreeMap::new(),
-            pressed_buttons: BTreeMap::new(),
+            ledger: InjectionLedger::default(),
+            release_target_lost: false,
             scroll_remainder: (0, 0),
             cursor: None,
             started: Instant::now(),
             ei_error: None,
             last_inject_report: None,
             applied_edges: input_model::EdgeCounters::default(),
-            #[cfg(test)]
-            fail_input_flush: false,
         };
         injector.refresh_selection();
         injector.log_selection();
@@ -513,47 +602,31 @@ impl WaylandInjector {
         self.applied_edges = input_model::EdgeCounters::default();
     }
 
-    fn flush_input(&mut self) -> std::io::Result<()> {
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_input_flush) {
-            return Err(std::io::Error::other("injected EIS flush failure"));
-        }
-        self.connection.flush().map_err(Into::into)
-    }
-
-    fn finish_input_flush(&mut self, succeeded: bool) {
-        for pressed in [&mut self.pressed_keys, &mut self.pressed_buttons] {
-            if succeeded {
-                pressed.retain(|_, pending_up| !*pending_up);
-            } else {
-                for pending_up in pressed.values_mut() {
-                    *pending_up = false;
-                }
-            }
-        }
-    }
-
     /// Emulates a batch of events, each committed in its own `ei_device.frame`.
     ///
     /// One frame per event keeps the events in order and satisfies the protocol's
     /// "at most one absolute motion / one scroll per frame" rules by construction.
     ///
-    /// `applied_count` counts queued events confirmed by a successful connection
-    /// flush; a failed flush reports zero because the sent prefix is unknown.
-    /// A flush does not prove physical application by the compositor.
+    /// `applied_count` counts queued events, not compositor acknowledgements. A failed
+    /// flush may have delivered a prefix; synthetic holds remain conservative until a
+    /// later successful release flush or an observed protocol-neutralizing pause.
     pub fn inject(&mut self, events: &[InputEvent]) -> InjectOutcome {
+        self.inject_with_flush(events, event::Connection::flush)
+    }
+
+    fn inject_with_flush(
+        &mut self,
+        events: &[InputEvent],
+        flush: impl FnOnce(&event::Connection) -> Result<(), rustix::io::Errno>,
+    ) -> InjectOutcome {
         let mut outcome = InjectOutcome::ok();
-        let previous_cursor = self.cursor;
+        self.ledger.remember_releases(events);
+        if self.release_target_lost || !self.connection.connection().is_alive() {
+            outcome.os_error = Some(WaylandError::EiDisconnected);
+            return outcome;
+        }
         for event in events {
-            let index = self.device_for_event(*event);
-            self.active_device = index;
-            if let Some(index) = index {
-                if !self.ensure_emulating(index) {
-                    outcome.os_error = Some(WaylandError::DevicePaused);
-                    break;
-                }
-            }
-            match self.apply(*event) {
+            match self.queue_event(*event) {
                 Ok(actual) => {
                     outcome.applied_count += 1;
                     if actual.is_some() {
@@ -566,13 +639,10 @@ impl WaylandInjector {
                 }
             }
         }
-        let flushed = self.flush_input();
-        self.finish_input_flush(flushed.is_ok());
+        let flushed = flush(&self.connection);
+        self.ledger.flushed(flushed.is_ok());
         if let Err(error) = flushed {
-            outcome.applied_count = 0;
-            outcome.actual = None;
-            self.cursor = previous_cursor;
-            outcome.os_error = Some(WaylandError::Io(error));
+            outcome.os_error = Some(WaylandError::Io(error.into()));
         } else {
             for event in events.iter().take(outcome.applied_count) {
                 self.applied_edges.record(event);
@@ -613,71 +683,58 @@ impl WaylandInjector {
         outcome
     }
 
-    /// Releases queued keys and buttons; an unconfirmed release stays retryable.
+    /// Releases every key and button this injector still holds down.
+    ///
+    /// Only a successful release flush or an observed pause can retire native holds.
+    /// An unconfirmed release stays retryable.
     pub fn release_all(&mut self) -> InjectOutcome {
+        self.release_all_with_flush(event::Connection::flush)
+    }
+
+    fn release_all_with_flush(
+        &mut self,
+        flush: impl FnOnce(&event::Connection) -> Result<(), rustix::io::Errno>,
+    ) -> InjectOutcome {
+        let events = self.ledger.releases();
         let mut outcome = InjectOutcome::ok();
-        let mut keys = std::mem::take(&mut self.pressed_keys);
-        if !keys.is_empty() {
-            if let Some(index) = self
-                .selection
-                .keyboard
-                .filter(|&i| self.devices[i].emulating && self.keyboard.is_some())
-            {
-                self.active_device = Some(index);
-                for (&code, pending_up) in &mut keys {
-                    self.keyboard
-                        .as_ref()
-                        .unwrap()
-                        .key(u32::from(code), ei::keyboard::KeyState::Released);
-                    *pending_up = true;
-                    self.commit_frame();
-                    outcome.released_keys += 1;
+        if self.release_target_lost || !self.connection.connection().is_alive() {
+            outcome.os_error = Some(WaylandError::EiDisconnected);
+            return outcome;
+        }
+        for event in events {
+            match self.queue_event(event) {
+                Ok(_) => {
+                    outcome.applied_count += 1;
+                    match event {
+                        InputEvent::Key { .. } => outcome.released_keys += 1,
+                        InputEvent::Button { .. } => outcome.released_buttons += 1,
+                        _ => {}
+                    }
                 }
-            } else {
-                outcome.os_error = Some(WaylandError::DevicePaused);
+                Err(error) => {
+                    // A missing keyboard must not prevent releasing a live pointer.
+                    outcome.os_error.get_or_insert(error);
+                }
             }
         }
-        self.pressed_keys = keys;
-        let mut buttons = std::mem::take(&mut self.pressed_buttons);
-        if !buttons.is_empty() {
-            if let Some(index) = self
-                .selection
-                .button
-                .filter(|&i| self.devices[i].emulating && self.button.is_some())
-            {
-                self.active_device = Some(index);
-                for (&code, pending_up) in &mut buttons {
-                    self.button
-                        .as_ref()
-                        .unwrap()
-                        .button(u32::from(code), ei::button::ButtonState::Released);
-                    *pending_up = true;
-                    self.commit_frame();
-                    outcome.released_buttons += 1;
-                }
-            } else {
-                outcome.os_error.get_or_insert(WaylandError::DevicePaused);
-            }
-        }
-        self.pressed_buttons = buttons;
-        outcome.applied_count = outcome.released_keys + outcome.released_buttons;
-        let flushed = self.flush_input();
-        self.finish_input_flush(flushed.is_ok());
+        let flushed = flush(&self.connection);
+        self.ledger.flushed(flushed.is_ok());
         if let Err(error) = flushed {
-            outcome.applied_count = 0;
             outcome.released_keys = 0;
             outcome.released_buttons = 0;
-            outcome.os_error = Some(WaylandError::Io(error));
+            outcome.os_error = Some(WaylandError::Io(error.into()));
         }
-        self.scroll_remainder = (0, 0);
+        if outcome.os_error.is_none() {
+            self.scroll_remainder = (0, 0);
+        }
         outcome
     }
 
     /// Closes the EIS connection and the portal session.
     ///
-    /// The EIS implementation releases anything still logically pressed when the
-    /// connection goes away; [`WaylandInjector::release_all`] runs first anyway. The
-    /// socket is closed when this value is dropped.
+    /// Explicit release runs first. Stop-emulating and disconnect requests are not
+    /// neutral-state acknowledgements, so their best-effort delivery never erases a
+    /// failed release. The socket is closed when this value is dropped.
     pub async fn disconnect(&mut self) -> Result<(), WaylandError> {
         let release = self.release_all();
         for device in &mut self.devices {
@@ -870,7 +927,12 @@ impl WaylandInjector {
                         resumed: false,
                     });
                 }
+                let previous = self.selection;
                 self.refresh_selection();
+                self.release_target_lost |= (previous.keyboard != self.selection.keyboard
+                    && !self.ledger.held.keys.is_empty())
+                    || (previous.button != self.selection.button
+                        && !self.ledger.held.buttons.is_empty());
                 self.log_selection();
             }
             EiEvent::DeviceResumed(resumed) => {
@@ -882,23 +944,27 @@ impl WaylandInjector {
                 }
             }
             EiEvent::DevicePaused(paused) => {
-                if let Some(state) = self.devices.iter_mut().find(|s| s.device == paused.device) {
+                if let Some(index) = self.devices.iter().position(|s| s.device == paused.device) {
+                    let state = &mut self.devices[index];
                     state.resumed = false;
                     state.emulating = false;
+                    self.ledger.paused(self.selection, index);
+                    if self.selection.scroll == Some(index) {
+                        self.scroll_remainder = (0, 0);
+                    }
                 }
-                self.pressed_keys.clear();
-                self.pressed_buttons.clear();
-                self.scroll_remainder = (0, 0);
             }
             EiEvent::DeviceRemoved(removed) => {
+                if let Some(index) = self.devices.iter().position(|s| s.device == removed.device) {
+                    // Destroyed is not a neutral-state acknowledgement in the EI contract.
+                    self.release_target_lost |= self.ledger.holds_on(self.selection, index);
+                }
                 self.devices.retain(|s| s.device != removed.device);
                 self.refresh_selection();
                 self.log_selection();
-                self.pressed_keys.clear();
-                self.pressed_buttons.clear();
-                self.scroll_remainder = (0, 0);
             }
             EiEvent::Disconnected(_) => {
+                self.release_target_lost |= !self.ledger.held.is_empty();
                 for state in &mut self.devices {
                     state.resumed = false;
                     state.emulating = false;
@@ -976,10 +1042,22 @@ impl WaylandInjector {
         route_event(self.selection, event)
     }
 
+    fn queue_event(&mut self, event: InputEvent) -> Result<Option<Position>, WaylandError> {
+        self.active_device = self.device_for_event(event);
+        if let Some(index) = self.active_device {
+            if !self.ensure_emulating(index) {
+                return Err(WaylandError::DevicePaused);
+            }
+        }
+        let actual = self.apply(event)?;
+        self.ledger.queued(event);
+        Ok(actual)
+    }
+
     fn ensure_emulating(&mut self, index: usize) -> bool {
         let name = self.devices[index].device.name().map(str::to_owned);
         let state = &mut self.devices[index];
-        if !state.resumed {
+        if !state.resumed || !state.device.device().is_alive() {
             return false;
         }
         if !state.emulating {
@@ -1033,15 +1111,12 @@ impl WaylandInjector {
                     .ok_or(WaylandError::MissingInterface {
                         interface: "ei_keyboard",
                     })?;
-                if state.is_down() {
-                    self.pressed_keys.insert(code, false);
+                if !keyboard.is_alive() {
+                    return Err(WaylandError::MissingInterface {
+                        interface: "ei_keyboard",
+                    });
                 }
                 keyboard.key(u32::from(code), key_state(state));
-                if state.is_up() {
-                    if let Some(pending_up) = self.pressed_keys.get_mut(&code) {
-                        *pending_up = true;
-                    }
-                }
                 self.commit_frame();
                 Ok(None)
             }
@@ -1050,15 +1125,12 @@ impl WaylandInjector {
                 let interface = self.button.as_ref().ok_or(WaylandError::MissingInterface {
                     interface: "ei_button",
                 })?;
-                if state.is_down() {
-                    self.pressed_buttons.insert(code, false);
+                if !interface.is_alive() {
+                    return Err(WaylandError::MissingInterface {
+                        interface: "ei_button",
+                    });
                 }
                 interface.button(u32::from(code), button_state(state));
-                if state.is_up() {
-                    if let Some(pending_up) = self.pressed_buttons.get_mut(&code) {
-                        *pending_up = true;
-                    }
-                }
                 self.commit_frame();
                 Ok(None)
             }
@@ -1195,19 +1267,82 @@ mod tests {
     use super::{discrete_units, route_event, select_devices, DeviceOffer, DeviceSelection};
     use input_model::{HidKey, InputEvent, KeyState, MouseButton, Position};
 
-    #[derive(Clone, Default)]
-    struct CapturedDiagnostics(std::sync::Arc<std::sync::Mutex<String>>);
+    #[derive(Clone, Debug, PartialEq)]
+    enum DiagnosticValue {
+        Number(i128),
+        Bool(bool),
+        Debug(String),
+    }
 
-    impl tracing::field::Visit for CapturedDiagnostics {
+    #[derive(Clone, Debug)]
+    struct DiagnosticEvent {
+        emitter: std::thread::ThreadId,
+        fields: std::collections::BTreeMap<&'static str, DiagnosticValue>,
+    }
+
+    impl tracing::field::Visit for DiagnosticEvent {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.fields
+                .insert(field.name(), DiagnosticValue::Number(value.into()));
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.fields
+                .insert(field.name(), DiagnosticValue::Number(value.into()));
+        }
+
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            self.fields
+                .insert(field.name(), DiagnosticValue::Bool(value));
+        }
+
         fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            use std::fmt::Write;
-            writeln!(self.0.lock().unwrap(), "{}={value:?}", field.name()).unwrap();
+            self.fields
+                .insert(field.name(), DiagnosticValue::Debug(format!("{value:?}")));
         }
     }
 
-    impl tracing::Subscriber for CapturedDiagnostics {
+    #[derive(Clone, Default)]
+    struct CapturedDiagnostics(std::sync::Arc<std::sync::Mutex<Vec<DiagnosticEvent>>>);
+
+    thread_local! {
+        static ACTIVE_DIAGNOSTICS: std::cell::RefCell<Option<CapturedDiagnostics>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    struct ResetDiagnostics(Option<CapturedDiagnostics>);
+
+    impl Drop for ResetDiagnostics {
+        fn drop(&mut self) {
+            ACTIVE_DIAGNOSTICS.with(|active| active.replace(self.0.take()));
+        }
+    }
+
+    impl CapturedDiagnostics {
+        fn capture(&self, action: impl FnOnce()) {
+            static INSTALL: std::sync::Once = std::sync::Once::new();
+            INSTALL.call_once(|| {
+                // Interest must be stable across every test thread sharing the
+                // injection callsite. Route events locally, never filter locally.
+                tracing::subscriber::set_global_default(DiagnosticSubscriber)
+                    .expect("one process-wide test diagnostic subscriber");
+                tracing::callsite::rebuild_interest_cache();
+            });
+            let previous = ACTIVE_DIAGNOSTICS.with(|active| active.replace(Some(self.clone())));
+            let _reset = ResetDiagnostics(previous);
+            action();
+        }
+    }
+
+    struct DiagnosticSubscriber;
+
+    impl tracing::Subscriber for DiagnosticSubscriber {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
             *metadata.level() <= tracing::Level::INFO
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::INFO)
         }
 
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -1220,7 +1355,16 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
 
         fn event(&self, event: &tracing::Event<'_>) {
-            event.record(&mut self.clone());
+            let Some(destination) = ACTIVE_DIAGNOSTICS.with(|active| active.borrow().clone())
+            else {
+                return;
+            };
+            let mut captured = DiagnosticEvent {
+                emitter: std::thread::current().id(),
+                fields: std::collections::BTreeMap::new(),
+            };
+            event.record(&mut captured);
+            destination.0.lock().unwrap().push(captured);
         }
     }
 
@@ -1238,7 +1382,7 @@ mod tests {
             let mut converter: Option<EisRequestConverter> = None;
             let mut buttons = Vec::new();
             let mut frames = 0;
-            while frames < 14 {
+            while frames < 19 {
                 context.read().expect("read client requests");
                 while let Some(request) = context.pending_request() {
                     let reis::PendingRequestResult::Request(request) = request else {
@@ -1298,7 +1442,8 @@ mod tests {
         // Exercise both a mapped key and an unmapped usage without a real keyboard.
         // Neither path emits an EIS frame on this button-only device.
         let diagnostics = CapturedDiagnostics::default();
-        tracing::subscriber::with_default(diagnostics.clone(), || {
+        let capture_thread = std::thread::current().id();
+        diagnostics.capture(|| {
             for key in [
                 HidKey::keyboard(0x04),
                 HidKey {
@@ -1314,11 +1459,41 @@ mod tests {
                 assert!(outcome.os_error.is_some());
             }
         });
-        let output = diagnostics.0.lock().unwrap().clone();
-        assert!(output.contains("EIS injection summary"));
-        assert!(output.contains("events=1"));
-        assert!(output.contains("keys=1"));
-        assert!(output.contains("applied=0"));
+        let captured = diagnostics.0.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2, "both key failures emit real diagnostics");
+        for event in &captured {
+            assert_eq!(event.emitter, capture_thread);
+            for (field, expected) in [
+                ("events", 1),
+                ("keys", 1),
+                ("pointers", 0),
+                ("buttons", 0),
+                ("scrolls", 0),
+                ("applied", 0),
+            ] {
+                assert_eq!(
+                    event.fields.get(field),
+                    Some(&DiagnosticValue::Number(expected))
+                );
+            }
+            assert_eq!(
+                event.fields.get("os_error"),
+                Some(&DiagnosticValue::Bool(true))
+            );
+            assert!(event.fields.keys().all(|field| matches!(
+                *field,
+                "message"
+                    | "events"
+                    | "keys"
+                    | "pointers"
+                    | "buttons"
+                    | "scrolls"
+                    | "applied"
+                    | "os_error"
+                    | "actual_position"
+            )));
+        }
+        let output = format!("{captured:?}");
         for private in [
             "first_key_mapping",
             "page",
@@ -1351,17 +1526,49 @@ mod tests {
         ]);
         assert!(outcome.os_error.is_none());
         assert_eq!(outcome.applied_count, 3);
+        let failed = injector.release_all_with_flush(|_| Err(rustix::io::Errno::AGAIN));
+        assert!(failed.os_error.is_some());
+        assert_eq!(
+            failed.applied_count, 3,
+            "ups were queued before flush failed"
+        );
+        assert_eq!(injector.ledger.held.buttons.len(), 3);
         let released = injector.release_all();
         assert!(released.os_error.is_none());
         assert_eq!(released.applied_count, 3);
         assert_eq!((released.released_keys, released.released_buttons), (0, 3));
         assert_eq!(injector.release_all().applied_count, 0);
-        // The server is an in-process EIS peer. A failed client flush may have
-        // sent any prefix; retrying release must still queue an Up.
-        injector.fail_input_flush = true;
-        let failed = injector.inject(&click);
-        assert_eq!(failed.applied_count, 0);
+        assert!(injector
+            .inject(&[edge(MouseButton::Left, KeyState::Down)])
+            .is_ok());
+        let missing_keyboard = injector.inject(&[InputEvent::Key {
+            key: HidKey::keyboard(0x04),
+            state: KeyState::Up,
+        }]);
+        assert!(missing_keyboard.os_error.is_some());
+        let partial = injector.release_all();
+        assert!(partial.os_error.is_some());
+        assert_eq!(partial.applied_count, 1, "available button still releases");
+        assert_eq!((partial.released_keys, partial.released_buttons), (0, 1));
+        assert!(injector.ledger.held.buttons.is_empty());
+        assert_eq!(injector.ledger.held.keys.len(), 1);
+        let retry = injector.release_all();
+        assert!(
+            retry.os_error.is_some(),
+            "unavailable keyboard is never empty success"
+        );
+        assert_eq!(retry.applied_count, 0);
+        assert_eq!((retry.released_keys, retry.released_buttons), (0, 0));
+        // A failed client flush may have sent any prefix; retrying release must
+        // still queue an Up. `applied_count` stays the queued prefix; only the
+        // release counters require a successful flush.
+        let failed = injector.inject_with_flush(&click, |_| Err(rustix::io::Errno::AGAIN));
+        assert_eq!(
+            failed.applied_count, 2,
+            "both edges were queued before flush failed"
+        );
         assert!(failed.os_error.is_some());
+        assert_eq!(injector.ledger.held.buttons.len(), 1);
         let retried = injector.release_all();
         assert!(retried.os_error.is_none());
         assert_eq!(retried.applied_count, 1);
@@ -1369,9 +1576,12 @@ mod tests {
         assert!(injector
             .inject(&[edge(MouseButton::Left, KeyState::Down)])
             .is_ok());
-        injector.fail_input_flush = true;
-        let failed_release = injector.release_all();
+        let failed_release = injector.release_all_with_flush(|_| Err(rustix::io::Errno::AGAIN));
         assert!(failed_release.os_error.is_some());
+        assert_eq!(
+            failed_release.applied_count, 1,
+            "the up was queued before flush failed"
+        );
         assert_eq!(
             (
                 failed_release.released_keys,
@@ -1379,6 +1589,7 @@ mod tests {
             ),
             (0, 0)
         );
+        assert_eq!(injector.ledger.held.buttons.len(), 1);
         let retried_release = injector.release_all();
         assert!(retried_release.os_error.is_none());
         assert_eq!(
@@ -1404,6 +1615,11 @@ mod tests {
                 (272, Released),
                 (273, Released),
                 (274, Released),
+                (272, Released),
+                (273, Released),
+                (274, Released),
+                (272, Press),
+                (272, Released),
                 (272, Press),
                 (272, Released),
                 (272, Released),
@@ -1545,10 +1761,15 @@ mod tests {
             key: HidKey::keyboard(4),
             state,
         };
-        injector.fail_input_flush = true;
-        let failed = injector.inject(&[key(KeyState::Down), key(KeyState::Up)]);
-        assert_eq!(failed.applied_count, 0);
+        let failed = injector.inject_with_flush(&[key(KeyState::Down), key(KeyState::Up)], |_| {
+            Err(rustix::io::Errno::AGAIN)
+        });
+        assert_eq!(
+            failed.applied_count, 2,
+            "edges were queued before flush failed"
+        );
         assert!(failed.os_error.is_some());
+        assert_eq!(injector.ledger.held.keys.len(), 1);
         let retried = injector.release_all();
         assert!(retried.os_error.is_none());
         assert_eq!((retried.released_keys, retried.released_buttons), (1, 0));
@@ -1808,5 +2029,128 @@ mod tests {
             assert_eq!(discrete_units(input, &mut remainder), units);
             assert_eq!(remainder, leftover);
         }
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::{DeviceSelection, InjectionLedger};
+    use input_model::{HidKey, InputEvent, KeyState, MouseButton};
+
+    fn key(state: KeyState) -> InputEvent {
+        InputEvent::Key {
+            key: HidKey::keyboard(0x04),
+            state,
+        }
+    }
+
+    fn button(state: KeyState) -> InputEvent {
+        InputEvent::Button {
+            button: MouseButton::Left,
+            state,
+        }
+    }
+
+    #[test]
+    fn queued_release_flush_failure_keeps_native_retry_nonempty() {
+        let mut ledger = InjectionLedger::default();
+        ledger.queued(key(KeyState::Down));
+        ledger.queued(button(KeyState::Down));
+        ledger.flushed(true);
+        let releases = ledger.releases();
+        assert_eq!(releases, [key(KeyState::Up), button(KeyState::Up)]);
+        ledger.remember_releases(&releases);
+        for event in &releases {
+            ledger.queued(*event);
+        }
+        ledger.flushed(false);
+        assert_eq!(
+            ledger.releases(),
+            releases,
+            "no empty-success second release"
+        );
+        let retry = ledger.releases();
+        ledger.remember_releases(&retry);
+        for event in retry {
+            ledger.queued(event);
+        }
+        ledger.flushed(true);
+        assert!(ledger.releases().is_empty());
+    }
+
+    #[test]
+    fn partial_recovery_only_retires_the_successfully_flushed_prefix() {
+        let mut ledger = InjectionLedger::default();
+        let releases = [key(KeyState::Up), button(KeyState::Up)];
+        ledger.remember_releases(&releases);
+        ledger.queued(releases[0]);
+        ledger.flushed(true);
+        assert_eq!(ledger.releases(), [releases[1]]);
+        ledger.queued(releases[1]);
+        ledger.flushed(false);
+        assert_eq!(ledger.releases(), [releases[1]]);
+        ledger.queued(releases[1]);
+        ledger.flushed(true);
+        assert!(ledger.releases().is_empty());
+    }
+
+    #[test]
+    fn unqueued_recovery_and_unmapped_keys_cannot_turn_into_empty_success() {
+        let mut ledger = InjectionLedger::default();
+        let unmapped = InputEvent::Key {
+            key: HidKey {
+                page: 0xffed,
+                usage: 0xabcd,
+            },
+            state: KeyState::Up,
+        };
+        let releases = [unmapped, button(KeyState::Up)];
+        // A paused device or an encoding failure queues nothing.
+        ledger.remember_releases(&releases);
+        ledger.flushed(true);
+        assert_eq!(ledger.releases(), releases);
+        ledger.remember_releases(&releases);
+        ledger.flushed(false);
+        assert_eq!(ledger.releases(), releases);
+    }
+
+    #[test]
+    fn successful_exact_release_preserves_later_downs_and_unrequested_holds() {
+        let mut ledger = InjectionLedger::default();
+        ledger.queued(button(KeyState::Down));
+        ledger.flushed(true);
+        let events = [key(KeyState::Down), key(KeyState::Up), key(KeyState::Down)];
+        ledger.remember_releases(&events);
+        for event in events {
+            ledger.queued(event);
+        }
+        ledger.flushed(true);
+        assert_eq!(ledger.releases(), [key(KeyState::Up), button(KeyState::Up)]);
+        ledger.queued(key(KeyState::Up));
+        ledger.flushed(true);
+        assert_eq!(ledger.releases(), [button(KeyState::Up)]);
+    }
+
+    #[test]
+    fn only_the_observed_paused_device_neutralizes_its_own_holds() {
+        let mut ledger = InjectionLedger::default();
+        let selection = DeviceSelection {
+            keyboard: Some(1),
+            button: Some(0),
+            ..DeviceSelection::default()
+        };
+        ledger.remember_releases(&[key(KeyState::Up), button(KeyState::Up)]);
+        ledger.paused(selection, 2);
+        assert_eq!(ledger.releases().len(), 2, "unrelated pause is no proof");
+        assert!(
+            ledger.holds_on(selection, 0),
+            "removal must preserve uncertainty"
+        );
+        ledger.paused(selection, 0);
+        assert_eq!(ledger.releases(), [key(KeyState::Up)]);
+        assert!(!ledger.holds_on(selection, 0));
+        assert!(ledger.holds_on(selection, 1));
+        ledger.paused(selection, 1);
+        assert!(ledger.releases().is_empty());
     }
 }

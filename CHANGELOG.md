@@ -2,39 +2,189 @@
 
 Each release is described in English and Russian. / Каждый выпуск описан на английском и русском.
 
-## Unreleased
+## 0.5.2 — 2026-11-21
 
 ### English
 
 - Input, clipboard and pairing frame readers use one bounded buffer instead of copying each payload into a second allocation; wire validation and error behavior are unchanged.
-- The agent rejects input for a locally released injection lease, releases session state on IPC writer failure, and stops software repeat when an injection batch is incomplete or fails.
-- Saving recovered configuration and portal grants preserves the last valid backup instead of replacing it with a corrupt primary; portal-grant temporary and backup files are owner-only on Unix.
 - The benchmark seed report rejects an empty or fully filtered matrix cohort before creating either output file.
 - The X11 PNG clipboard integration test requires an explicit isolated-Xvfb opt-in; an opted-in test fails rather than silently skipping an unavailable display.
-- Receiver leases reject expired renewals and terminally invalid input batches release the receiver before the failure acknowledgement; local ownership respects `can_own` and required input capabilities.
-- Pairing uses one ceremony deadline and releases admission on early failure. A durable pairing remains paired if starting the link fails, and the window shows the correlated result or link warning.
-- Pending layout edits retain their original revision and author across restarts. Legacy or damaged pending files are preserved for manual resolution; save acknowledgements wait for durable completion without blocking the session loop.
-- While a local layout write is pending, the window retains its previous view. After a failed attempt it shows the current in-memory layout and the error, allowing another edit; only a successful save acknowledgement confirms durability. Input, ping and release remain responsive while a layout write waits for the configuration lock.
-- A clipboard-follow request overtaken by an ownership change receives a correlated refusal, allowing a retry on the next entry without delivering to the former owner.
-- Native injection accounting retains possibly pressed input after an uncertain send and reports confirmed queue/send outcomes rather than assuming every requested release succeeded. This does not prove physical input was applied.
 - On Unix, tray readiness requires the live tray's readiness lock rather than a PID that may have been reused.
 - A core start heals a listen address that a DHCP change invalidated while the app was off: it adopts the only replacement on the same /24 of the same non-overlay adapter and persists it; otherwise it exits naming the available addresses instead of a bare bind error.
 
 ### Русский
 
 - Читатели кадров ввода, буфера обмена и сопряжения используют один ограниченный буфер без копирования payload во второе выделение памяти; wire-валидация и обработка ошибок не изменены.
-- Агент отклоняет ввод для локально освобождённой аренды, освобождает состояние сеанса при ошибке записи IPC и останавливает программный повтор при неполном или неудачном применении пачки.
-- При сохранении восстановленных настроек и разрешений портала последняя исправная резервная копия не заменяется повреждённым основным файлом; временные и резервные файлы разрешений доступны только владельцу на Unix.
 - Отчёт benchmark отклоняет пустую или полностью отфильтрованную матрицу до создания выходных файлов.
 - Интеграционный X11 PNG-тест буфера обмена требует явного разрешения для изолированного Xvfb; при нём недоступный дисплей считается ошибкой, а не пропуском.
+- На Unix готовность значка в трее определяется блокировкой действующего процесса, а не PID, который мог быть использован повторно.
+- Старт ядра излечивает адрес прослушивания, устаревший после смены DHCP при выключенном приложении: принимается единственная замена в той же /24 того же физического адаптера и сохраняется в конфигурации; иначе — явный отказ со списком доступных адресов вместо безликой ошибки бинда.
+
+## 0.5.1 — 2026-11-09
+
+### English
+
+- Refuse outgoing capture when physical keys/buttons are held or unknown; recovery requires an exact successful release acknowledgement. Native cleanup failures retain uncertain held state instead of reporting success.
+- Wayland outgoing keyboard/mouse switching intentionally fails closed with unknown physical state; receiving and independent audio remain available.
+- Coalesce volume changes to the latest desire, preserve dirty Advanced drafts across player actions, and actually close/cancel the local pairing window without cancelling unrelated outgoing pairing.
+- Close capacity-refused runtime links; bound/deduplicate clipboard dials and unused parent-scoped grants. Share immutable clipboard-history text storage without changing delivery semantics; full Unicode history replies wait for bounded queue capacity outside the input loop instead of disconnecting at chunk 65.
+- Persist ownership off the input decision loop with a coalescing writer and orderly shutdown drain. Persist only adopted owner pairs: pending claims cannot synthesize a stale owner that takes over after reconnect. Crash persistence remains best-effort.
+- Keep native audio retirement distinct from logical stop, fence replacement starts/cutovers, and report session-local errors honestly. Linux callback storage retires even on native deletion error.
+- Strengthen PipeWire Source-silence server-instance/policy checks and mute-write ownership, confine Linux artwork opens without symlink traversal, and reject stale artwork generations. Windows IPC verifies the pipe server's user; native PTT uses exact physical key identity.
+- Queued microphone-mute notifications refresh the currently owned guard; old observations cannot overwrite its state after release/reacquire.
+- Encode the XI2 raw-event subscription as one mask word and check server acceptance, restoring native X11 keyboard/button observation without bypassing XTEST filtering.
+- X11 clipboard teardown no longer clears another application's selection; owned selections retire with their native owner window.
+- Recovery agents perform only the native up-only handshake before normal startup; ancillary frames cannot displace the exact release acknowledgement.
+- Keep initial keyboard focus on the foreground dialog after its sizing pass; mouse launchers own and regain visible focus. Tab traversal skips the backdrop, outlines custom options and reveals scrolled controls.
+- Keep compact pairing controls scroll-reachable, give computer captions bounded readable space, show LAN-settings guidance for bind/loopback destinations and bracket IPv6 endpoints. Rename explains the existing settings-file/restart workflow on click.
+- The agent rejects input for a locally released injection lease, releases session state on IPC writer failure, and stops software repeat when an injection batch is incomplete or fails.
+- Receiver leases reject expired renewals and terminally invalid input batches release the receiver before the failure acknowledgement; local ownership respects `can_own` and required input capabilities.
+- Pairing uses one ceremony deadline and releases admission on early failure. A durable pairing remains paired if starting the link fails, and the window shows the correlated result or link warning.
+- Pending layout edits retain their original revision and author across restarts. Legacy or damaged pending files are preserved for manual resolution; save acknowledgements wait for durable completion without blocking the session loop.
+- While a local layout write is pending, the window retains its previous view. After a failed attempt it shows the current in-memory layout and the error, allowing another edit; only a successful save acknowledgement confirms durability. Input, ping and release remain responsive while a layout write waits for the configuration lock.
+- A clipboard-follow request overtaken by an ownership change receives a correlated refusal, allowing a retry on the next entry without delivering to the former owner.
+- Native injection accounting retains possibly pressed input after an uncertain send and reports confirmed queue/send outcomes rather than assuming every requested release succeeded. This does not prove physical input was applied.
+
+**Qualification:** Physical-input, acoustic and live cross-machine behavior is not established by controlled tests. Windows Source-local silence is implemented, with physical-device qualification pending; native mute restoration and crash persistence remain best-effort.
+
+### Русский
+
+- Исходящий захват запрещён при удерживаемых клавишах/кнопках или неизвестном физическом состоянии; восстановление требует точного успешного подтверждения отпускания. Ошибка нативной очистки сохраняет неопределённость, а не выдаётся за успех.
+- Исходящий ввод Wayland намеренно недоступен при неизвестном физическом состоянии; приём и независимое аудио остаются доступны.
+- Громкость сохраняет последнее желаемое значение, действия плеера не теряют черновик «Дополнительно», закрытие местного окна сопряжения реально отменяет его процедуры, сохраняя независимые исходящие.
+- Лишние соединения закрываются при заполнении; подключения и родительские разрешения буфера ограничены и дедуплицируются. История разделяет неизменяемое хранение текста без изменения доставки; полный Unicode-ответ ожидает место в ограниченной очереди вне цикла ввода вместо разрыва на 65-м чанке.
+- Объединяющий записи фоновый поток сохраняет владельца без блокировки решений ввода; штатный выход дожидается записи. Сохраняется только принятая пара владельца: незавершённый claim не создаёт ложного старого владельца, захватывающего управление после переподключения. После сбоя гарантий нет.
+- Завершение нативного аудио отделено от логической остановки; новые запуски/смена бэкенда ждут очистки, ошибки сеанса не скрываются. Linux освобождает callback-хранилище даже при ошибке нативного удаления.
+- Усилены проверки экземпляра сервера/политики PipeWire и владения mute; обложки Linux открываются без перехода по символьным ссылкам, устаревшие поколения отвергаются. IPC Windows проверяет пользователя сервера канала; PTT использует точную физическую клавишу.
+- Отложенное уведомление mute обновляет состояние текущего guard микрофона: старое наблюдение не перезаписывает его после освобождения и повторного захвата.
+- Исправлена упаковка XI2 raw-подписки в одно слово маски и проверяется ответ сервера: нативное наблюдение клавиатуры/кнопок X11 работает без обхода фильтра XTEST.
+- Завершение адаптера буфера X11 больше не обнуляет чужое владение; собственное владение освобождается вместе с его нативным окном.
+- Восстановительный агент выполняет только подтверждённое нативное отпускание до обычного запуска; посторонние стартовые кадры не подменяют точный ответ.
+- Начальный фокус остаётся в верхнем диалоге после расчётного прохода; вызвавшая его кнопка получает видимый фокус при закрытии. Tab пропускает фон, выделяет нестандартные переключатели и прокручивает скрытый элемент в видимую область.
+- Элементы компактного сопряжения доступны прокруткой; подписям компьютеров выделено читаемое ограниченное место. Bind/loopback-адрес заменён подсказкой о LAN, порт IPv6 отделён скобками; «Переименовать» объясняет существующий путь через файл настроек и перезапуск.
+- Агент отклоняет ввод для локально освобождённой аренды, освобождает состояние сеанса при ошибке записи IPC и останавливает программный повтор при неполном или неудачном применении пачки.
 - Приёмная аренда отклоняет просроченные продления, а при окончательно недопустимой пачке ввода освобождает приёмник до ответа об ошибке; локальное владение учитывает `can_own` и необходимые возможности ввода.
 - Сопряжение использует единый срок церемонии и освобождает слот при ранней ошибке. После сохранения доверия ошибка запуска связи не отменяет сопряжение: окно показывает связанный результат или предупреждение.
 - Отложенная правка схемы сохраняет исходные ревизию и автора после перезапуска. Старый или повреждённый файл правки сохраняется для ручного решения; подтверждение записи ждёт сохранения без блокировки цикла сеанса.
 - Пока локальная запись схемы ожидает завершения, окно сохраняет прежний вид. После ошибки оно показывает текущую схему в памяти и ошибку, позволяя повторить правку; только успешное подтверждение записи гарантирует сохранение. Ввод, ping и освобождение управления остаются доступными, пока запись схемы ждёт блокировку config.toml.
 - Запрос буфера при смене владельца получает связанный отказ, поэтому при следующем входе можно повторить передачу без отправки прежнему владельцу.
 - Учёт нативного ввода сохраняет возможно нажатые клавиши и кнопки при неоднозначной отправке и сообщает подтверждённые результаты очереди или отправки, не считая каждый запрос отпускания успешным. Это не доказывает физическое применение ввода.
-- На Unix готовность значка в трее определяется блокировкой действующего процесса, а не PID, который мог быть использован повторно.
-- Старт ядра излечивает адрес прослушивания, устаревший после смены DHCP при выключенном приложении: принимается единственная замена в той же /24 того же физического адаптера и сохраняется в конфигурации; иначе — явный отказ со списком доступных адресов вместо безликой ошибки бинда.
+
+**Проверка:** Управляемые тесты не доказывают физический ввод, акустику или живую работу между ПК. Заглушение источника Windows реализовано; физические устройства ещё не квалифицированы. Нативное восстановление mute и сохранение после сбоя остаются best-effort.
+
+## 0.5.0 — 2026-11-04
+
+### English
+
+
+**New**
+
+- Optional shared system audio for Windows and Linux: one Listener plays sound from up to three authorized Sources. Audio is off by default.
+- **Mix All** combines Sources; **Follow Focus** makes the computer with committed input focus primary and quietens the others.
+- A popup mini-player shows now-playing information and playback timing where the Source's player supports it.
+- One global Listener-mode button in the player shows Mix All / Follow Focus with current/next-action guidance; mode-only strict-CAS edits preserve unsaved Advanced fields and existing streams.
+- Play/pause, next and previous buttons require a separate permission on each Source; sharing sound alone does not grant media control.
+- Seek supported Source players from the track timeline with session/revision/range checks; unsupported media stays read-only, without inventing rewind for live system audio.
+- Listener-local per-source volume and mute, output-device selection, and Ethernet/Wi-Fi buffering profiles.
+- On the headset computer choose **Receive** and turn audio on; on each Source choose **Share**, select **Destination**, and turn audio on with the single on/off control. The group is automatic: no separate Apply, Start or per-computer system-audio grant is required. Devices, profiles and explicit denies remain in Advanced.
+- Qualified PipeWire Linux Sources silence their selected captured output only after an authorized stream starts, without stopping monitor capture. Normal stop restores prior mute best-effort; pre-muted outputs stay muted, volume changes retain the mute hold without rewriting volume, and crash restoration is not guaranteed. Local Return here / Emergency releases only this automatic silence until the next sharing OFF→ON, including while input is already local; capture/transmission and microphone/PTT are unchanged. Mic/PTT and Windows Listener playback remain separate.
+- Windows Sources mute all render outputs active when sharing starts, including virtual ones, without changing volume. Parallel streams share the hold; Stop or explicit local return restores only owned original mute best-effort. New, disconnected or replaced outputs stop sharing rather than retargeting it; crash restoration is not guaranteed. Physical-device qualification is still pending.
+- Optional system-wide microphone mute/PTT controls the Listener's physical microphone for all apps using it. Enable and permit it separately; no microphone audio is streamed.
+
+**Fixes**
+
+- Long-running consented audio renews fresh, epoch-bound directional keys before the unchanged 30-minute/per-key packet limits, without reopening capture/render or losing Source-local silence/volume. OFF and trust/worker failures fence pending handoffs; unsupported peers fail closed at expiry, and renewal failure is no longer mislabeled as a UDP-path failure.
+- Real available SMTC/local-cache MPRIS artwork reaches the player through separately capability-gated, bounded thumbnail messages. The Listener never fetches peer URLs; complete images are advertised only after bounded reassembly, and stale session/track/consent scopes discard them. Missing or unsupported artwork remains absent.
+- Audio settings offer Receive/Share with one on/off control, a destination only for sharing, and a mode locked until an active route is turned off; diagnostics stay under Details/Advanced. Responsive RU/EN controls preserve insets, and the independent native mini-player is opaque, wider, corner-resizable and remembers separate compact/expanded sizes.
+- Compact playback rows use the full visible client width instead of inheriting the metadata column; resize clipping follows the current visible rectangle. Audio settings use a circular power control with separate requested-state and observed-state feedback.
+- Settings On/Off controls keep independent widget identities. Player volume stays inside the card; a separate Hide action preserves audio and tray reopening, and header dragging does not steal playback or volume controls.
+- A last-selected, still-live paused/stopped media session remains eligible when the platform reports no current player; removed or unknown sessions are never cached as a replacement.
+- Sharing intent, connection progress, startup failures and observed running audio remain distinct. System-audio OFF cancels a pending start without changing mic/PTT or media-control settings; with resume disabled, restarting a Source leaves sharing stopped until a fresh ON.
+- System-audio OFF preserves matching native stop completion instead of reporting intentional worker retirement or expected peer-capability withdrawal as a crash/revocation failure. Genuine worker losses and security revocations remain failures, including when stopping is delayed.
+- Avoids a core-control deadlock when system audio is turned off with microphone control still enabled and peer capabilities update concurrently; microphone policy is preserved.
+- Automatic Source startup after a role change waits for the selected Listener's current authenticated group, rather than cancelling fresh sharing intent from a cached previous-role announcement. Existing trust/consent checks and known-group refusals are unchanged.
+- Older peer-role snapshots no longer cancel fresh SYSTEM sharing after a role change: startup, reported consent and session media-control checks use the protocol model's accepted peer state. Independent microphone and media permissions are unchanged.
+- SYSTEM startup waits for publication of the current local capability snapshot and refreshes pending authenticated peer-capability changes before admission, avoiding false role-conflict refusals caused by capability publication and processing order during role changes.
+- Audio settings and popup warnings show observed path-failure reasons and local/peer UDP ports, with conditional role-scoped guidance rather than unproven firewall blame.
+- A newer pairing attempt visibly cancels the older ceremony on both computers; delayed confirmations cannot approve the replacement.
+- CLI pairing rejection and EOF cancellation now exit unsuccessfully, including when the pairing window belongs to an already-running core.
+- Windows CLI launches without a console or redirected output exit with code 69 and a core-log hint instead of starting an invisible operation.
+- Windows settings operations no longer overflow the main-thread stack; audio settings preserve automatic group selection and use trusted computer names.
+- Every TLS connection performs a full handshake and rechecks the pinned peer certificate.
+- Unsupported mandatory peer capabilities are rejected clearly without disrupting compatible older peers.
+- Clipboard grants are bound to the authenticated peer and parent connection; clipboard uses the parent's negotiated protocol version.
+- Normal Listener edits/restarts preserve its group. Automatic Sources follow authenticated group changes; explicit and legacy manual pins remain fixed.
+- Live health updates no longer spuriously invalidate settings, start or volume actions; genuinely stale configuration and consent changes remain rejected.
+- Audio quality degradation no longer masquerades as rebuffering. Source-local health stays separate from remote receiver quality, with observed latency and path diagnostics.
+- Stop, consent withdrawal and connection/worker loss revoke sessions; recovery negotiates fresh sessions rather than replaying old keys.
+- Emergency microphone mute/PTT release survives full control queues. Failed settings writes cannot undo an observed mute; stale activation cannot reopen a released talk grant.
+- Saving recovered configuration and portal grants preserves the last valid backup instead of replacing it with a corrupt primary; portal-grant temporary and backup files are owner-only on Unix.
+
+**Notes**
+
+- Network protocol remains 1/0. Version 0.4.0 peers still share input and clipboard; audio requires capable builds on both computers.
+- Pairing does not grant audio consent. Capture/playback require both sides' permissions; encrypted audio and active-session metadata are never logged or persisted.
+- Configurations containing `[audio]` are not downgrade-safe. Before first adding audio to an existing audio-free config, Bifrost makes a one-time `.pre-audio` backup; restore it or remove audio tables before using an older binary.
+- Audio may need a UDP firewall rule for the configured media port (default 47903). Stateful LAN firewalls often work without one, but the tested network is not a universal traversal guarantee; no rules are added and VPN/AP isolation is not bypassed.
+- Native PTT starts unarmed: release the configured PTT key, then press again. Unverifiable Wayland portal clocks, including current KDE zero timestamps and incompatible Hyprland clocks, leave native PTT unavailable; GUI hold-to-talk remains usable.
+- Microphone mute affects other apps. Linux ownership/restoration is best-effort; **Release all PTT** preserves an independently persistent unmute—use **Mute microphone** to close it.
+- Device buffers, Wi-Fi and Bluetooth add latency; this is not studio-grade monitoring or AEC. Headphones are recommended. Microphone streaming, virtual-microphone routing and macOS remain unavailable.
+
+### Русский
+
+
+**Новое**
+
+- Необязательная передача системного звука в Windows и Linux: один Listener воспроизводит звук до трёх разрешённых Sources. По умолчанию звук выключен.
+- **Mix All** смешивает источники; **Follow Focus** выделяет компьютер с подтверждённым фокусом ввода и приглушает остальные.
+- Всплывающий мини-плеер показывает текущий трек и время воспроизведения, если плеер источника это поддерживает.
+- Одна общая кнопка режима приёмника в плеере показывает «Смешивать всё» / «За фокусом» и объясняет текущее и следующее действие; изменение только режима с проверкой ревизии сохраняет несохранённые дополнительные настройки и текущие потоки.
+- Кнопки воспроизведения/паузы, следующего и предыдущего трека требуют отдельного разрешения на каждом источнике; передача звука сама по себе его не даёт.
+- Перемотка поддерживаемых плееров источника через шкалу трека проверяет сеанс, ревизию и диапазон; недоступная шкала остаётся только для чтения, без вымышленной перемотки системного звука.
+- Местные громкость и заглушение каждого источника на Listener, выбор выхода и профили буферизации Ethernet/Wi-Fi.
+- На компьютере с гарнитурой выберите «Принимать звук» и включите звук; на каждом источнике выберите «Передавать звук», укажите «Куда передавать» и включите звук одной кнопкой. Группа автоматическая: отдельные «Применить», запуск и разрешения системного звука для каждого компьютера не нужны. Устройства, профили и явные запреты остаются в «Дополнительно».
+- Источник Linux с проверенным нативным свойством PipeWire заглушает выбранный захватываемый выход только после запуска разрешённой передачи, не останавливая monitor. Штатная остановка восстанавливает прежний mute best-effort; уже заглушённый выход не включается, изменение громкости сохраняет тишину без перезаписи громкости, после сбоя гарантий нет. Местные «Вернуться сюда» / аварийная комбинация снимают только автоматическую тишину до следующего OFF→ON передачи, в том числе при уже местном вводе; захват, передача и микрофон/PTT не меняются. Микрофон/PTT и приёмник Windows независимы.
+- Источник Windows заглушает все выходы, активные при начале передачи, включая виртуальные, без изменения громкости. Параллельные потоки используют общее удержание; остановка или явный местный возврат восстанавливают только принадлежащее Bifrost исходное mute по возможности. Новый, отключённый или заменённый выход останавливает передачу вместо автоматического переключения; после сбоя гарантий нет. Проверка на физических устройствах ещё не выполнена.
+- Необязательные системные mute/PTT управляют физическим микрофоном Listener во всех использующих его приложениях. Включение и разрешения задаются отдельно; звук микрофона не передаётся.
+
+**Исправления**
+
+- Длительная передача с согласием заранее обновляет направленные ключи с привязкой к эпохе, сохраняя жёсткий срок ключа 30 минут и лимит пакетов, захват/воспроизведение и местную тишину/громкость источника. OFF, отзыв доверия и потеря аудиопроцесса блокируют отложенный переход; старые узлы безопасно останавливаются при истечении ключа, а сбой его обновления не выдаётся за отказ UDP.
+- Настоящие доступные обложки SMTC/локального кэша MPRIS передаются отдельными ограниченными сообщениями с проверкой возможности. Приёмник не загружает URL пира; идентификатор для GUI появляется только после полной ограниченной сборки, а смена сеанса/трека и отзыв согласия убирают устаревшие изображения. Отсутствующая или неподдерживаемая обложка не подменяется вымышленной.
+- В аудионастройках выбираются приём/передача и одна кнопка включения; получатель нужен только для передачи, а режим активного маршрута заблокирован до выключения. Диагностика находится в «Подробности»/«Дополнительно». Элементы адаптируются к узкому окну в RU/EN с отступами; отдельный нативный мини-плеер непрозрачен, стал шире, изменяется за угол и запоминает размеры компактного/развёрнутого вида.
+- В компактном плеере шкала времени, воспроизведение и громкость занимают всю видимую ширину, а не колонку подписей; при изменении размера учитывается текущая видимая область. В настройках звука — круглая кнопка питания с раздельными признаками намерения и наблюдаемой работы.
+- Переключатели «Вкл/Выкл» в настройках больше не используют общие идентификаторы. Громкость помещается внутри карточки плеера; отдельное скрытие сохраняет звук и открытие из трея, а перетаскивание за заголовок не захватывает кнопки и ползунок.
+- Последний выбранный существующий медиасеанс на паузе или остановке остаётся доступным, когда платформа не сообщает текущий плеер; удалённые и неизвестные сеансы не подменяются кэшем.
+- Намерение передачи, подключение, ошибка запуска и наблюдаемый работающий звук не выдаются друг за друга. Выключение системного звука отменяет ожидающий запуск, не меняя микрофон/PTT и медиакоманды; при выключенном возобновлении после перезапуска источника требуется новое включение передачи.
+- При выключении системного звука сохраняется подтверждение остановки нативного потока: штатное завершение аудиопроцесса и ожидаемое снятие аудиовозможности пира больше не выдаются за сбой или отзыв доверия. Настоящие потери процесса и отзывы разрешений безопасности остаются ошибками, в том числе при задержке остановки.
+- Устранена взаимная блокировка управления ядром при выключении системного звука с отдельно включённым управлением микрофоном и одновременном обновлении возможностей пира; политика микрофона сохраняется.
+- После смены ролей автоматический запуск источника ждёт актуальную группу выбранного Listener, подтверждённую через аутентифицированное соединение: устаревшее объявление прежней роли больше не отменяет новое намерение передачи. Проверки доверия/согласия и отказы при известной группе не изменены.
+- Устаревший снимок роли пира больше не отменяет новое включение SYSTEM после смены роли: запуск, согласия в статусе и проверки медиакоманд используют принятое протокольной моделью состояние пира. Независимые разрешения микрофона и медиоуправления не изменены.
+- Перед SYSTEM-запуском публикуется актуальный локальный набор возможностей, а ожидающие аутентифицированные изменения возможностей партнёра учитываются до обработки команды: порядок публикации и обработки при смене роли больше не создаёт ложный конфликт ролей.
+- Настройки и предупреждения плеера показывают наблюдаемую причину отказа аудиопути и местный/удалённый UDP-порты; подсказки учитывают роль и не объявляют брандмауэр виновным без доказательств.
+- Новая попытка сопряжения видимо отменяет старую на обоих компьютерах; запоздавшее подтверждение не может одобрить замену.
+- Отказ от сопряжения в CLI и отмена через EOF завершаются ошибкой, в том числе когда окно сопряжения обслуживает уже запущенная служба.
+- Команды Windows без консоли или перенаправленного вывода завершаются с кодом 69 и подсказкой в журнале вместо невидимой операции.
+- Изменения настроек Windows больше не переполняют стек главного потока; аудионастройки сохраняют автоматическую группу и показывают доверенные имена компьютеров.
+- Каждое TLS-соединение выполняет полное рукопожатие с повторной проверкой закреплённого сертификата.
+- Неподдерживаемые обязательные возможности пира дают понятный отказ, не нарушая соединения с совместимыми старыми версиями.
+- Разрешения буфера привязаны к проверенному пиру и родительскому соединению; канал буфера использует согласованную родителем версию протокола.
+- Обычные изменения и перезапуски Listener сохраняют группу. Автоматический Source следует проверенным изменениям группы; явная и старая ручная фиксация сохраняются.
+- Обновления метрик больше не мешают настройкам, запуску и громкости; действительно устаревшие изменения конфигурации и разрешений отклоняются.
+- Ухудшение качества больше не выдаётся за повторную буферизацию. Местное состояние Source отделено от отчётов приёмника; доступны наблюдаемые задержка и диагностика пути.
+- Остановка, отзыв разрешений и потеря связи/аудиопроцесса закрывают сеансы; восстановление согласует новые, не повторяя старые ключи.
+- Аварийное mute/отпускание PTT действует и при заполненной очереди. Ошибка записи настроек не отменяет подтверждённое mute; устаревшее включение не открывает закрытое разрешение говорить.
+- При сохранении восстановленных настроек и разрешений портала последняя исправная резервная копия не заменяется повреждённым основным файлом; временные и резервные файлы разрешений доступны только владельцу на Unix.
+
+**Примечания**
+
+- Сетевой протокол остаётся 1/0. С версией 0.4.0 сохраняется обмен вводом и буфером; аудио требует поддерживающие его сборки на обеих сторонах.
+- Сопряжение не даёт аудиоразрешений. Захват и воспроизведение требуют согласия обеих сторон; шифрованный звук и метаданные активного сеанса не записываются в журналы или на диск.
+- Конфиги с `[audio]` несовместимы со старыми бинарниками. Перед первым добавлением аудио в существующий конфиг без аудио создаётся однократная копия `.pre-audio`; восстановите её или удалите аудиотаблицы до отката.
+- Для настроенного медиапорта (по умолчанию 47903) может потребоваться правило UDP. На stateful-LAN часто достаточно исходящего трафика, но проверенная сеть не гарантирует обход любых экранов; правила не добавляются, изоляция VPN/AP не обходится.
+- Нативная PTT сначала не готова: отпустите настроенную PTT-клавишу, затем нажмите снова. Непроверяемые часы Wayland, включая нулевые метки текущего KDE и несовместимые часы Hyprland, делают её недоступной; кнопка разговора в GUI остаётся доступной.
+- Mute микрофона затрагивает другие приложения. В Linux владение и восстановление best-effort; **Сбросить все PTT** сохраняет отдельно заданное постоянное включение — для выключения используйте **Выключить микрофон**.
+- Буферы устройств, Wi-Fi и Bluetooth добавляют задержку; это не студийный мониторинг и не AEC. Рекомендуется гарнитура. Передача микрофона, виртуальный микрофон и macOS не поддерживаются.
 
 ## 0.4.0 — 2026-10-30
 

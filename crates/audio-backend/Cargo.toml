@@ -1,0 +1,15 @@
+[package]
+name = "audio-backend"
+version.workspace = true
+description = "Platform-neutral audio device contracts and deterministic in-memory adapter"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+ring = "0.17"
+
+[lints]
+workspace = true

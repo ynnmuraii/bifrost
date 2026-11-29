@@ -74,6 +74,10 @@ impl GuiApp {
         // The client thread repaints the window when — and only when — it has something to say.
         let ctx = cc.egui_ctx.clone();
         client.set_wake(move || ctx.request_repaint());
+        view.set_audio_art_wake(std::sync::Arc::new({
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        }));
         let look_file = view
             .config
             .paths
@@ -83,6 +87,7 @@ impl GuiApp {
             view.look = gui_settings::load(file);
         }
         let saved_look = view.look.clone();
+        crate::audio::consume_navigation(&mut view, true);
         view.settings.autostart = crate::autostart::enabled();
         let start_core = should_start_core(view.config.config_was_missing, updated, login);
         let mut bridge = Bridge::new(view, client);
@@ -114,12 +119,29 @@ impl GuiApp {
 }
 
 impl eframe::App for GuiApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Root UI paints an opaque background; transparent popup corners must stay clear.
+        [0.0; 4]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let arrived = self.bridge.pump();
+        if crate::audio::NAVIGATION_WAKE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            crate::audio::consume_navigation(self.bridge.view_mut(), false);
+        }
         self.bridge.view_mut().tick(now);
+        if self.bridge.view_mut().drain_artwork() {
+            ui.ctx().request_repaint();
+        }
         self.updater.tick(&mut self.bridge, ui.ctx());
         let close_requested = ui.ctx().input(|input| input.viewport().close_requested());
+        if close_requested && self.bridge.view().audio.gui_ptt_held {
+            self.bridge.dispatch(
+                view_model::Action::Audio(crate::audio::AudioAction::SetPtt(false)),
+                now,
+            );
+        }
         if close_requested
             && !crate::updater_runtime::RESTART.load(std::sync::atomic::Ordering::Acquire)
         {
@@ -153,6 +175,16 @@ impl eframe::App for GuiApp {
             (viewport.focused, viewport.minimized)
         });
         let minimized = minimized == Some(true);
+        if self.bridge.view().audio.gui_ptt_held
+            && (focused != Some(true)
+                || minimized
+                || self.bridge.view().modal != Some(view_model::Modal::Audio))
+        {
+            self.bridge.dispatch(
+                view_model::Action::Audio(crate::audio::AudioAction::SetPtt(false)),
+                now,
+            );
+        }
         if self.reported_minimized != Some(minimized) {
             self.reported_minimized = Some(minimized);
             // Above, the close handler says when *this program* minimised the window. A
@@ -166,9 +198,37 @@ impl eframe::App for GuiApp {
             // Animate only when the viewport positively reports focus and is not minimized.
             animate: !minimized && focused == Some(true),
         };
+        let audio_actions = {
+            let view = self.bridge.view_mut();
+            let (theme, lang) = (view.look.theme, view.look.language);
+            let mode = view.audio.player_mode(view.connection.is_connected());
+            ui::audio_player::viewport(
+                ui.ctx(),
+                &mut view.audio_player,
+                &mut view.look.player,
+                theme,
+                lang,
+                mode,
+            )
+        };
+        let audio_acted = !audio_actions.is_empty();
+        for action in audio_actions {
+            if matches!(action, crate::audio_player::AudioPlayerAction::OpenSettings) {
+                ui.ctx().send_viewport_cmd_to(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportCommand::Minimized(false),
+                );
+                ui.ctx()
+                    .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            }
+            self.bridge.dispatch(
+                view_model::Action::Audio(crate::audio::AudioAction::Player(action)),
+                now,
+            );
+        }
         let output = ui::draw(ui, self.bridge.view(), &mut self.ui, env);
 
-        let acted = !output.actions.is_empty();
+        let acted = audio_acted || !output.actions.is_empty();
         for action in output.actions {
             if let view_model::Action::Update(update) = action {
                 self.updater.action(update, &mut self.bridge, ui.ctx());

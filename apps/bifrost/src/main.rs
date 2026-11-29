@@ -29,7 +29,9 @@ fn main() -> ExitCode {
     adopt_default_directories(&mut args);
     match args.first().map(String::as_str) {
         Some("--version" | "-V") => {
-            console::attach_parent();
+            if let Err(exit) = console::attach_cli(&args) {
+                return exit;
+            }
             println!("Bifrost {}", bifrost_gui::app_version());
             ExitCode::SUCCESS
         }
@@ -39,7 +41,9 @@ fn main() -> ExitCode {
             bifrost_gui::run_gui(args)
         }
         Some("update") => {
-            console::attach_parent();
+            if let Err(exit) = console::attach_cli(&args) {
+                return exit;
+            }
             args.remove(0);
             bifrost_gui::headless_update::run(args)
         }
@@ -52,8 +56,22 @@ fn main() -> ExitCode {
             args.remove(0);
             bifrost_agent::run_agent(args)
         }
-        Some(_) => {
+        #[cfg(feature = "audio")]
+        Some("audio") => {
             console::attach_parent();
+            args.remove(0);
+            bifrost_audio::run_audio(args)
+        }
+        #[cfg(not(feature = "audio"))]
+        Some("audio") => {
+            console::attach_parent();
+            eprintln!("bifrost: audio support is disabled in this build");
+            ExitCode::FAILURE
+        }
+        Some(_) => {
+            if let Err(exit) = console::attach_cli(&args) {
+                return exit;
+            }
             bifrost_core::run_core(args)
         }
     }
@@ -62,11 +80,11 @@ fn main() -> ExitCode {
 /// Moves the pre-0.4.0 application directories once, before any role reads them.
 ///
 /// Explicit slots stay untouched, except legacy default paths forwarded by a
-/// pre-0.4.0 updater. `--root`, help/version and the agent role remain inert.
+/// pre-0.4.0 updater. `--root`, help/version and the agent/audio roles remain inert.
 fn adopt_default_directories(args: &mut [String]) {
     let quiet = args
         .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "--version" | "-V" | "agent"));
+        .is_some_and(|arg| matches!(arg.as_str(), "--version" | "-V" | "agent" | "audio"));
     let help = args.iter().any(|arg| arg == "--help" || arg == "-h");
     if !quiet && !help {
         config::relocate::adopt(args);

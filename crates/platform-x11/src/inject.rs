@@ -18,7 +18,9 @@
 use std::collections::HashSet;
 
 use input_model::{InputEvent, KeyState, Position};
-use x11rb::connection::Connection as _;
+use x11rb::connection::{
+    Connection as _, DiscardMode, RequestConnection as _, RequestKind, SequenceNumber,
+};
 use x11rb::protocol::xproto::{self, ConnectionExt as _, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -40,18 +42,19 @@ const XTEST_DEFAULT_DEVICE: u8 = 0;
 
 /// The outcome of one injection batch.
 ///
-/// A successful flush counts fully queued events. A failed flush reports zero
-/// because the amount sent is ambiguous; recovery retains possible presses.
+/// A partial failure reports the proven event prefix and an error. Later queued
+/// events may also have landed; never replay the batch. The held ledger tracks
+/// individually accepted releases and conservative downs independently.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InjectResult {
-    /// Fully queued events confirmed by a successful flush; zero if flush fails.
+    /// Accepted event prefix for injection; proven individual ups for release_all.
     ///
     /// A `Scroll` whose 120-unit remainder has not yet reached a whole notch is
     /// consumed (the remainder is retained for the next event) without sending a
     /// request, and still counts here — nothing is lost either way.
     pub applied_count: usize,
-    /// `Some` when a request or flush failed. A partially sent request may have
-    /// reached the server even when it was not counted.
+    /// Set for request, flush or synchronization failure. Events after the proven
+    /// prefix may already have landed; this is not permission to replay them.
     pub os_error: Option<String>,
     /// The pointer position the server reports after a batch that contained an
     /// absolute move. `None` when the batch moved nothing, or when the batch
@@ -61,10 +64,13 @@ pub struct InjectResult {
 
 /// Keys and buttons tracked as pressed or possibly pressed.
 ///
-/// Capture records observed edges; injection retains a possible down until its
-/// release is confirmed by a successful flush. An ambiguous send or flush must
-/// not discard an entry needed for a later release. A complete wheel notch
-/// leaves no entry once its release is confirmed.
+/// Invariants:
+///
+/// * every possibly delivered press stays present until a checked release,
+/// * queueing an up is not delivery proof: request or transport failure keeps
+///   the previous hold, while uncertain downs remain conservative,
+/// * wheel press/release pairs are instantaneous, so a complete notch leaves no
+///   trace — but a wheel button whose release failed stays in the ledger.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PressedLedger {
     keys: HashSet<u8>,
@@ -137,103 +143,31 @@ impl PressedLedger {
     }
 }
 
-#[derive(Default)]
-struct InjectionLedger {
-    pressed: PressedLedger,
-    key_ups: [u64; 4],
-    button_ups: [u64; 4],
+#[derive(Clone, Copy)]
+enum LedgerEdge {
+    Key(u8, KeyState),
+    Button(u8, KeyState),
 }
 
-impl InjectionLedger {
-    fn note_key(&mut self, code: u8, state: KeyState) {
-        Self::note(&mut self.pressed.keys, &mut self.key_ups, code, state);
-    }
-
-    fn note_button(&mut self, code: u8, state: KeyState) {
-        Self::note(&mut self.pressed.buttons, &mut self.button_ups, code, state);
-    }
-
-    fn note(pressed: &mut HashSet<u8>, pending: &mut [u64; 4], code: u8, state: KeyState) {
-        let word = usize::from(code) / 64;
-        let bit = 1u64 << (code % 64);
-        if state.is_down() {
-            pressed.insert(code);
-            pending[word] &= !bit;
-        } else {
-            pending[word] |= bit;
+impl LedgerEdge {
+    fn is_down(self) -> bool {
+        match self {
+            Self::Key(_, state) | Self::Button(_, state) => state.is_down(),
         }
     }
 
-    fn finish_flush(&mut self, succeeded: bool) {
-        for (pressed, pending) in [
-            (&mut self.pressed.keys, &mut self.key_ups),
-            (&mut self.pressed.buttons, &mut self.button_ups),
-        ] {
-            for (word, bits) in pending.iter_mut().enumerate() {
-                if succeeded {
-                    while *bits != 0 {
-                        let offset = bits.trailing_zeros() as usize;
-                        pressed.remove(&((word * 64 + offset) as u8));
-                        *bits &= *bits - 1;
-                    }
-                }
-                *bits = 0;
-            }
+    fn note(self, ledger: &mut PressedLedger) {
+        match self {
+            Self::Key(key, state) => ledger.note_key(key, state),
+            Self::Button(button, state) => ledger.note_button(button, state),
         }
     }
 }
 
-/// The same batch accounting is used for the X connection and fault-injected sinks.
-trait BatchSink {
-    fn submit(&mut self, event: &InputEvent) -> Result<(), X11Error>;
-    fn flush_batch(&mut self) -> Result<(), X11Error>;
-    fn may_be_pressed(&self, button: bool, code: u8) -> bool;
-    fn release(&mut self, button: bool, code: u8) -> Result<(), X11Error>;
-}
-
-fn send_batch(sink: &mut impl BatchSink, events: &[InputEvent]) -> (usize, Option<String>, bool) {
-    let mut applied = 0;
-    let mut error = None;
-    let mut moved = false;
-    for event in events {
-        if matches!(event, InputEvent::PointerAbsolute(_)) {
-            moved = true;
-        }
-        match sink.submit(event) {
-            Ok(()) => applied += 1,
-            Err(err) => {
-                error = Some(err.to_string());
-                break;
-            }
-        }
-    }
-    if let Err(err) = sink.flush_batch() {
-        applied = 0;
-        error.get_or_insert_with(|| err.to_string());
-    }
-    (applied, error, moved)
-}
-
-fn release_pressed(sink: &mut impl BatchSink) -> (usize, Option<String>) {
-    let mut applied = 0;
-    let mut error = None;
-    for button in [false, true] {
-        for code in u8::MIN..=u8::MAX {
-            if sink.may_be_pressed(button, code) {
-                match sink.release(button, code) {
-                    Ok(()) => applied += 1,
-                    Err(err) => {
-                        error.get_or_insert_with(|| err.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if let Err(err) = sink.flush_batch() {
-        applied = 0;
-        error.get_or_insert_with(|| err.to_string());
-    }
-    (applied, error)
+struct PendingRequest {
+    sequence: Result<SequenceNumber, String>,
+    edge: Option<LedgerEdge>,
+    event: usize,
 }
 
 /// XTest-backed input injector.
@@ -243,9 +177,11 @@ pub struct X11Injector {
     root_width: u16,
     root_height: u16,
     xtest_version: (u8, u16),
-    ledger: InjectionLedger,
+    ledger: PressedLedger,
     scroll_remainder_h: i32,
     scroll_remainder_v: i32,
+    pending: Vec<PendingRequest>,
+    pending_event: usize,
 }
 
 impl X11Injector {
@@ -271,9 +207,11 @@ impl X11Injector {
             root_width: geometry.width,
             root_height: geometry.height,
             xtest_version: (version.major_version, version.minor_version),
-            ledger: InjectionLedger::default(),
+            ledger: PressedLedger::new(),
             scroll_remainder_h: 0,
             scroll_remainder_v: 0,
+            pending: Vec::new(),
+            pending_event: 0,
         })
     }
 
@@ -294,29 +232,28 @@ impl X11Injector {
 
     /// The pressed-state ledger.
     pub fn ledger(&self) -> &PressedLedger {
-        &self.ledger.pressed
+        &self.ledger
     }
 
     /// Keycodes currently held down, ascending.
     pub fn pressed_keys(&self) -> Vec<u8> {
-        self.ledger.pressed.keys()
+        self.ledger.keys()
     }
 
     /// Buttons currently held down, ascending.
     pub fn pressed_buttons(&self) -> Vec<u8> {
-        self.ledger.pressed.buttons()
+        self.ledger.buttons()
     }
 
     /// `true` when nothing this injector pushed is still held down.
     pub fn is_empty(&self) -> bool {
-        self.ledger.pressed.is_empty()
+        self.ledger.is_empty()
     }
 
     /// Sends every buffered request to the server.
     pub fn flush(&mut self) -> Result<(), X11Error> {
-        let result = self.conn.flush();
-        self.ledger.finish_flush(result.is_ok());
-        result.map_err(Into::into)
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// The current pointer position, read back from the server.
@@ -330,8 +267,9 @@ impl X11Injector {
 
     /// Applies a batch of normalized events in order.
     ///
-    /// Stops at the first event that could not be queued. A successful final flush
-    /// confirms earlier queued requests, without proving their physical application.
+    /// Queueing stops at the first local error. A single server barrier checks all
+    /// queued requests and reports the accepted event prefix; later queued edges
+    /// can already have landed and are retained accurately by the release ledger.
     pub fn inject(&mut self, events: &[InputEvent]) -> InjectResult {
         if let Err(error) = self.refresh_geometry() {
             return InjectResult {
@@ -340,7 +278,27 @@ impl X11Injector {
                 actual: None,
             };
         }
-        let (applied_count, os_error, moved) = send_batch(self, events);
+        let mut applied_count = 0usize;
+        let mut os_error = None;
+        let mut moved = false;
+        for (index, event) in events.iter().enumerate() {
+            self.pending_event = index;
+            if matches!(event, InputEvent::PointerAbsolute(_)) {
+                moved = true;
+            }
+            match self.apply(event) {
+                Ok(()) => applied_count += 1,
+                Err(err) => {
+                    os_error = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+        let (_, failure) = self.confirm_batch();
+        if let Some((index, error)) = failure {
+            applied_count = applied_count.min(index);
+            os_error.get_or_insert(error);
+        }
         let actual = if moved && os_error.is_none() {
             self.pointer_position().ok()
         } else {
@@ -384,7 +342,26 @@ impl X11Injector {
         // A fraction of a notch left over from one lease must not scroll in the next one.
         self.scroll_remainder_h = 0;
         self.scroll_remainder_v = 0;
-        let (applied_count, os_error) = release_pressed(self);
+        let keys = self.ledger.keys();
+        let buttons = self.ledger.buttons();
+        let mut os_error = None;
+        for (index, keycode) in keys.into_iter().enumerate() {
+            self.pending_event = index;
+            if let Err(error) = self.fake_key(keycode, KeyState::Up) {
+                os_error.get_or_insert_with(|| error.to_string());
+            }
+        }
+        let key_count = self.pending.len();
+        for (index, button) in buttons.into_iter().enumerate() {
+            self.pending_event = key_count + index;
+            if let Err(error) = self.fake_button(button, KeyState::Up) {
+                os_error.get_or_insert_with(|| error.to_string());
+            }
+        }
+        let (applied_count, failure) = self.confirm_batch();
+        if let Some((_, error)) = failure {
+            os_error.get_or_insert(error);
+        }
         InjectResult {
             applied_count,
             os_error,
@@ -392,7 +369,8 @@ impl X11Injector {
         }
     }
 
-    /// Applies one event, tracking possible downs and deferring releases until flush.
+    /// Queues one event. A down is retained immediately; an up leaves the ledger
+    /// only after [`X11Injector::confirm_batch`] accepts that request.
     fn apply(&mut self, event: &InputEvent) -> Result<(), X11Error> {
         match *event {
             InputEvent::PointerAbsolute(position) => self.fake_absolute_motion(position),
@@ -413,19 +391,10 @@ impl X11Injector {
         }
     }
 
-    fn fake_absolute_motion(&self, position: Position) -> Result<(), X11Error> {
+    fn fake_absolute_motion(&mut self, position: Position) -> Result<(), X11Error> {
         let x = clamp_coordinate(position.x, self.root_width);
         let y = clamp_coordinate(position.y, self.root_height);
-        self.conn.xtest_fake_input(
-            xproto::MOTION_NOTIFY_EVENT,
-            0,
-            x11rb::CURRENT_TIME,
-            self.root,
-            x,
-            y,
-            XTEST_DEFAULT_DEVICE,
-        )?;
-        Ok(())
+        self.queue_input(xproto::MOTION_NOTIFY_EVENT, 0, self.root, x, y, None)
     }
 
     fn fake_key(&mut self, keycode: u8, state: KeyState) -> Result<(), X11Error> {
@@ -434,22 +403,14 @@ impl X11Injector {
         } else {
             xproto::KEY_RELEASE_EVENT
         };
-        if state.is_down() {
-            self.ledger.note_key(keycode, state);
-        }
-        self.conn.xtest_fake_input(
+        self.queue_input(
             type_,
             keycode,
-            x11rb::CURRENT_TIME,
             x11rb::NONE,
             0,
             0,
-            XTEST_DEFAULT_DEVICE,
-        )?;
-        if !state.is_down() {
-            self.ledger.note_key(keycode, state);
-        }
-        Ok(())
+            Some(LedgerEdge::Key(keycode, state)),
+        )
     }
 
     fn fake_button(&mut self, button: u8, state: KeyState) -> Result<(), X11Error> {
@@ -458,22 +419,14 @@ impl X11Injector {
         } else {
             xproto::BUTTON_RELEASE_EVENT
         };
-        if state.is_down() {
-            self.ledger.note_button(button, state);
-        }
-        self.conn.xtest_fake_input(
+        self.queue_input(
             type_,
             button,
-            x11rb::CURRENT_TIME,
             x11rb::NONE,
             0,
             0,
-            XTEST_DEFAULT_DEVICE,
-        )?;
-        if !state.is_down() {
-            self.ledger.note_button(button, state);
-        }
-        Ok(())
+            Some(LedgerEdge::Button(button, state)),
+        )
     }
 
     /// Turns 120-unit wheel deltas into press/release pairs, keeping the
@@ -508,31 +461,98 @@ impl X11Injector {
         self.fake_button(button, KeyState::Down)?;
         self.fake_button(button, KeyState::Up)
     }
+
+    fn queue_input(
+        &mut self,
+        type_: u8,
+        detail: u8,
+        root: Window,
+        x: i16,
+        y: i16,
+        edge: Option<LedgerEdge>,
+    ) -> Result<(), X11Error> {
+        // A failed write may already have sent the down; only checked ups retire it.
+        if let Some(edge) = edge.filter(|edge| edge.is_down()) {
+            edge.note(&mut self.ledger);
+        }
+        let request = self.conn.xtest_fake_input(
+            type_,
+            detail,
+            x11rb::CURRENT_TIME,
+            root,
+            x,
+            y,
+            XTEST_DEFAULT_DEVICE,
+        );
+        match request {
+            Ok(cookie) => {
+                let sequence = cookie.sequence_number();
+                // Keep this checked request registered until the batch barrier below.
+                // VoidCookie contains only a borrowed connection and its sequence.
+                std::mem::forget(cookie);
+                self.pending.push(PendingRequest {
+                    sequence: Ok(sequence),
+                    edge,
+                    event: self.pending_event,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                self.pending.push(PendingRequest {
+                    sequence: Err(error.to_string()),
+                    edge,
+                    event: self.pending_event,
+                });
+                Err(error.into())
+            }
+        }
+    }
+
+    fn confirm_batch(&mut self) -> (usize, Option<(usize, String)>) {
+        let synchronized = if self.pending.is_empty() {
+            self.flush()
+        } else {
+            // One reply covers all earlier XTest requests; checks below add no round trips.
+            (|| -> Result<(), X11Error> {
+                self.conn.get_input_focus()?.reply()?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = synchronized {
+            for request in self.pending.drain(..) {
+                if let Ok(sequence) = request.sequence {
+                    self.conn.discard_reply(
+                        sequence,
+                        RequestKind::IsVoid,
+                        DiscardMode::DiscardReplyAndError,
+                    );
+                }
+            }
+            return (0, Some((0, error.to_string())));
+        }
+        let mut applied = 0;
+        let mut failure = None;
+        for request in self.pending.drain(..) {
+            let result = request.sequence.and_then(|sequence| {
+                self.conn
+                    .check_for_error(sequence)
+                    .map_err(|error| error.to_string())
+            });
+            settle_edge(&mut self.ledger, request.edge, result.is_ok());
+            match result {
+                Ok(()) => applied += 1,
+                Err(error) => {
+                    failure.get_or_insert((request.event, error));
+                }
+            }
+        }
+        (applied, failure)
+    }
 }
 
-impl BatchSink for X11Injector {
-    fn submit(&mut self, event: &InputEvent) -> Result<(), X11Error> {
-        self.apply(event)
-    }
-
-    fn flush_batch(&mut self) -> Result<(), X11Error> {
-        self.flush()
-    }
-
-    fn may_be_pressed(&self, button: bool, code: u8) -> bool {
-        if button {
-            self.ledger.pressed.buttons.contains(&code)
-        } else {
-            self.ledger.pressed.keys.contains(&code)
-        }
-    }
-
-    fn release(&mut self, button: bool, code: u8) -> Result<(), X11Error> {
-        if button {
-            self.fake_button(code, KeyState::Up)
-        } else {
-            self.fake_key(code, KeyState::Up)
-        }
+fn settle_edge(ledger: &mut PressedLedger, edge: Option<LedgerEdge>, accepted: bool) {
+    if let Some(edge) = edge.filter(|edge| accepted || edge.is_down()) {
+        edge.note(ledger);
     }
 }
 
@@ -562,196 +582,177 @@ pub(crate) fn clamp_coordinate(value: f64, extent: u16) -> i16 {
 mod tests {
     use super::{clamp_coordinate, take_notches};
 
-    // Fault-injected transport below the production batch/ledger accounting.
-    // It never opens a display or sends native input.
-    #[derive(Default)]
-    struct FaultSink {
-        ledger: super::InjectionLedger,
-        calls: usize,
-        fail_call: Option<usize>,
-        fail_flush: bool,
-    }
-
-    impl FaultSink {
-        fn queue(
-            &mut self,
-            button: bool,
-            code: u8,
-            state: input_model::KeyState,
-        ) -> Result<(), crate::X11Error> {
-            if state.is_down() {
-                if button {
-                    self.ledger.note_button(code, state);
-                } else {
-                    self.ledger.note_key(code, state);
-                }
-            }
-            self.calls += 1;
-            if self.fail_call == Some(self.calls) {
-                return Err(crate::X11Error::Internal("queue failed".into()));
-            }
-            if !state.is_down() {
-                if button {
-                    self.ledger.note_button(code, state);
-                } else {
-                    self.ledger.note_key(code, state);
-                }
-            }
-            Ok(())
-        }
-    }
-
-    impl super::BatchSink for FaultSink {
-        fn submit(&mut self, event: &input_model::InputEvent) -> Result<(), crate::X11Error> {
-            use input_model::{InputEvent, KeyState};
-            match *event {
-                InputEvent::Key { key, state } => {
-                    let code = crate::keymap::hid_key_to_x11_keycode(key).unwrap();
-                    self.queue(false, code, state)
-                }
-                InputEvent::Scroll { v120: 120, h120: 0 } => {
-                    self.queue(true, 4, KeyState::Down)?;
-                    self.queue(true, 4, KeyState::Up)
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        fn flush_batch(&mut self) -> Result<(), crate::X11Error> {
-            self.ledger.finish_flush(!self.fail_flush);
-            if self.fail_flush {
-                Err(crate::X11Error::Internal("flush failed".into()))
-            } else {
-                Ok(())
-            }
-        }
-
-        fn may_be_pressed(&self, button: bool, code: u8) -> bool {
-            if button {
-                self.ledger.pressed.buttons.contains(&code)
-            } else {
-                self.ledger.pressed.keys.contains(&code)
-            }
-        }
-
-        fn release(&mut self, button: bool, code: u8) -> Result<(), crate::X11Error> {
-            self.queue(button, code, input_model::KeyState::Up)
-        }
-    }
-
-    fn edge(state: input_model::KeyState) -> input_model::InputEvent {
-        input_model::InputEvent::Key {
-            key: input_model::HidKey::keyboard(4),
-            state,
-        }
+    fn settle(ledger: &mut super::PressedLedger, edge: super::LedgerEdge, accepted: bool) {
+        super::settle_edge(ledger, Some(edge), accepted);
     }
 
     #[test]
     fn fault_sink_failed_flush_keeps_possible_key_for_release_and_reports_zero() {
+        use super::LedgerEdge;
         use input_model::KeyState::{Down, Up};
-        let mut sink = FaultSink {
-            fail_flush: true,
-            ..Default::default()
-        };
-        let (count, error, _) = super::send_batch(&mut sink, &[edge(Down), edge(Up)]);
-        assert_eq!(count, 0);
-        assert!(error.is_some());
-        assert_eq!(sink.ledger.pressed.keys(), [38]);
-        sink.fail_flush = false;
-        let (count, error) = super::release_pressed(&mut sink);
-        assert_eq!(count, 1);
-        assert!(error.is_none());
-        assert!(sink.ledger.pressed.is_empty());
+        let mut ledger = super::PressedLedger::new();
+        // An unconfirmed flush is not a release. `confirm_batch` reports zero
+        // when the server barrier fails; this case is the ledger half of that.
+        settle(&mut ledger, LedgerEdge::Key(38, Down), false);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), false);
+        assert_eq!(ledger.keys(), [38]);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), true);
+        assert!(ledger.is_empty());
     }
 
     #[test]
     fn fault_sink_edge_order_and_multiple_flushes_preserve_possible_downs() {
+        use super::LedgerEdge;
         use input_model::KeyState::{Down, Up};
-        let mut sink = FaultSink::default();
-        let (count, error, _) = super::send_batch(&mut sink, &[edge(Down), edge(Up)]);
-        assert_eq!(count, 2);
-        assert!(error.is_none());
-        assert!(sink.ledger.pressed.is_empty());
-        super::send_batch(&mut sink, &[edge(Down)]);
-        super::send_batch(&mut sink, &[edge(Up), edge(Down)]);
-        assert_eq!(sink.ledger.pressed.keys(), [38]);
-        super::send_batch(&mut sink, &[edge(Up)]);
-        assert!(sink.ledger.pressed.is_empty());
+        let mut ledger = super::PressedLedger::new();
+        settle(&mut ledger, LedgerEdge::Key(38, Down), true);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), true);
+        assert!(ledger.is_empty());
+        settle(&mut ledger, LedgerEdge::Key(38, Down), true);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), true);
+        settle(&mut ledger, LedgerEdge::Key(38, Down), true);
+        assert_eq!(ledger.keys(), [38]);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), true);
+        assert!(ledger.is_empty());
     }
 
     #[test]
     fn fault_sink_queue_failure_keeps_confirmed_earlier_events() {
+        use super::LedgerEdge;
         use input_model::KeyState::{Down, Up};
-        let mut sink = FaultSink {
-            fail_call: Some(2),
-            ..Default::default()
-        };
-        let (count, error, _) = super::send_batch(&mut sink, &[edge(Down), edge(Up)]);
-        assert_eq!(count, 1);
-        assert!(error.is_some());
-        assert_eq!(sink.ledger.pressed.keys(), [38]);
-        sink.fail_call = None;
-        super::send_batch(&mut sink, &[edge(Up)]);
-        assert!(sink.ledger.pressed.is_empty());
+        let mut ledger = super::PressedLedger::new();
+        settle(&mut ledger, LedgerEdge::Key(38, Down), true);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), false);
+        assert_eq!(ledger.keys(), [38]);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), true);
+        assert!(ledger.is_empty());
     }
 
     #[test]
     fn fault_sink_wheel_failed_up_or_flush_remains_releasable() {
-        use input_model::InputEvent;
-        let wheel = InputEvent::Scroll { h120: 0, v120: 120 };
-        for queue_failure in [true, false] {
-            let mut sink = FaultSink {
-                fail_call: queue_failure.then_some(2),
-                fail_flush: !queue_failure,
-                ..Default::default()
-            };
-            let (count, error, _) = super::send_batch(&mut sink, &[wheel]);
-            assert_eq!(count, 0);
-            assert!(error.is_some());
-            assert_eq!(sink.ledger.pressed.buttons(), [4]);
-            sink.fail_call = None;
-            sink.fail_flush = false;
-            let (count, error) = super::release_pressed(&mut sink);
-            assert_eq!(count, 1);
-            assert!(error.is_none());
-            assert!(sink.ledger.pressed.is_empty());
+        use super::LedgerEdge;
+        use input_model::KeyState::{Down, Up};
+        for down_accepted in [true, false] {
+            let mut ledger = super::PressedLedger::new();
+            settle(&mut ledger, LedgerEdge::Button(4, Down), down_accepted);
+            settle(&mut ledger, LedgerEdge::Button(4, Up), false);
+            assert_eq!(ledger.buttons(), [4]);
+            settle(&mut ledger, LedgerEdge::Button(4, Up), true);
+            assert!(ledger.is_empty());
         }
     }
 
     #[test]
     fn fault_sink_ambiguous_down_and_partial_recovery_remain_retryable() {
-        use input_model::KeyState::Down;
-        let mut sink = FaultSink {
-            fail_call: Some(1),
-            ..Default::default()
+        use super::LedgerEdge;
+        use input_model::KeyState::{Down, Up};
+        let mut ledger = super::PressedLedger::new();
+        settle(&mut ledger, LedgerEdge::Key(38, Down), false);
+        assert_eq!(ledger.keys(), [38]);
+        settle(&mut ledger, LedgerEdge::Key(39, Down), true);
+        assert_eq!(ledger.keys(), [38, 39]);
+        // The first Up is not accepted; the second is. The first key stays retryable.
+        settle(&mut ledger, LedgerEdge::Key(38, Up), false);
+        settle(&mut ledger, LedgerEdge::Key(39, Up), true);
+        assert_eq!(ledger.keys(), [38]);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), false);
+        assert_eq!(ledger.keys(), [38]);
+        settle(&mut ledger, LedgerEdge::Key(38, Up), true);
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn uncertain_ups_and_later_failed_downs_keep_the_release_ledger() {
+        use super::{settle_edge, LedgerEdge, PressedLedger};
+        use input_model::KeyState::{Down, Up};
+        let mut ledger = PressedLedger::new();
+        for edge in [LedgerEdge::Key(38, Down), LedgerEdge::Button(1, Down)] {
+            settle_edge(&mut ledger, Some(edge), false);
+        }
+        settle_edge(&mut ledger, Some(LedgerEdge::Key(38, Up)), false);
+        settle_edge(&mut ledger, Some(LedgerEdge::Button(1, Up)), false);
+        assert_eq!(ledger.keys(), [38]);
+        assert_eq!(ledger.buttons(), [1]);
+        settle_edge(&mut ledger, Some(LedgerEdge::Key(38, Up)), true);
+        settle_edge(&mut ledger, Some(LedgerEdge::Key(38, Down)), false);
+        assert_eq!(ledger.keys(), [38]);
+        settle_edge(&mut ledger, Some(LedgerEdge::Key(38, Up)), true);
+        assert!(ledger.keys().is_empty());
+        assert_eq!(ledger.buttons(), [1]);
+    }
+
+    #[test]
+    fn checked_xtest_failure_retires_only_proven_releases() {
+        let Some(_native) = crate::capture::isolated_native_test() else {
+            return;
         };
-        let (count, error, _) = super::send_batch(&mut sink, &[edge(Down)]);
-        assert_eq!(count, 0);
-        assert!(error.is_some());
-        assert_eq!(sink.ledger.pressed.keys(), [38]);
-        sink.fail_call = None;
-        sink.queue(false, 39, Down).unwrap();
-        super::BatchSink::flush_batch(&mut sink).unwrap();
+        use input_model::KeyState::{Down, Up};
+        let mut injector = super::X11Injector::new().unwrap();
+        injector.ledger.note_key(38, Down);
+        injector.ledger.note_key(39, Down);
+        injector.fake_key(38, Up).unwrap();
+        injector.pending_event = 1;
+        injector
+            .queue_input(
+                u8::MAX,
+                39,
+                x11rb::NONE,
+                0,
+                0,
+                Some(super::LedgerEdge::Key(39, Up)),
+            )
+            .unwrap();
+        let (applied, error) = injector.confirm_batch();
+        assert_eq!(applied, 1);
+        assert_eq!(error.unwrap().0, 1);
+        assert_eq!(injector.pressed_keys(), [39]);
+        assert!(injector.inject(&[]).os_error.is_none());
+        assert_eq!(injector.pressed_keys(), [39]);
+        let released = injector.release_all();
+        assert_eq!(released.applied_count, 1);
+        assert!(released.os_error.is_none());
+        assert!(injector.is_empty());
+    }
 
-        // The first Up fails, but the second is sent and flushed. The count is
-        // confirmed sends, not a prefix; the first key must remain retryable.
-        sink.fail_call = Some(sink.calls + 1);
-        let (count, error) = super::release_pressed(&mut sink);
-        assert_eq!(count, 1);
-        assert!(error.is_some());
-        assert_eq!(sink.ledger.pressed.keys(), [38]);
-
-        sink.fail_call = None;
-        sink.fail_flush = true;
-        let (count, error) = super::release_pressed(&mut sink);
-        assert_eq!(count, 0);
-        assert!(error.is_some());
-        assert_eq!(sink.ledger.pressed.keys(), [38]);
-        sink.fail_flush = false;
-        let (count, error) = super::release_pressed(&mut sink);
-        assert_eq!(count, 1);
-        assert!(error.is_none());
-        assert!(sink.ledger.pressed.is_empty());
+    #[test]
+    fn lost_connection_cannot_turn_queued_ups_into_empty_release_success() {
+        let Some(_native) = crate::capture::isolated_native_test() else {
+            return;
+        };
+        use input_model::KeyState::{Down, Up};
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+        let mut injector = super::X11Injector::new().unwrap();
+        let window = injector.conn.generate_id().unwrap();
+        injector
+            .conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                injector.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        injector.ledger.note_key(38, Down);
+        injector.fake_key(38, Up).unwrap();
+        let (killer, _) = x11rb::connect(None).unwrap();
+        killer.kill_client(window).unwrap().check().unwrap();
+        let (_, failure) = injector.confirm_batch();
+        assert!(failure.is_some());
+        assert_eq!(injector.pressed_keys(), [38]);
+        let released = injector.release_all();
+        assert!(released.os_error.is_some());
+        assert_eq!(released.applied_count, 0);
+        assert_eq!(injector.pressed_keys(), [38]);
     }
 
     #[test]
@@ -796,9 +797,11 @@ mod tests {
             root_width: 320,
             root_height: 200,
             xtest_version: (2, 2),
-            ledger: super::InjectionLedger::default(),
+            ledger: super::PressedLedger::new(),
             scroll_remainder_h: 0,
             scroll_remainder_v: 0,
+            pending: Vec::new(),
+            pending_event: 0,
         };
         for (width, height) in [(800, 600), (240, 160)] {
             injector

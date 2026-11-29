@@ -10,11 +10,10 @@
 //!
 //! # The clock
 //!
-//! `focus_router` is sans-IO and every deadline it returns is on the caller's
-//! millisecond scale, so the loop keeps one monotonic origin ([`std::time::Instant`])
-//! and passes `elapsed().as_millis()` as `now_ms` everywhere. Timers are armed from
-//! the same scale, which is what makes `ArmDeadline` and the lease watchdog line up
-//! with the agent's own monotonic clock.
+//! `focus_router` returns deadlines on this loop's monotonic millisecond scale.
+//! [`ipc::clock::SystemClock`] also captures a fixed same-host monotonic origin;
+//! IPC carries the resulting absolute deadlines, never a duration restarted by
+//! the agent after queueing or delivery.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -35,6 +34,8 @@ use crate::persistence::{Completion, CompletionError};
 use crate::routing::{self, AgentSignal, Effect};
 use ipc::clock::{Clock, SuspendDetector, SystemClock};
 
+#[cfg(feature = "audio")]
+mod audio;
 mod clipboard_follow;
 mod discovery;
 /// The GUI's half of the session: `GuiFrame` requests and the events pushed to the window.
@@ -529,13 +530,22 @@ fn freeze_capture_run(
 #[path = "session/input_pipeline_tests.rs"]
 mod input_pipeline_tests;
 
-/// Parent input link, text/image support, remote address, and authenticated process epoch.
-type ClipboardLink = ([u8; 16], bool, bool, std::net::IpAddr, Option<[u8; 16]>);
+/// Parent input link/version, text/image support, remote address, and process epoch.
+type ClipboardLink = (
+    [u8; 16],
+    (u32, u32),
+    bool,
+    bool,
+    std::net::IpAddr,
+    Option<[u8; 16]>,
+);
 
 /// Everything one `bifrost-core` process owns while it runs.
 pub struct Session {
     router: crate::ids::Router,
     manager: Arc<LinkManager>,
+    #[cfg(feature = "audio")]
+    audio: Option<audio::Coordinator>,
     link_events: mpsc::Receiver<LinkEvent>,
     agent: Supervisor,
     ctl: ctl::Server,
@@ -599,6 +609,8 @@ pub struct Session {
     next_layout_nonce: u64,
     /// Negotiated identities of currently established peer connections.
     layout_connections: HashMap<NodeId, [u8; 16]>,
+    /// Manager-local generations guarding link-loss cleanup against stale reports.
+    link_generations: HashMap<NodeId, [u8; 16]>,
     /// Set by `quit` on the control channel.
     stopping: bool,
     /// Startup policy is evaluated once, after the first authoritative agent capabilities.
@@ -817,6 +829,8 @@ impl Session {
         let mut session = Session {
             router,
             manager,
+            #[cfg(feature = "audio")]
+            audio: None,
             link_events,
             agent,
             ctl,
@@ -852,6 +866,7 @@ impl Session {
             pending_removing: None,
             next_layout_nonce: 0,
             layout_connections: HashMap::new(),
+            link_generations: HashMap::new(),
             stopping: false,
             startup_policy_applied: false,
             updates: update::Updates::default(),
@@ -922,6 +937,29 @@ impl Session {
         };
         session.rebuild_topology();
         session
+    }
+
+    /// Installs the independent audio actor without adding native work to the input loop.
+    pub fn set_audio_source(&mut self, config: config::AudioConfig, test_dry: bool) {
+        #[cfg(feature = "audio")]
+        {
+            self.audio = Some(audio::Coordinator::spawn(
+                config,
+                self.node_id,
+                Arc::clone(&self.manager),
+                self.paths.clone(),
+                self.listen,
+                test_dry,
+                self.gui_events.clone(),
+            ));
+            if let Some(audio) = &self.audio {
+                audio.trusted(&self.trust);
+                audio.hotkeys(&self.hotkeys);
+                audio.focus(committed_audio_focus(&self.router, self.node_id));
+            }
+        }
+        #[cfg(not(feature = "audio"))]
+        let _ = (config, test_dry);
     }
 
     /// What the coordinator runs on every edit before applying it: the document must parse and
@@ -1243,6 +1281,20 @@ impl Session {
 
     /// Runs until `quit`, a signal, or a fatal link error.
     pub async fn run(&mut self) -> anyhow::Result<()> {
+        // Keep the large input-loop poll frame outside this shutdown wrapper's stack frame.
+        let result = Box::pin(self.run_inner()).await;
+        #[cfg(feature = "audio")]
+        if let Some(mut audio) = self.audio.take() {
+            audio.shutdown().await;
+        }
+        result
+    }
+
+    async fn run_inner(&mut self) -> anyhow::Result<()> {
+        #[cfg(feature = "audio")]
+        if self.audio.is_some() {
+            self.publish_local_hello().await;
+        }
         tracing::info!(
             node = crate::command::node_id_hex(&self.node_id).as_str(),
             owner = self.router.is_owner(),
@@ -1273,12 +1325,25 @@ impl Session {
             // The clipboard runtime owns the sender of `clipboard_events`; with the clipboard
             // off there is no runtime, and the arm must not fire on a closed channel.
             let clipboard_enabled = self.clipboard.is_some();
+            #[cfg(feature = "audio")]
+            let audio_enabled = self.audio.is_some();
+            #[cfg(not(feature = "audio"))]
+            let audio_enabled = false;
+            #[cfg(feature = "audio")]
+            let audio = &mut self.audio;
             let mut gui_request = None;
             let step = {
                 tokio::select! {
                     event = self.link_events.recv() => Step::Link(event),
                     frame = self.agent.recv(), if attached => Step::Agent(frame),
                     event = self.clipboard_events.recv(), if clipboard_enabled => Step::Clipboard(event),
+                    changed = async {
+                        #[cfg(feature = "audio")]
+                        if let Some(audio) = audio {
+                            return audio.changed().await.is_ok();
+                        }
+                        std::future::pending::<bool>().await
+                    }, if audio_enabled => Step::Audio(changed),
                     client = self.ctl.accept() => Step::Control(client),
                     client = self.gui.accept() => Step::GuiClient(client),
                     request = self.gui_requests.recv() => {
@@ -1355,6 +1420,21 @@ impl Session {
                     // clipboard feature would silently stop, so say so.
                     tracing::warn!("the clipboard channel stopped");
                 }
+                Step::Audio(changed) => {
+                    #[cfg(feature = "audio")]
+                    {
+                        if !changed {
+                            self.audio = None;
+                        }
+                        if self.audio.is_none() {
+                            merge_audio_capabilities(&mut self.local_hello.capabilities, &[]);
+                        }
+                        self.publish_local_hello().await;
+                    }
+                    #[cfg(not(feature = "audio"))]
+                    let _ = changed;
+                }
+
                 Step::Tick => {
                     self.arm_observation().await;
                     self.clipboard_on_focus().await;
@@ -1406,6 +1486,10 @@ impl Session {
     /// session teardown after this await. Restarters must wait for process/listener exit.
     pub(crate) async fn shutdown_agent(&mut self) {
         self.stopping = true;
+        #[cfg(feature = "audio")]
+        if let Some(mut audio) = self.audio.take() {
+            audio.shutdown().await;
+        }
         self.agent.shutdown().await;
         self.stop_update_worker();
     }
@@ -1504,6 +1588,14 @@ impl Session {
 
     /// Feeds the FSM and performs what it decided.
     async fn feed(&mut self, input: fr::Input) {
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &self.audio {
+            match &input {
+                fr::Input::Local(fr::LocalInput::SuspendOrLock) => audio.locked(true),
+                fr::Input::Local(fr::LocalInput::Resume) => audio.locked(false),
+                _ => {}
+            }
+        }
         let now = self.now_ms();
         let previous_source = self.remote_input_lease();
         let preparing_peer =
@@ -1553,6 +1645,10 @@ impl Session {
         }
         // Boxed: `apply` reaches `feed` again through the agent-loss path.
         Box::pin(self.apply(outputs)).await;
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &self.audio {
+            audio.focus(committed_audio_focus(&self.router, self.node_id));
+        }
     }
 
     fn transition_disabled_reason(&self) -> String {
@@ -1573,7 +1669,7 @@ impl Session {
     ///
     /// This ownership check is the boundary that makes the flag inert on receivers.
     fn agent_frame(&self, command: &fr::AgentCommand) -> protocol::ipc::agent_frame::Msg {
-        let mut frame = routing::agent_command(command);
+        let mut frame = routing::agent_command(command, self.clock.host_origin_us());
         if let Msg::BeginCapture(begin) = &mut frame {
             begin.dev_capture_injected = source_owner_may_capture_injected(
                 self.dev_capture_injected,
@@ -1671,20 +1767,10 @@ impl Session {
                 },
                 Effect::Arm { timer, deadline_ms } => {
                     self.timers.arm(timer, deadline_ms);
-                    // Rule 4: the agent enforces the receiver's lease deadline on its own
-                    // clock, and its `ArmDeadline` from `EnterCommit` is a one-shot. Every
-                    // re-arm here — each valid `LeaseRenew` moves it — has to travel, or
-                    // the agent's deadline fires `lease_ttl_ms` after the commit while
-                    // renewals keep arriving.
-                    let rearm = routing::deadline_rearm_ms(timer, deadline_ms, self.now_ms())
-                        .and_then(|remaining_ms| {
-                            self.router
-                                .lease()
-                                .receiver()
-                                .map(|lease| (lease.lease_id, remaining_ms))
-                        });
-                    if let Some((lease_id, remaining_ms)) = rearm {
-                        self.send_agent_deadline(lease_id, remaining_ms).await;
+                    if timer == fr::Timer::ReceiverLeaseDeadline {
+                        if let Some(lease) = self.router.lease().receiver() {
+                            self.send_agent_deadline(lease.lease_id, deadline_ms).await;
+                        }
                     }
                 }
                 Effect::Cancel { timer } => {
@@ -1748,13 +1834,11 @@ impl Session {
 
     /// Arms (or re-arms) the agent's own lease deadline.
     ///
-    /// Rule 4 puts the deadline on the agent's monotonic clock and bounds the frame at
-    /// `1..=1000` ms; the core owns the deadline itself, so this is the translation step of
-    /// the IPC mapping table, not a second source of truth.
-    async fn send_agent_deadline(&mut self, lease_id: fr::LeaseId, remaining_ms: u32) {
+    /// Forward the receiver's original absolute FSM deadline on the fixed host epoch.
+    async fn send_agent_deadline(&mut self, lease_id: fr::LeaseId, deadline_ms: u64) {
         let frame = Msg::ArmDeadline(protocol::ipc::ArmDeadline {
             lease_id: lease_id.to_vec(),
-            remaining_ms,
+            deadline_us: routing::host_deadline_us(deadline_ms, self.clock.host_origin_us()),
         });
         if let Err(error) = self.agent.send(frame).await {
             tracing::warn!(%error, "cannot reach the agent");
@@ -2812,7 +2896,8 @@ impl Session {
                 tracing::info!(ownership = state.as_str(), "ownership")
             }
             fr::Notice::SwitchRefused { trigger, reason } => {
-                tracing::warn!(?trigger, ?reason, "switch refused")
+                self.refusal = Some(reason.as_str().to_owned());
+                tracing::warn!(?trigger, reason = reason.as_str(), "switch refused")
             }
             fr::Notice::Rejected { peer, code } => {
                 if self.transition_retry.reasons().any(|(failed_peer, _)| {
@@ -2853,13 +2938,27 @@ impl Session {
             }
             LinkEvent::Up {
                 peer,
+                generation,
                 hello,
                 connection_id,
+                version,
                 remote,
             } => {
+                #[cfg(feature = "audio")]
+                if let Some(audio) = &self.audio {
+                    audio.link_up(
+                        peer,
+                        generation,
+                        connection_id,
+                        &hello,
+                        remote,
+                        self.trust.is_trusted(&peer),
+                    );
+                }
                 if !self.trust.is_trusted(&peer) {
                     return;
                 }
+                self.link_generations.insert(peer, generation);
                 self.peer_rejected_since.remove(&peer);
                 self.updates
                     .peers
@@ -2893,7 +2992,11 @@ impl Session {
                 // closes the channel (ADR-008, «Clipboard канал»).
                 self.on_clipboard_link_up(
                     peer,
-                    connection_id,
+                    protocol::hello::Negotiated {
+                        connection_id,
+                        major: version.0,
+                        minor: version.1,
+                    },
                     hello.text_clipboard,
                     hello.image_clipboard,
                     remote,
@@ -2993,6 +3096,28 @@ impl Session {
                     return;
                 }
                 match message {
+                    transport::convert::Inbound::Audio {
+                        message,
+                        connection_id,
+                    } => {
+                        #[cfg(feature = "audio")]
+                        if let Some(audio) = &self.audio {
+                            audio.receive(peer, connection_id, message);
+                        }
+                        #[cfg(not(feature = "audio"))]
+                        let _ = (message, connection_id);
+                    }
+                    transport::convert::Inbound::AudioRejected {
+                        violation,
+                        connection_id,
+                    } => {
+                        #[cfg(feature = "audio")]
+                        if let Some(audio) = &self.audio {
+                            audio.rejected(peer, connection_id, violation);
+                        }
+                        #[cfg(not(feature = "audio"))]
+                        let _ = (violation, connection_id);
+                    }
                     transport::convert::Inbound::Unpaired(notice) => {
                         self.receive_unpaired(peer, notice).await;
                     }
@@ -3045,6 +3170,10 @@ impl Session {
                         self.on_layout(peer, message).await;
                     }
                     transport::convert::Inbound::CapabilitiesChanged(capabilities) => {
+                        #[cfg(feature = "audio")]
+                        if let Some(audio) = &self.audio {
+                            audio.capabilities_changed(peer, &capabilities);
+                        }
                         self.router.set_peer_capabilities(
                             peer,
                             transport::convert::capabilities_from_wire(&capabilities),
@@ -3061,6 +3190,7 @@ impl Session {
                         tracing::info!(peer = %peer, text_clipboard, image_clipboard, "peer capabilities updated");
                         if let Some(&(
                             connection_id,
+                            version,
                             previous_text,
                             previous_image,
                             remote_ip,
@@ -3073,6 +3203,7 @@ impl Session {
                                     peer,
                                     (
                                         connection_id,
+                                        version,
                                         text_clipboard,
                                         image_clipboard,
                                         remote_ip,
@@ -3089,6 +3220,7 @@ impl Session {
                                                     .on_link_up(
                                                         peer,
                                                         connection_id,
+                                                        version,
                                                         text_clipboard,
                                                         remote_ip,
                                                     )
@@ -3136,7 +3268,23 @@ impl Session {
                         .or_insert_with(Instant::now);
                 }
             }
-            LinkEvent::Down { peer, reason } => {
+            LinkEvent::Down {
+                peer,
+                generation,
+                reason,
+            } => {
+                if self
+                    .link_generations
+                    .get(&peer)
+                    .is_some_and(|active| *active != generation)
+                {
+                    return;
+                }
+                #[cfg(feature = "audio")]
+                if let Some(audio) = &self.audio {
+                    audio.link_down(peer, generation);
+                }
+                self.link_generations.remove(&peer);
                 self.layout_connections.remove(&peer);
                 self.clipboard_links.remove(&peer);
                 self.clipboard_follow.peers.remove(&peer);
@@ -3200,6 +3348,17 @@ impl Session {
         self.local_hello
             .capabilities
             .push(protocol::wire::Capability::RemoteUpdate as i32);
+        self.publish_local_hello().await;
+    }
+
+    async fn publish_local_hello(&mut self) {
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &mut self.audio {
+            audio
+                .publish_capabilities(&self.manager, &mut self.local_hello)
+                .await;
+            return;
+        }
         self.manager
             .update_local_hello(self.local_hello.clone())
             .await;
@@ -3209,16 +3368,19 @@ impl Session {
     async fn on_clipboard_link_up(
         &mut self,
         peer: NodeId,
-        connection_id: [u8; 16],
+        parent: protocol::hello::Negotiated,
         text_clipboard: bool,
         image_clipboard: bool,
         remote: std::net::SocketAddr,
         epoch: Option<[u8; 16]>,
     ) {
+        let connection_id = parent.connection_id;
+        let version = (parent.major, parent.minor);
         self.clipboard_links.insert(
             peer,
             (
                 connection_id,
+                version,
                 text_clipboard,
                 image_clipboard,
                 remote.ip(),
@@ -3229,7 +3391,7 @@ impl Session {
             Some(clipboard) => {
                 clipboard.set_peer_session(peer, connection_id, epoch);
                 let mut out = clipboard
-                    .on_link_up(peer, connection_id, text_clipboard, remote.ip())
+                    .on_link_up(peer, connection_id, version, text_clipboard, remote.ip())
                     .await;
                 out.extend(
                     clipboard
@@ -3308,7 +3470,7 @@ impl Session {
                 _,
                 crate::clipboard::Inbound::Sent {
                     peer,
-                    history: Some((text, payload)),
+                    history: Some(text),
                     sha256,
                     secret,
                     ..
@@ -3318,7 +3480,6 @@ impl Session {
                     peer,
                     direction: protocol::ipc::ClipboardHistoryDirection::Sent,
                     text,
-                    payload,
                     sha256,
                     secret,
                 }]
@@ -3467,7 +3628,6 @@ impl Session {
                     peer,
                     direction,
                     text,
-                    payload,
                     sha256,
                     secret,
                 } => {
@@ -3481,7 +3641,7 @@ impl Session {
                                 .unwrap_or_else(|| peer.to_string())
                         };
                         self.clipboard_history
-                            .record_prepared(direction, name, text, payload, sha256, false);
+                            .record_prepared(direction, name, text, sha256, false);
                         self.publish(protocol::ipc::gui_frame::Msg::ClipboardHistory(
                             self.clipboard_history.entries(),
                         ));
@@ -3546,6 +3706,10 @@ impl Session {
             }
             _ => {}
         }
+        if matches!(&message, Msg::Emergency(_)) {
+            // The agent already returned input autonomously; audio cancellation never waits here.
+            self.release_source_local_sound();
+        }
         // The observation rides on the agent's capture, and these frames are the agent
         // saying that capture is gone: the emergency combination and a receiver takeover
         // release everything before reporting, and a capture failure or overflow ends it.
@@ -3559,7 +3723,7 @@ impl Session {
             self.disarm_observation();
             if matches!(&message, Msg::Emergency(_) | Msg::LocalInput(_))
                 || matches!(&message, Msg::Error(error) if matches!(error.code.as_str(),
-                    "CAPTURE_FAILED" | "QUEUE_OVERFLOW" | "INJECTION_FAILED" | "AGENT_LOST"))
+                    "CAPTURE_FAILED" | "QUEUE_OVERFLOW" | "PORTAL_SESSION_LOST" | "INJECTION_FAILED" | "AGENT_LOST"))
             {
                 self.discard_clipboard_input();
             }
@@ -3620,6 +3784,12 @@ impl Session {
         match routing::agent_signal(&message, &mut self.context) {
             AgentSignal::Fsm(event) => {
                 if accept_agent_ready(&event, &mut self.refusal, &mut self.agent_degraded_reason) {
+                    self.feed(fr::Input::Agent(fr::AgentEvent::PressedState {
+                        keys: Vec::new(),
+                        buttons: Vec::new(),
+                        known: false,
+                    }))
+                    .await;
                     self.agent.mark_ready();
                     if !self.startup_policy_applied {
                         self.startup_policy_applied = true;
@@ -3741,9 +3911,7 @@ impl Session {
                 self.agent_displays_known = true;
                 self.local_hello.displays_revision = revision;
                 self.local_hello.displays = displays.clone();
-                self.manager
-                    .update_local_hello(self.local_hello.clone())
-                    .await;
+                self.publish_local_hello().await;
                 self.rebuild_topology();
                 let message =
                     transport::convert::LayoutMessage::DisplaysChanged { revision, displays };
@@ -4038,7 +4206,7 @@ impl Session {
             // An observation has no lease; `agent_command` sends an empty `lease_id` for
             // it, so its `CaptureReady` answer is ignored by the FSM.
             lease_id: [0u8; 16],
-            self_timeout_ms: 0,
+            self_deadline_ms: 0,
         };
         let frame = self.agent_frame(&command);
         match self.agent.send(frame).await {
@@ -4413,8 +4581,9 @@ impl Session {
         if self.agent_restart_circuit.is_open() {
             return;
         }
-        let keys: Vec<input_model::HidKey> = self.router.pressed().keys().collect();
-        let buttons: Vec<input_model::MouseButton> = self.router.pressed().buttons().collect();
+        let keys: Vec<input_model::HidKey> = self.context.recovery().keys.iter().copied().collect();
+        let buttons: Vec<input_model::MouseButton> =
+            self.context.recovery().buttons.iter().copied().collect();
         tracing::info!(
             keys = keys.len(),
             buttons = buttons.len(),
@@ -4422,6 +4591,7 @@ impl Session {
         );
         match self.agent.restart_recovery(&keys, &buttons).await {
             Ok(_) => {
+                self.context.recovery_complete();
                 self.agent_lost_reported = false;
             }
             Err(error) => {
@@ -4445,6 +4615,7 @@ impl Session {
         tracing::error!(reason, "agent restart circuit breaker opened");
     }
     async fn retry_agent(&mut self) -> protocol::ipc::OpResult {
+        self.on_agent_lost().await;
         self.agent_restart_circuit.close();
         self.agent_restart_backoff = RESTART_BACKOFF;
         self.agent_restart_due = None;
@@ -4453,10 +4624,12 @@ impl Session {
         self.agent_degraded_reason.clear();
         self.refusal = None;
         self.portal_state.clear();
-        let keys: Vec<input_model::HidKey> = self.router.pressed().keys().collect();
-        let buttons: Vec<input_model::MouseButton> = self.router.pressed().buttons().collect();
+        let keys: Vec<input_model::HidKey> = self.context.recovery().keys.iter().copied().collect();
+        let buttons: Vec<input_model::MouseButton> =
+            self.context.recovery().buttons.iter().copied().collect();
         match self.agent.restart_recovery(&keys, &buttons).await {
             Ok(_) => {
+                self.context.recovery_complete();
                 self.agent_lost_reported = false;
                 protocol::ipc::OpResult {
                     ok: true,
@@ -4636,6 +4809,16 @@ impl Session {
                 Some(prompt) => prompt_response(prompt).into(),
                 None => Handled::Deferred(prompt_of(self.pairing.wait_for_prompt())),
             },
+            ctl::Request::PairState(attempt) => match crate::command::hex16_decode(&attempt) {
+                Some(id) if self.pairing.is_pending(&id, self.now_ms()) => {
+                    ctl::Response::Status("pending".to_owned()).into()
+                }
+                _ => ctl::Response::Error {
+                    code: "PAIRING_CANCELLED".to_owned(),
+                    detail: "this SAS prompt is no longer active".to_owned(),
+                }
+                .into(),
+            },
             ctl::Request::PairAnswer { attempt, approve } => {
                 match crate::command::hex16_decode(&attempt) {
                     Some(attempt) => match self.pairing.answer(&attempt, approve) {
@@ -4706,8 +4889,7 @@ impl Session {
                 .into()
             }
             ctl::Request::PairWith(address) => {
-                let wait = self.pairing.dial_started();
-                self.spawn_pair_dial(address);
+                let wait = self.spawn_pair_dial(address);
                 Handled::Deferred(verdict_of(wait))
             }
             ctl::Request::LayoutDiscard => {
@@ -4790,7 +4972,7 @@ impl Session {
         }
         let refusal = outputs.iter().find_map(|output| match output {
             fr::Output::Notice(fr::Notice::SwitchRefused { reason, .. }) => {
-                Some(format!("{reason:?}"))
+                Some(reason.as_str().to_owned())
             }
             _ => None,
         });
@@ -4817,8 +4999,16 @@ impl Session {
     ///
     /// Repetition is therefore safe: `--to local` while Local, or `--to <peer>` while already
     /// Remote to that peer, leave the lease alone instead of toggling it back.
+    fn release_source_local_sound(&self) {
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &self.audio {
+            audio.release_source_local_sound();
+        }
+    }
+
     async fn switch_direction(&mut self, peer: Option<&PeerRef>) -> ctl::Response {
         let Some(peer) = peer else {
+            self.release_source_local_sound();
             self.pending_target = None;
             let input = match self.router.lease() {
                 fr::LeaseSlot::Idle => None,
@@ -5181,6 +5371,160 @@ struct PendingResolution {
     reply: oneshot::Sender<Completion>,
 }
 
+/// Read only settled router state: a third member's Local is not global focus.
+#[cfg(feature = "audio")]
+fn committed_audio_focus<I: fr::Identifiers>(
+    router: &fr::FocusRouter<I>,
+    local: NodeId,
+) -> audio::CommittedFocus {
+    let owner = matches!(
+        router.ownership().state(),
+        fr::OwnershipState::Owner | fr::OwnershipState::Follower
+    )
+    .then(|| router.owner().copied())
+    .flatten()
+    .filter(|_| router.serial() > 0)
+    .map(|owner| (owner, router.serial()));
+    let target = committed_audio_target(local, owner.map(|p| p.0), router.focus(), router.lease());
+    audio::CommittedFocus {
+        owner,
+        active: target.map(|p| p.0),
+        lease: target.and_then(|p| p.1),
+        committed: target.is_some(),
+    }
+}
+
+#[cfg(feature = "audio")]
+fn committed_audio_target(
+    local: NodeId,
+    owner: Option<NodeId>,
+    focus: fr::FocusState,
+    lease: &fr::LeaseSlot,
+) -> Option<(NodeId, Option<fr::LeaseId>)> {
+    match (focus, lease) {
+        (fr::FocusState::Local, fr::LeaseSlot::Idle) if owner == Some(local) => Some((local, None)),
+        (fr::FocusState::Remote, fr::LeaseSlot::Source(lease))
+            if owner == Some(local) && lease.state == fr::SourceState::Remote =>
+        {
+            Some((lease.peer, Some(lease.lease_id)))
+        }
+        (fr::FocusState::Remote, fr::LeaseSlot::Receiver(lease))
+            if owner == Some(lease.source) && lease.state == fr::ReceiverState::Active =>
+        {
+            Some((local, Some(lease.lease_id)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(all(test, feature = "audio"))]
+mod audio_focus_extraction_tests {
+    use super::*;
+
+    #[test]
+    fn idle_owner_is_primary_but_third_member_local_is_not() {
+        let local = NodeId::new([1; 32]);
+        let other = NodeId::new([2; 32]);
+        for owner in [local, other] {
+            let router = fr::FocusRouter::new(
+                local,
+                fr::Timing::default(),
+                fr::SequentialIds::default(),
+                fr::Capabilities::default(),
+            )
+            .with_persisted_ownership(3, Some((3, owner)));
+            let focus = committed_audio_focus(&router, local);
+            assert_eq!(focus.owner, Some((owner, 3)));
+            assert_eq!(focus.active, (owner == local).then_some(local));
+            assert_eq!(focus.committed, owner == local);
+            assert_eq!(focus.lease, None);
+        }
+    }
+
+    #[test]
+    fn only_committed_remote_source_state_selects_the_receiver() {
+        let local = NodeId::new([1; 32]);
+        let peer = NodeId::new([2; 32]);
+        let mut source = fr::SourceLease::new(
+            [7; 16],
+            peer,
+            1,
+            geometry::Position::new("d".to_owned(), 0.0, 0.0),
+            0,
+        );
+        for state in [
+            fr::SourceState::Preparing,
+            fr::SourceState::Remote,
+            fr::SourceState::Releasing,
+            fr::SourceState::Done,
+        ] {
+            source.state = state;
+            let lease = fr::LeaseSlot::Source(Box::new(source.clone()));
+            let target = committed_audio_target(local, Some(local), lease.focus(), &lease);
+            assert_eq!(
+                target,
+                (state == fr::SourceState::Remote).then_some((peer, Some([7; 16])))
+            );
+            assert_eq!(
+                committed_audio_target(local, Some(local), fr::FocusState::Blocked, &lease),
+                None
+            );
+            assert_eq!(
+                committed_audio_target(local, Some(peer), lease.focus(), &lease),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn receiver_observation_requires_active_and_the_accepted_owner() {
+        let local = NodeId::new([1; 32]);
+        let owner = NodeId::new([2; 32]);
+        let mut receiver = fr::ReceiverLease::new([8; 16], owner, 1, 0);
+        for state in [
+            fr::ReceiverState::Prepared,
+            fr::ReceiverState::Active,
+            fr::ReceiverState::Releasing,
+            fr::ReceiverState::Expired,
+        ] {
+            receiver.state = state;
+            let lease = fr::LeaseSlot::Receiver(Box::new(receiver.clone()));
+            assert_eq!(
+                committed_audio_target(local, Some(owner), lease.focus(), &lease),
+                (state == fr::ReceiverState::Active).then_some((local, Some([8; 16])))
+            );
+            assert_eq!(
+                committed_audio_target(local, Some(local), lease.focus(), &lease),
+                None
+            );
+        }
+    }
+}
+
+#[cfg(any(feature = "audio", test))]
+fn merge_audio_capabilities(current: &mut Vec<i32>, audio: &[i32]) {
+    current.retain(|bit| !matches!(bit, 16 | 17 | 18 | 19 | 20 | 23 | 24 | 25 | 26));
+    for &bit in audio {
+        if matches!(bit, 16 | 17 | 18 | 19 | 20 | 23 | 24 | 25 | 26) && !current.contains(&bit) {
+            current.push(bit);
+        }
+    }
+}
+
+#[cfg(test)]
+mod audio_capability_tests {
+    use super::merge_audio_capabilities;
+
+    #[test]
+    fn audio_publication_preserves_other_capabilities() {
+        let mut current = vec![1, 7, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26];
+        merge_audio_capabilities(&mut current, &[16, 18, 19, 20, 23, 24, 25, 26, 20, 99]);
+        assert_eq!(current, vec![1, 7, 21, 16, 18, 19, 20, 23, 24, 25, 26]);
+        merge_audio_capabilities(&mut current, &[]);
+        assert_eq!(current, vec![1, 7, 21]);
+    }
+}
+
 /// What one turn of the loop produced.
 enum Step {
     Link(Option<LinkEvent>),
@@ -5195,6 +5539,7 @@ enum Step {
     /// One event from the clipboard runtime: a bound channel, a message, or a lost channel.
     Clipboard(Option<crate::clipboard::Inbound>),
     PendingResolution(Option<PendingResolution>),
+    Audio(bool),
     Tick,
 }
 
@@ -6137,6 +6482,14 @@ mod game_guard_tests {
         .with_persisted_ownership(1, Some((1, node)));
         router.handle(
             0,
+            fr::Input::Agent(fr::AgentEvent::PressedState {
+                keys: vec![],
+                buttons: vec![],
+                known: true,
+            }),
+        );
+        router.handle(
+            0,
             fr::Input::Hello {
                 peer,
                 hello: fr::PeerHello {
@@ -6175,6 +6528,282 @@ mod game_guard_tests {
         router.handle(2, fr::Input::Local(fr::LocalInput::Emergency));
         assert_eq!(router.focus(), fr::FocusState::Local);
         assert!(matches!(router.lease(), fr::LeaseSlot::Idle));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod link_generation_tests {
+    use super::*;
+
+    fn session_fixture() -> (Session, NodeId, std::net::SocketAddr, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "bifrost-session-generation-{}-{}",
+            std::process::id(),
+            lease_hex(&identity::random16().expect("test directory id"))
+        ));
+        let paths = config::Paths::new(&root, &root, &root, Some(root.clone()));
+        let identity = Arc::new(
+            identity::NodeIdentity::load_or_create(&identity::IdentityPaths::rooted_at(&root))
+                .expect("identity")
+                .0,
+        );
+        let local = identity.node_id();
+        let peer = NodeId::new([9; 32]);
+        let mut trust = identity::TrustStore::new();
+        trust.trust(identity::TrustedPeer::paired(peer, "peer", None, 0));
+        let config = config::Config::default();
+        let address = "127.0.0.1:0".parse().unwrap();
+        let local_hello = protocol::wire::Hello::default();
+        let pairing_gate = transport::PairingGate::closed();
+        let (manager, events) = LinkManager::new(transport::ManagerConfig {
+            identity: Arc::clone(&identity),
+            trust: trust.clone(),
+            local_hello: local_hello.clone(),
+            listen: address,
+            peers: Vec::new(),
+            max_members: 8,
+            queue_capacity: 64,
+            liveness: Default::default(),
+            backoff: Default::default(),
+            pairing: pairing_gate.clone(),
+        })
+        .expect("manager");
+        let router = fr::FocusRouter::new(
+            local,
+            fr::Timing::default(),
+            crate::ids::RandomIds::new().expect("entropy"),
+            fr::Capabilities {
+                capture: true,
+                ..Default::default()
+            },
+        )
+        .with_require_emergency_hotkey(false)
+        .with_persisted_ownership(1, Some((1, local)));
+        let agent = Supervisor::new(
+            root.join("unused-agent"),
+            root.clone(),
+            root.clone(),
+            root.clone(),
+            true,
+            0,
+            false,
+            false,
+            false,
+            String::new(),
+            crate::backend_kind(&config),
+            false,
+            config.timing.agent_core_silence_ms,
+            crate::portal::PortalGrants::load(paths.portal_restore_file()),
+            crate::agent::TakeoverSettings {
+                detection: crate::takeover_detection(&config),
+                threshold_px: config.input.takeover_threshold_px,
+            },
+            crate::repeat_mode(&config),
+        );
+        let ctl = ctl::Server::bind(&ctl::endpoint(&root).unwrap()).expect("control socket");
+        let gui = crate::gui::Server::bind(&ipc::transport::gui_endpoint(&paths).unwrap())
+            .expect("GUI socket");
+        let (_, clipboard_events) = mpsc::channel(1);
+        let mut session = Session::new(
+            router,
+            Arc::new(manager),
+            events,
+            agent,
+            ctl,
+            local,
+            local_hello,
+            false,
+            "test".into(),
+            trust,
+            config.topology.clone(),
+            1.0,
+            0.0,
+            OwnershipStore::new(paths.config_file(), &config),
+            crate::layout_store::LayoutStore::new(paths.config_file(), &config, local),
+            None,
+            clipboard_events,
+            crate::clipboard::Settings::from_config(&config.clipboard),
+            address,
+            gui,
+            identity,
+            paths,
+            address,
+            "test".into(),
+            String::new(),
+            crate::no_capabilities(),
+            false,
+            pairing_gate,
+        );
+        session.router.handle(
+            0,
+            fr::Input::Agent(fr::AgentEvent::PressedState {
+                keys: Vec::new(),
+                buttons: Vec::new(),
+                known: true,
+            }),
+        );
+        (session, peer, address, root)
+    }
+
+    #[tokio::test]
+    async fn manual_retry_retires_remote_routing_and_preserves_uncertain_recovery() {
+        let (mut session, peer, _, root) = session_fixture();
+        let caps = fr::Capabilities {
+            capture: true,
+            inject: true,
+            absolute_pointer: true,
+            emergency_hotkey: true,
+        };
+        session.router.handle(
+            0,
+            fr::Input::Hello {
+                peer,
+                hello: fr::PeerHello {
+                    can_own: true,
+                    capabilities: caps,
+                    owner_serial: 1,
+                    owner: Some(session.node_id),
+                },
+            },
+        );
+        session.router.handle(
+            1,
+            fr::Input::Local(fr::LocalInput::SwitchRequest {
+                trigger: fr::SwitchTrigger::Hotkey,
+                target: peer,
+                entry_position: geometry::Position::new("target", 0.0, 0.0),
+                topology_revision: 0,
+            }),
+        );
+        let lease_id = match session.router.lease() {
+            fr::LeaseSlot::Source(lease) => lease.lease_id,
+            other => panic!("source preparation expected: {other:?}"),
+        };
+        session.router.handle(
+            2,
+            fr::Input::Agent(fr::AgentEvent::CaptureReady { lease_id }),
+        );
+        session.router.handle(
+            3,
+            fr::Input::Net {
+                from: peer,
+                message: fr::Message::EnterAck {
+                    lease_id,
+                    accepted: true,
+                    reason: None,
+                },
+            },
+        );
+        session.router.handle(
+            4,
+            fr::Input::Agent(fr::AgentEvent::CaptureReady { lease_id }),
+        );
+        assert_eq!(session.router.focus(), fr::FocusState::Remote);
+        let key = input_model::HidKey::keyboard(4);
+        session
+            .context
+            .on_command(fr::AgentCommand::PrepareInject { lease_id: [3; 16] })
+            .unwrap();
+        session
+            .context
+            .on_command(fr::AgentCommand::Inject {
+                lease_id: [3; 16],
+                input_batch_seq: 1,
+                events: vec![input_model::InputEvent::Key {
+                    key,
+                    state: input_model::KeyState::Down,
+                }],
+            })
+            .unwrap();
+        // The fixture's nonexistent agent program forces a genuine restart failure.
+        let result = session.retry_agent().await;
+        assert!(!result.ok);
+        assert_eq!(session.router.focus(), fr::FocusState::Blocked);
+        assert!(matches!(session.router.lease(), fr::LeaseSlot::Idle));
+        assert!(session.context.recovery().keys.contains(&key));
+        assert!(matches!(
+            routing::agent_signal(
+                &protocol::ipc::agent_frame::Msg::Ready(Default::default()),
+                &mut session.context
+            ),
+            routing::AgentSignal::Fsm(fr::AgentEvent::AgentReady)
+        ));
+        assert_eq!(session.router.focus(), fr::FocusState::Blocked);
+        drop(session);
+        std::fs::remove_dir_all(root).expect("remove test state");
+    }
+
+    #[tokio::test]
+    async fn replaced_links_stale_down_preserves_clipboard_and_input() {
+        let (mut session, peer, address, root) = session_fixture();
+        let hello = transport::PeerInfo::from_hello(&protocol::wire::Hello {
+            node_id: peer.as_bytes().to_vec(),
+            capabilities: vec![
+                protocol::wire::Capability::Inject as i32,
+                protocol::wire::Capability::AbsolutePointer as i32,
+            ],
+            ..Default::default()
+        })
+        .expect("peer hello");
+        let generation_a = [1; 16];
+        let generation_b = [2; 16];
+        let connection_a = [3; 16];
+        let connection_b = [4; 16];
+        for (generation, connection_id) in
+            [(generation_a, connection_a), (generation_b, connection_b)]
+        {
+            session
+                .on_link_event(LinkEvent::Up {
+                    peer,
+                    generation,
+                    hello: hello.clone(),
+                    connection_id,
+                    version: (1, 0),
+                    remote: address,
+                })
+                .await;
+        }
+        session.router.handle(
+            0,
+            fr::Input::Local(fr::LocalInput::SwitchRequest {
+                trigger: fr::SwitchTrigger::Hotkey,
+                target: peer,
+                entry_position: geometry::Position::new("target", 0.0, 0.0),
+                topology_revision: 0,
+            }),
+        );
+        assert_eq!(session.router.focus(), fr::FocusState::Preparing);
+        session
+            .on_link_event(LinkEvent::Down {
+                peer,
+                generation: generation_a,
+                reason: transport::LinkDownReason::LocalClosed,
+            })
+            .await;
+        assert_eq!(session.link_generations.get(&peer), Some(&generation_b));
+        assert_eq!(session.layout_connections.get(&peer), Some(&connection_b));
+        assert_eq!(session.clipboard_links.get(&peer).unwrap().0, connection_b);
+        assert!(session.clipboard_follow.peers.contains_key(&peer));
+        assert_eq!(session.router.focus(), fr::FocusState::Preparing);
+        assert!(!session.agent_lost_reported);
+        session
+            .on_link_event(LinkEvent::Down {
+                peer,
+                generation: generation_b,
+                reason: transport::LinkDownReason::LocalClosed,
+            })
+            .await;
+        assert!(!session.link_generations.contains_key(&peer));
+        assert!(!session.layout_connections.contains_key(&peer));
+        assert!(!session.clipboard_links.contains_key(&peer));
+        assert!(!session.clipboard_follow.peers.contains_key(&peer));
+        // This fixture has no agent process: releasing capture reports AgentLost,
+        // which completes the FSM's release immediately instead of awaiting its guard.
+        assert!(session.agent_lost_reported);
+        assert!(matches!(session.router.lease(), fr::LeaseSlot::Idle));
+        assert_eq!(session.router.focus(), fr::FocusState::Blocked);
+        drop(session);
+        std::fs::remove_dir_all(root).expect("remove test state");
     }
 }
 

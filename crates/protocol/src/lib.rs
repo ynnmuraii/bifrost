@@ -53,6 +53,12 @@ pub mod validate;
 /// should name `bifrost::…` directly.
 #[allow(clippy::all)]
 pub mod bifrost {
+    /// Private core/audio-child contract, isolated from GUI messages.
+    pub mod audio_worker {
+        pub mod v1 {
+            include!(concat!(env!("OUT_DIR"), "/bifrost.audio_worker.v1.rs"));
+        }
+    }
     /// `bifrost.v1` (`proto/protocol.proto`): the wire contract.
     pub mod v1 {
         include!(concat!(env!("OUT_DIR"), "/bifrost.v1.rs"));
@@ -70,6 +76,22 @@ pub mod bifrost {
 pub use bifrost::ipc::v1 as ipc;
 /// The wire messages (`bifrost.v1`).
 pub use bifrost::v1 as wire;
+
+impl std::fmt::Debug for ipc::MediaInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaInfo")
+            .field("metadata", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for wire::MediaInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaInfo")
+            .field("metadata", &"[REDACTED]")
+            .finish()
+    }
+}
 
 pub use frame::{
     decode_message, encode, encode_message, encode_to, Channel, DecodeError, Frame, FrameDecoder,
@@ -198,5 +220,49 @@ mod metadata_roundtrip_tests {
             .unwrap()
             .system_name
             .is_empty());
+    }
+}
+
+/// Private audio-child messages (`bifrost.audio_worker.v1`).
+pub use bifrost::audio_worker::v1 as audio_worker;
+
+macro_rules! redacted_audio_debug {
+    ($($message:ty),+ $(,)?) => {$(
+        impl std::fmt::Debug for $message {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("[REDACTED audio-worker secrets]")
+            }
+        }
+    )+};
+}
+redacted_audio_debug!(
+    audio_worker::Attach,
+    audio_worker::DirectionMaterial,
+    audio_worker::StartSession,
+    audio_worker::RotateSession,
+    audio_worker::MediaInfo,
+    audio_worker::MediaArtwork,
+    audio_worker::MediaSessions,
+);
+
+impl std::fmt::Debug for ipc::AudioArtwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AudioArtwork([REDACTED])")
+    }
+}
+impl std::fmt::Debug for wire::MediaArtworkChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MediaArtworkChunk([REDACTED])")
+    }
+}
+impl Drop for audio_worker::Attach {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.launch_token);
+    }
+}
+impl Drop for audio_worker::DirectionMaterial {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+        zeroize::Zeroize::zeroize(&mut self.nonce_prefix);
     }
 }

@@ -18,6 +18,12 @@
 //! wait is event-driven (`status` polling with generous timeouts) so the harness never
 //! depends on a sleep being long enough; latencies are read back from the cores' own
 //! logs, whose `tracing` timestamps are UTC to the microsecond.
+//!
+//! `BIFROST_TEST_AUDIO=1` opts Harness/Cluster fixtures into live Dry audio alongside
+//! their existing dry input. Only this test harness reads it: every isolated-root
+//! launch explicitly passes `--test-audio-dry`; production never selects it from env.
+
+pub mod audio;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -697,10 +703,20 @@ impl Node {
             .open(&self.log)
             .expect("restart log");
         let err = file.try_clone().expect("restart stderr");
-        self.child = Command::new(core_exe())
-            .arg("--root")
-            .arg(&self.root)
-            .args(["run", "--dry-inject", "--dry-input-events", "0"])
+        let mut command = Command::new(core_exe());
+        command.arg("--root").arg(&self.root).args([
+            "run",
+            "--dry-inject",
+            "--dry-input-events",
+            "0",
+        ]);
+        if audio::dry_launch(&self.root) {
+            command.arg("--test-audio-dry");
+        }
+        if self.dry_control_dir().is_dir() {
+            command.env("BIFROST_LOG", "debug");
+        }
+        self.child = command
             .stdin(Stdio::null())
             .stdout(Stdio::from(file))
             .stderr(Stdio::from(err))
@@ -928,6 +944,20 @@ impl Harness {
     pub fn start(proxied: bool, dry_motion: bool) -> Harness {
         Harness::start_with(proxied, dry_motion, |_, _| ()).0
     }
+
+    /// Runs the ordinary paired fixture with isolated Dry media, never native devices.
+    pub fn start_audio(proxied: bool) -> Harness {
+        let harness = Self::start_with(proxied, false, |a, b| {
+            for root in [a, b] {
+                audio::mark_dry(root);
+            }
+        })
+        .0;
+        if !audio::enabled() {
+            audio::start_group(&[&harness.a, &harness.b]);
+        }
+        harness
+    }
     /// Starts two dry agents with synthetic displays for topology-sharing tests.
     pub fn start_with_displays() -> Harness {
         Harness::start_with_options(false, false, true, |_, _| ()).0
@@ -971,10 +1001,7 @@ impl Harness {
         let dir = unique_dir("fault-injection");
         let a_root = dir.join("a");
         let b_root = dir.join("b");
-        let a_port = free_port();
-        let b_port = free_port();
-        let a_clipboard_port = free_port();
-        let b_clipboard_port = free_port();
+        let [a_port, b_port, a_clipboard_port, b_clipboard_port] = distinct_ports();
         for root in [&a_root, &b_root] {
             std::fs::create_dir_all(root.join("config")).expect("config directory");
         }
@@ -1018,7 +1045,11 @@ impl Harness {
 
         let a = spawn_node(a_root, a_id, dry_motion, dry_displays, "a");
         let b = spawn_node(b_root, b_id, dry_motion, dry_displays, "b");
-        (Harness { dir, a, b, proxy }, attached)
+        let harness = Harness { dir, a, b, proxy };
+        if audio::enabled() {
+            audio::start_group(&[&harness.a, &harness.b]);
+        }
+        (harness, attached)
     }
 
     /// Waits until both nodes see each other, both agents are ready, and the source owns
@@ -1191,6 +1222,23 @@ pub fn free_port() -> u16 {
         .local_addr()
         .expect("local address")
         .port()
+}
+
+/// Chooses fixture endpoints together while every reservation remains bound.
+///
+/// Separate `free_port` calls can immediately reuse an earlier result, assigning
+/// input and clipboard the same port before either service starts. This batch
+/// prevents that alias without retries; child processes still bind the released
+/// ports themselves, so it is not an inherited-listener handoff.
+pub fn distinct_ports<const N: usize>() -> [u16; N] {
+    let reservations: [TcpListener; N] =
+        std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").expect("reserve fixture port"));
+    reservations.each_ref().map(|listener| {
+        listener
+            .local_addr()
+            .expect("reserved fixture address")
+            .port()
+    })
 }
 
 /// The base configuration, with the topology section left out.
@@ -1521,6 +1569,9 @@ fn spawn_node(
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(err));
+    if audio::dry_launch(&root) {
+        command.arg("--test-audio-dry");
+    }
     let dry_control_dir = root.join("run/control-dry");
     if dry_motion && label == "a" && !dry_control_dir.is_dir() {
         command.arg("--dry-motion");
@@ -1579,6 +1630,20 @@ impl Cluster {
         Cluster::start_with(label, |_, _, _| ()).0
     }
 
+    /// Runs the ordinary three-node paired mesh with isolated Dry media on every node.
+    pub fn start_audio(label: &str) -> Cluster {
+        let cluster = Self::start_with(label, |roots, _, _| {
+            for root in roots {
+                audio::mark_dry(root);
+            }
+        })
+        .0;
+        if !audio::enabled() {
+            audio::start_group(&cluster.nodes.iter().collect::<Vec<_>>());
+        }
+        cluster
+    }
+
     /// Starts the three nodes, calling `before_run` once the roots are *paired* and the
     /// topology is written, but before anything dials.
     ///
@@ -1602,7 +1667,11 @@ impl Cluster {
                 )
             })
             .collect();
-        (Cluster { dir, nodes, ports }, attached)
+        let cluster = Cluster { dir, nodes, ports };
+        if audio::enabled() {
+            audio::start_group(&cluster.nodes.iter().collect::<Vec<_>>());
+        }
+        (cluster, attached)
     }
 
     /// Pairs three fresh roots and writes their topology: `w` claims on startup
@@ -1612,11 +1681,12 @@ impl Cluster {
         let names = ["w", "a", "b"];
         let mut roots = Vec::new();
         let mut ports = Vec::new();
+        let endpoints: [u16; 6] = distinct_ports();
         for (index, name) in names.iter().enumerate() {
             let root = dir.join(name);
             std::fs::create_dir_all(root.join("config")).expect("config directory");
-            let port = free_port();
-            let clipboard_port = free_port();
+            let port = endpoints[index * 2];
+            let clipboard_port = endpoints[index * 2 + 1];
             // `AC-21`: «владение можно заявить с любого узла» — every node in the cluster
             // may own; only `w` claims on startup, the other two follow until asked.
             write_config_sides(
@@ -1776,18 +1846,51 @@ pub struct Unpaired {
 impl Unpaired {
     /// Starts the two cores, each with its own `--root`.
     pub fn start(label: &str) -> Unpaired {
+        Self::start_with_audio(label, false, false)
+    }
+
+    /// An unpaired GUI fixture with the explicit isolated-root Dry-audio launch flag.
+    pub fn start_audio(label: &str) -> Unpaired {
+        Self::start_with_audio(label, true, false)
+    }
+
+    /// Dry media without generated input events, for media-control-only assertions.
+    pub fn start_audio_no_input(label: &str) -> Unpaired {
+        Self::start_with_audio(label, true, true)
+    }
+
+    fn start_with_audio(label: &str, dry_audio: bool, no_input_events: bool) -> Unpaired {
         let dir = unique_dir(label);
         let a_root = dir.join("a");
         let b_root = dir.join("b");
         for root in [&a_root, &b_root] {
             std::fs::create_dir_all(root.join("config")).expect("config directory");
+            if dry_audio {
+                audio::mark_dry(root);
+                if no_input_events {
+                    std::fs::write(root.join("run/no-input-events-dry"), [])
+                        .expect("zero Dry input events marker");
+                }
+            }
         }
         // Paired with nobody, so the identity has to be created before the id can be read:
         // `peers` loads-or-creates it, which is what the harness does for the paired cases too.
-        let a_port = free_port();
-        let b_port = free_port();
-        write_config(&a_root, a_port, free_port(), "left", true, false);
-        write_config(&b_root, b_port, free_port(), "right", true, false);
+        let [a_port, b_port, a_clipboard_port, b_clipboard_port] = distinct_ports();
+        write_config(&a_root, a_port, a_clipboard_port, "left", true, false);
+        write_config(&b_root, b_port, b_clipboard_port, "right", true, false);
+        if no_input_events {
+            for root in [&a_root, &b_root] {
+                let path = root.join("config/config.toml");
+                let mut config =
+                    config::schema::Config::load(&path).expect("owned audio fixture config");
+                config.discovery.enabled = false;
+                config.discovery.advertise = false;
+                config.clipboard.enabled = false;
+                config
+                    .save(&path)
+                    .expect("isolated media-only fixture policy");
+            }
+        }
         let a_id = peers(&a_root);
         let b_id = peers(&b_root);
         let a = spawn_node(a_root, a_id.clone(), false, false, "a");
@@ -1810,6 +1913,21 @@ impl Unpaired {
                 status.agent == "ready"
             })
             .expect("the core must answer `status`");
+        }
+    }
+}
+
+impl Drop for Unpaired {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", diagnose("unpaired test failed", &[&self.a, &self.b]));
+        }
+        self.a.stop();
+        self.b.stop();
+        if std::env::var_os("BIFROST_KEEP_ROOTS").is_none() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        } else {
+            println!("roots kept at {}", self.dir.display());
         }
     }
 }

@@ -28,12 +28,47 @@ use geometry::{NodeId, Position};
 use input_model::{HidKey, InputEvent, KeyState, MouseButton};
 use protocol::{limits, wire};
 
+/// Implementation support, independent of agent readiness or user preferences.
+/// Runtime offers may change, but never change whether a wire requirement is understood.
+pub(crate) const IMPLEMENTED_CAPABILITIES: &[i32] = &[
+    wire::Capability::Capture as i32,
+    wire::Capability::Inject as i32,
+    wire::Capability::AbsolutePointer as i32,
+    wire::Capability::PhysicalHidKeys as i32,
+    wire::Capability::TextClipboard as i32,
+    wire::Capability::NativeRepeat as i32,
+    wire::Capability::SoftwareRepeat as i32,
+    wire::Capability::ReceiverTakeover as i32,
+    wire::Capability::DisplaysChanged as i32,
+    wire::Capability::EmergencyHotkey as i32,
+    wire::Capability::RemoteUpdate as i32,
+    wire::Capability::ClipboardApplyAck as i32,
+    wire::Capability::UnpairNotice as i32,
+    wire::Capability::ClipboardSession as i32,
+    wire::Capability::ClipboardImage as i32,
+    wire::Capability::AudioControlV1 as i32,
+    wire::Capability::SystemAudioSource as i32,
+    wire::Capability::AudioFocusReportV1 as i32,
+    wire::Capability::AudioListener as i32,
+    wire::Capability::MicControlV1 as i32,
+    wire::Capability::MediaControlV1 as i32,
+    wire::Capability::MediaSeekV1 as i32,
+    wire::Capability::AudioRekeyV1 as i32,
+    wire::Capability::MediaArtworkV1 as i32,
+];
+
 /// A message that cannot be expressed on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConvertError {
     /// A relative pointer event has no wire representation.
     #[error("relative pointer events are not part of the wire contract (integrate them into an absolute position)")]
     RelativePointerNotOnWire,
+    /// A decoded value violates a bounded wire contract.
+    #[error("wire contract violation: {0:?}")]
+    Violation(protocol::validate::Violation),
+    /// Audio metadata failure; never a reason to tear down the input link.
+    #[error("audio contract violation: {0:?}")]
+    Audio(protocol::validate::AudioViolation),
     /// A `oneof` arm or enum value the contract does not define.
     #[error("unsupported wire value: {0}")]
     Unsupported(&'static str),
@@ -338,6 +373,16 @@ pub fn from_envelope(envelope: &wire::Envelope) -> Result<fr::Message, ConvertEr
 /// mirror instead of being forced into it. Core is the only consumer of both.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inbound {
+    /// Bounded metadata bound to this authenticated parent-link generation.
+    Audio {
+        message: wire::AudioControl,
+        connection_id: [u8; 16],
+    },
+    /// The coordinator must invalidate audio only, leaving input leases intact.
+    AudioRejected {
+        violation: protocol::validate::AudioViolation,
+        connection_id: [u8; 16],
+    },
     /// Authenticated self-only pairing revocation.
     Unpaired(wire::Unpaired),
     /// Replacement advertised capability set; unknown optional enum values remain raw.
@@ -453,6 +498,30 @@ pub fn inbound_from_envelope(envelope: &wire::Envelope) -> Result<Inbound, Conve
     use wire::envelope::Payload;
 
     match envelope.payload.as_ref() {
+        Some(Payload::AudioControl(message)) => {
+            protocol::validate::audio_control(message).map_err(ConvertError::Audio)?;
+            if !envelope.lease_id.is_empty() {
+                return Err(ConvertError::Audio(
+                    protocol::validate::AudioViolation::Lease,
+                ));
+            }
+            let connection_id = envelope.connection_id.as_slice().try_into().map_err(|_| {
+                ConvertError::Violation(protocol::validate::Violation::ConnectionIdLen {
+                    len: envelope.connection_id.len(),
+                })
+            })?;
+            if let Some(wire::audio_control::Body::Offer(offer)) = &message.body {
+                if offer.parent_connection_id != envelope.connection_id {
+                    return Err(ConvertError::Audio(
+                        protocol::validate::AudioViolation::ParentConnection,
+                    ));
+                }
+            }
+            Ok(Inbound::Audio {
+                message: message.clone(),
+                connection_id,
+            })
+        }
         Some(Payload::Unpaired(notice)) => Ok(Inbound::Unpaired(notice.clone())),
         Some(Payload::ClipboardApplied(applied)) => {
             validate_clipboard_applied(applied)?;
@@ -485,6 +554,8 @@ pub fn inbound_from_envelope(envelope: &wire::Envelope) -> Result<Inbound, Conve
             Ok(Inbound::UpdateResult(result.clone()))
         }
         Some(Payload::CapabilitiesChanged(changed)) => {
+            protocol::validate::capabilities(&changed.capabilities)
+                .map_err(ConvertError::Violation)?;
             Ok(Inbound::CapabilitiesChanged(changed.capabilities.clone()))
         }
         Some(Payload::Topology(topology)) => {
@@ -1036,6 +1107,22 @@ pub struct PeerInfo {
     pub text_clipboard: bool,
     /// Whether the running peer adapter supports PNG clipboard content.
     pub image_clipboard: bool,
+    /// Whether the peer supports V1 audio control messages (capability 16).
+    pub audio_control: bool,
+    /// Whether the peer advertises system-audio capture (capability 17).
+    pub system_audio_source: bool,
+    /// Whether the peer supports committed focus metadata, independently of audio (19).
+    pub audio_focus_report: bool,
+    /// Whether the peer advertises audio rendering (capability 20).
+    pub audio_listener: bool,
+    /// Whether the peer supports independent physical microphone control (18).
+    pub mic_control: bool,
+    /// Whether the peer supports consented media-session metadata and commands (23).
+    pub media_control: bool,
+    /// Whether the peer supports guarded absolute media seeks (24).
+    pub media_seek: bool,
+    pub audio_rekey: bool,
+    pub media_artwork: bool,
 }
 
 impl PeerInfo {
@@ -1101,6 +1188,33 @@ impl PeerInfo {
             image_clipboard: hello
                 .capabilities
                 .contains(&(wire::Capability::ClipboardImage as i32)),
+            audio_control: hello
+                .capabilities
+                .contains(&(wire::Capability::AudioControlV1 as i32)),
+            system_audio_source: hello
+                .capabilities
+                .contains(&(wire::Capability::SystemAudioSource as i32)),
+            audio_focus_report: hello
+                .capabilities
+                .contains(&(wire::Capability::AudioFocusReportV1 as i32)),
+            audio_listener: hello
+                .capabilities
+                .contains(&(wire::Capability::AudioListener as i32)),
+            mic_control: hello
+                .capabilities
+                .contains(&(wire::Capability::MicControlV1 as i32)),
+            media_control: hello
+                .capabilities
+                .contains(&(wire::Capability::MediaControlV1 as i32)),
+            audio_rekey: hello
+                .capabilities
+                .contains(&(wire::Capability::AudioRekeyV1 as i32)),
+            media_artwork: hello
+                .capabilities
+                .contains(&(wire::Capability::MediaArtworkV1 as i32)),
+            media_seek: hello
+                .capabilities
+                .contains(&(wire::Capability::MediaSeekV1 as i32)),
         })
     }
 }
@@ -1138,6 +1252,15 @@ pub fn capabilities_from_wire(bits: &[i32]) -> fr::Capabilities {
             | WireCapability::RemoteUpdate
             | WireCapability::ClipboardApplyAck
             | WireCapability::UnpairNotice
+            | WireCapability::AudioControlV1
+            | WireCapability::SystemAudioSource
+            | WireCapability::AudioFocusReportV1
+            | WireCapability::AudioListener
+            | WireCapability::MicControlV1
+            | WireCapability::MediaControlV1
+            | WireCapability::MediaSeekV1
+            | WireCapability::AudioRekeyV1
+            | WireCapability::MediaArtworkV1
             | WireCapability::ClipboardSession => {}
         }
     }

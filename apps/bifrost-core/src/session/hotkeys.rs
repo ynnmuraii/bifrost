@@ -47,6 +47,10 @@ impl Session {
     pub fn set_hotkeys_source(&mut self, hotkeys: config::HotkeyBindings) {
         self.hotkey_status = bindings(&hotkeys);
         self.hotkeys = hotkeys.clone();
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &self.audio {
+            audio.hotkeys(&self.hotkeys);
+        }
         self.agent.set_hotkeys(hotkeys);
     }
 
@@ -154,6 +158,10 @@ impl Session {
             .await;
             if matches!(saved, Ok(Ok(()))) {
                 self.hotkeys = pending.wanted;
+                #[cfg(feature = "audio")]
+                if let Some(audio) = &self.audio {
+                    audio.hotkeys(&self.hotkeys);
+                }
                 self.emergency_hotkey = self.hotkeys.emergency_release.clone();
                 self.agent.set_hotkeys(self.hotkeys.clone());
                 self.hotkey_status = result.bindings;
@@ -230,15 +238,11 @@ impl Session {
                 }
             }
             Ok(ipc::HotkeyAction::EmergencyRelease) => {
+                self.release_source_local_sound();
                 self.feed(fr::Input::Local(fr::LocalInput::Emergency)).await;
             }
-            Ok(ipc::HotkeyAction::ReturnLocal) if self.router.focus() == fr::FocusState::Remote => {
-                if let Some(peer) = self.router.lease().source().map(|lease| lease.peer) {
-                    self.switch_to(&crate::command::PeerRef::new(crate::command::node_id_hex(
-                        &peer,
-                    )))
-                    .await;
-                }
+            Ok(ipc::HotkeyAction::ReturnLocal) => {
+                self.switch_direction(None).await;
             }
             Ok(ipc::HotkeyAction::SwitchNext) if self.router.focus() == fr::FocusState::Local => {
                 let mut peers = self.manager.members().await;

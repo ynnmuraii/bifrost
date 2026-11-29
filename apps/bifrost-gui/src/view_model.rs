@@ -93,16 +93,19 @@ pub enum Modal {
     Settings,
     /// «Внешний вид», rendered from the appearance rail's open flag.
     Appearance,
+    /// Audio configuration and privacy, independent of input ownership.
+    Audio,
 }
 
 impl Modal {
-    /// The five service sections, in rail order; Appearance uses its dedicated open flag.
-    pub const ALL: [Modal; 5] = [
+    /// Service sections in rail order; Appearance uses its dedicated open flag.
+    pub const ALL: [Modal; 6] = [
         Modal::Pairs,
         Modal::Keys,
         Modal::Clip,
         Modal::Diag,
         Modal::Settings,
+        Modal::Audio,
     ];
 
     /// The two-digit number of the section.
@@ -114,6 +117,7 @@ impl Modal {
             Modal::Diag => "04",
             Modal::Settings => "05",
             Modal::Appearance => "06",
+            Modal::Audio => "07",
         }
     }
 
@@ -126,6 +130,7 @@ impl Modal {
             Modal::Diag => text(lang, Key::Diagnostics),
             Modal::Settings => text(lang, Key::Settings),
             Modal::Appearance => text(lang, Key::Appearance2),
+            Modal::Audio => text(lang, Key::AudioSettings),
         }
     }
 
@@ -138,6 +143,7 @@ impl Modal {
             Modal::Diag => "bifrost diag",
             Modal::Settings => "bifrost config",
             Modal::Appearance => "bifrost theme",
+            Modal::Audio => "bifrost audio",
         }
     }
 
@@ -150,6 +156,7 @@ impl Modal {
             Modal::Diag => text(lang, Key::AReportForTroubleshooting),
             Modal::Settings => text(lang, Key::AddressAndService),
             Modal::Appearance => text(lang, Key::ThemeAndBackground),
+            Modal::Audio => text(lang, Key::AudioSettings),
         }
     }
 }
@@ -253,6 +260,7 @@ impl Connection {
 /// a sentence about pairing rather than a sentence about layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request {
+    Audio(crate::audio::AudioRequest),
     /// `GetStatus`.
     GetStatus,
     /// `GetTopology`.
@@ -263,6 +271,7 @@ pub enum Request {
     Abandon,
     /// `StartPairing`.
     StartPairing,
+    ClosePairingWindow,
     /// `PairWith`: success acknowledges the dial reaching a prompt, not a completed pair.
     PairWith,
     PairingRequest,
@@ -314,11 +323,13 @@ impl Request {
     /// The request's name in a log line.
     pub fn label(self, lang: Lang) -> &'static str {
         match self {
+            Request::Audio(_) => text(lang, Key::AudioSettings),
             Request::GetStatus => text(lang, Key::State),
             Request::GetTopology => text(lang, Key::Layout),
             Request::Claim => text(lang, Key::TakeControl),
             Request::Abandon => text(lang, Key::GiveControlBack),
             Request::StartPairing => text(lang, Key::OpenThePairingWindow),
+            Request::ClosePairingWindow => text(lang, Key::ClosePairingWindow),
             Request::PairWith => text(lang, Key::ConnectByAddress),
             Request::PairingRequest => text(lang, Key::PairingRequestIncoming),
             Request::SetPairingRequests => text(lang, Key::PairingRequests),
@@ -356,12 +367,19 @@ pub struct StartedCore {
     pub pid: Option<u32>,
 }
 
+/// Presentation and semantics of a completed operation or informational notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeKind {
+    Success,
+    Failure,
+    Info,
+}
+
 /// A finished operation, as the window shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
-    /// `true` for «Готово», `false` for «Не получилось».
-    pub ok: bool,
-    /// The sentence, already in Russian.
+    pub kind: OutcomeKind,
+    /// The already-localized sentence.
     pub text: String,
 }
 
@@ -369,7 +387,7 @@ impl Outcome {
     /// A success.
     pub fn done(text: impl Into<String>) -> Self {
         Outcome {
-            ok: true,
+            kind: OutcomeKind::Success,
             text: text.into(),
         }
     }
@@ -377,17 +395,29 @@ impl Outcome {
     /// A failure.
     pub fn failed(text: impl Into<String>) -> Self {
         Outcome {
-            ok: false,
+            kind: OutcomeKind::Failure,
             text: text.into(),
         }
     }
 
+    /// An informational notice: neither an error nor a successful operation.
+    pub fn info(text: impl Into<String>) -> Self {
+        Outcome {
+            kind: OutcomeKind::Info,
+            text: text.into(),
+        }
+    }
+
+    pub fn is_success(&self) -> bool {
+        self.kind == OutcomeKind::Success
+    }
+
     /// The line as the screens draw it.
     pub fn line(&self, lang: Lang) -> String {
-        if self.ok {
-            fill(lang, Key::Done, &[&self.text])
-        } else {
-            fill(lang, Key::Failed, &[&self.text])
+        match self.kind {
+            OutcomeKind::Success => fill(lang, Key::Done, &[&self.text]),
+            OutcomeKind::Failure => fill(lang, Key::Failed, &[&self.text]),
+            OutcomeKind::Info => self.text.clone(),
         }
     }
 }
@@ -696,6 +726,8 @@ pub struct Pairing {
     pub window: Option<ipc::PairingWindow>,
     /// The six-digit confirmation of ADR-010, waiting for an answer.
     pub prompt: Option<ipc::PairingPrompt>,
+    /// Visible SAS identity, retained after its answer ACK removes the prompt.
+    pub ceremony_id: Option<[u8; 16]>,
     /// The address field of «Подключиться по адресу».
     pub address: String,
     /// `true` once «Подробнее» was opened (ADR-010: the full fingerprints live there).
@@ -893,6 +925,9 @@ impl ServiceStart {
 /// Everything the screens draw, and every decision behind it.
 #[derive(Debug, Clone)]
 pub struct ViewModel {
+    /// Provisional audio presentation state; populated by the audio IPC adapter when available.
+    pub audio_player: crate::audio_player::AudioPlayer,
+    pub audio: crate::audio::AudioView,
     /// The endpoint the core serves, or the reason there is none.
     pub endpoint: CoreEndpoint,
     /// The state of the local channel.
@@ -945,7 +980,7 @@ pub struct ViewModel {
     outcome_hold_since: Option<Instant>,
     /// Requests the view model itself made (the automatic save, a status re-read): already
     /// recorded as in flight, to be put on the wire by [`Bridge`].
-    outgoing: Vec<(u64, Msg)>,
+    pub(crate) outgoing: Vec<(u64, Msg)>,
     /// The last [`LOG_LINES`] lines of what happened.
     pub log: VecDeque<String>,
     /// The requests waiting for an answer.
@@ -993,6 +1028,8 @@ impl ViewModel {
     pub fn new(endpoint: CoreEndpoint, config: LocalConfig) -> Self {
         let lang = Lang::from_system();
         let mut view = ViewModel {
+            audio_player: crate::audio_player::AudioPlayer::default(),
+            audio: crate::audio::AudioView::default(),
             endpoint,
             connection: Connection::Disconnected {
                 why: text(lang, Key::TheServiceHasNotAnsweredYet).to_owned(),
@@ -1046,6 +1083,7 @@ impl ViewModel {
         // A sentence from a previous core does not describe this connection.
         self.outcome = None;
         self.push_log(format!("Служба работает ({endpoint})"));
+        self.audio.reset();
     }
 
     /// The service writes first-run config before opening this connection; read it now so
@@ -1078,6 +1116,8 @@ impl ViewModel {
             status.active_layout.clear();
         }
         self.inflight.clear();
+        self.audio.reset();
+        self.audio_player.replace_cards(Vec::new(), false);
         // History belongs to the lost core session, not to the last known status.
         self.clipboard_history.clear();
         self.silent = false;
@@ -1095,6 +1135,7 @@ impl ViewModel {
         // its own timeout, and pretending it is still counting down would be a lie.
         self.pairing.window = None;
         self.pairing.prompt = None;
+        self.pairing.ceremony_id = None;
         self.pairing.window_deadline = None;
         self.pairing.dialing = false;
         self.pairing.paired = None;
@@ -1203,6 +1244,17 @@ impl ViewModel {
             .find(|entry| entry.id == id)
             .and_then(|entry| entry.pairing_attempt);
         let request = self.take_inflight(id);
+        if let Some(Request::Audio(kind)) = request {
+            self.audio_result(
+                id,
+                kind,
+                ipc::OpResult {
+                    ok: false,
+                    error_code: "AUDIO_UNAVAILABLE".into(),
+                },
+            );
+            return;
+        }
         if request == Some(Request::PairingAnswer) && self.prompt_matches_attempt(attempt)
             || request == Some(Request::PairWith) && self.pairing.prompt.is_none()
         {
@@ -1280,6 +1332,9 @@ impl ViewModel {
         for inflight in &self.inflight {
             consider(inflight.deadline);
         }
+        if let Some(deadline) = self.audio.deadline() {
+            consider(deadline);
+        }
         if let Some(since) = self.settings.service.stopping {
             consider(since + SERVICE_STOP_TIMEOUT);
         }
@@ -1316,6 +1371,7 @@ impl ViewModel {
 
     /// Ages the deadlines; called once per frame.
     pub fn tick(&mut self, now: Instant) {
+        self.tick_audio(now);
         self.silent = self
             .inflight
             .iter()
@@ -1388,7 +1444,7 @@ impl ViewModel {
                         .lan
                         .applied
                         .as_ref()
-                        .is_some_and(|applied| applied.ok)
+                        .is_some_and(Outcome::is_success)
                     {
                         self.settings.lan.applied =
                             Some(Outcome::done("Адрес сохранён, служба перезапущена"));
@@ -1441,14 +1497,31 @@ impl ViewModel {
             self.connection = Connection::Connected;
         }
         self.silent = false;
+        // A terminal event for an older ceremony cannot retire a newer request or prompt.
+        if let Msg::PairingResult(result) = &msg {
+            if !result.ceremony_id.is_empty()
+                && self.pairing.ceremony_id.as_ref().map(|id| id.as_slice())
+                    != Some(result.ceremony_id.as_slice())
+            {
+                return;
+            }
+        }
         // The read half of the contract answers with the state itself (`Status`,
         // `TopologyDoc`) and still carries the `request_id` it answers, so
         // those requests are retired here; the write half answers with an `OpResult`, which
         // is the one message that has to name its request to be understood.
-        if !matches!(&msg, Msg::OpResult(_)) {
+        if !matches!(&msg, Msg::OpResult(_)) && !matches!(&msg, Msg::AudioDevices(_)) {
             self.take_inflight(frame.request_id);
         }
         match msg {
+            Msg::AudioStatus(status) => self.apply_audio_status(frame.request_id, status),
+            Msg::AudioDevices(devices) => self.apply_audio_devices(frame.request_id, devices),
+            Msg::AudioArtwork(artwork) => {
+                if let Some(id) = self.audio.take_art_inflight(&artwork) {
+                    self.take_inflight(id);
+                }
+                self.audio.accept_artwork(artwork);
+            }
             Msg::Status(status) => self.apply_status(status),
             Msg::TopologyDoc(doc) => self.apply_topology(doc),
             Msg::PairingWindow(window) => self.apply_pairing_window(window),
@@ -1473,10 +1546,11 @@ impl ViewModel {
                     }
                 }
                 let paired = result.outcome == ipc::PairingOutcome::Paired as i32;
+                let cancelled = result.error_code == "PAIRING_CANCELLED";
                 let current = self.pairing.prompt.as_ref().is_none_or(|prompt| {
                     attempt.is_some_and(|attempt| prompt.attempt_id.as_slice() == attempt)
                 });
-                if current && terminal {
+                if current && (terminal || cancelled) {
                     self.finish_pairing(paired);
                     if paired && !result.peer_name.is_empty() {
                         self.pairing.paired = Some(result.peer_name.clone());
@@ -1488,15 +1562,21 @@ impl ViewModel {
                     }
                     Ok(ipc::PairingOutcome::Paired) => {
                         let name = if result.peer_name.is_empty() {
-                            text(lang, Key::ComputerTitle)
+                            self.pairing
+                                .paired
+                                .clone()
+                                .unwrap_or_else(|| text(lang, Key::ComputerTitle).to_owned())
                         } else {
-                            result.peer_name.as_str()
+                            result.peer_name.clone()
                         };
                         self.set_outcome(Outcome::done(fill_named(
                             lang,
                             Key::NameIsPaired,
                             &[("name", &name)],
                         )));
+                    }
+                    _ if cancelled => {
+                        self.set_outcome(Outcome::info(text(lang, Key::PairingCancelled)));
                     }
                     Ok(ipc::PairingOutcome::Rejected) => {
                         self.set_outcome(Outcome::failed(text(lang, Key::PairingRejected)));
@@ -1508,6 +1588,9 @@ impl ViewModel {
                             code_label(lang, &result.error_code)
                         };
                         self.set_outcome(Outcome::failed(message));
+                    }
+                    _ if !result.error_code.is_empty() => {
+                        self.set_outcome(Outcome::failed(code_label(lang, &result.error_code)));
                     }
                     _ => {}
                 }
@@ -1524,6 +1607,11 @@ impl ViewModel {
                 self.outgoing_pair_request = Some(request);
             }
             Msg::PairingPrompt(prompt) => {
+                let ceremony_id = prompt.attempt_id.as_slice().try_into().ok();
+                if self.pairing.ceremony_id.is_some() && self.pairing.ceremony_id != ceremony_id {
+                    self.reset_pairing_flow();
+                }
+                self.pairing.ceremony_id = ceremony_id;
                 self.push_log(fill(
                     lang,
                     Key::PairingOffersACodeToCompare,
@@ -1680,6 +1768,7 @@ impl ViewModel {
         // A status announces a revision, not its links. Advance the CAS base only when its
         // TopologyDoc arrives; otherwise a queued drop could race ahead on stale geometry.
         self.status = Some(status);
+        self.refresh_audio_peer_names();
     }
 
     /// A whole document: the editor's base, as long as it is not older than the one held.
@@ -1824,6 +1913,8 @@ impl ViewModel {
             self.push_log("Окно сопряжения закрыто");
             self.pairing.window = None;
             self.pairing.window_deadline = None;
+            // Window and ceremony identities differ; only a matching terminal result
+            // retires the SAS prompt, which may belong to an unrelated outgoing dial.
         }
     }
 
@@ -1834,6 +1925,19 @@ impl ViewModel {
                 .as_ref()
                 .is_some_and(|prompt| prompt.attempt_id.as_slice() == attempt)
         })
+    }
+
+    /// Starting a new dial/request supersedes pending answers belonging to its predecessor.
+    fn reset_pairing_flow(&mut self) {
+        self.finish_pairing(false);
+        self.pairing.ceremony_id = None;
+        self.pairing.details = false;
+        self.inflight.retain(|request| {
+            !matches!(
+                request.request,
+                Request::PairWith | Request::PairingAnswer | Request::PairingRequest
+            )
+        });
     }
 
     /// A ceremony ended: the code and the dialling state are over, and a success stays on
@@ -1881,6 +1985,10 @@ impl ViewModel {
             ));
             return;
         };
+        if let Request::Audio(kind) = request {
+            self.audio_result(request_id, kind, result);
+            return;
+        }
         if request == Request::SendClipboardHistory {
             let target = clipboard_target.as_deref().unwrap_or("");
             let line = fill_named(
@@ -1998,7 +2106,11 @@ impl ViewModel {
                 return;
             }
         }
-        self.set_outcome(Outcome::failed(failure));
+        self.set_outcome(if code == "PAIRING_CANCELLED" {
+            Outcome::info(failure)
+        } else {
+            Outcome::failed(failure)
+        });
     }
 
     /// Shows `outcome` as the toast; its timer starts when it is first drawn.
@@ -2568,6 +2680,8 @@ impl ViewModel {
     /// typing, where they dragged a rectangle.
     pub fn local(&mut self, action: &Action) {
         match action {
+            Action::Audio(action) => self.audio_action(action, Instant::now()),
+            Action::OpenAudioPlayer => self.audio_player.open = true,
             Action::ToggleModal(Modal::Appearance) => self.local(&Action::ToggleAppearance),
             Action::ToggleModal(modal) => {
                 self.modal = if self.modal == Some(*modal) {
@@ -2579,6 +2693,9 @@ impl ViewModel {
                     let id = self.begin_request(Request::GetClipboardHistory, Instant::now());
                     self.outgoing
                         .push((id, Msg::GetClipboardHistory(ipc::GetClipboardHistory {})));
+                }
+                if self.modal == Some(Modal::Audio) {
+                    self.request_audio_status(Instant::now());
                 }
                 self.appearance_open = false;
                 self.settings.revoke = None;
@@ -2664,14 +2781,22 @@ impl ViewModel {
             Action::ShowDiscovered(node_id) => {
                 self.look.hidden_discovered.remove(node_id);
             }
-            Action::DonePairing => self.pairing.paired = None,
+            Action::DonePairing => {
+                self.pairing.paired = None;
+                self.pairing.ceremony_id = None;
+            }
             Action::RequestPairing(_) => {
+                self.reset_pairing_flow();
                 self.modal = None;
                 self.appearance_open = false;
                 self.look.dock_open = true;
                 self.pairing.paired = None;
             }
+            Action::AnswerPairingRequest { accept: true, .. } => {
+                self.reset_pairing_flow();
+            }
             Action::PairWith(address) => {
+                self.reset_pairing_flow();
                 self.modal = None;
                 self.appearance_open = false;
                 self.look.dock_open = true;
@@ -2792,6 +2917,9 @@ impl ViewModel {
 /// is applied to the view model by the app. [`Action::wire`] is the boundary between them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    Audio(crate::audio::AudioAction),
+    /// Open the Listener mini-player without changing a remote stream.
+    OpenAudioPlayer,
     /// A GUI-only updater operation; intercepted by the app, never sent to the agent.
     Update(crate::updater::Action),
     /// Core orchestrates all peers before replacing this computer.
@@ -2809,6 +2937,7 @@ pub enum Action {
         /// Seconds the core keeps the window open (the protocol caps it at 120).
         window_s: u32,
     },
+    ClosePairingWindow,
     /// Dial the other computer's pairing address.
     PairWith(String),
     RequestPairing(ipc::RequestPairing),
@@ -3045,6 +3174,10 @@ impl Action {
                     window_s: *window_s,
                 }),
             ),
+            Action::ClosePairingWindow => (
+                Request::ClosePairingWindow,
+                Msg::ClosePairingWindow(ipc::ClosePairingWindow {}),
+            ),
             Action::RequestPairing(request) => (
                 Request::PairingRequest,
                 Msg::RequestPairing(request.clone()),
@@ -3238,7 +3371,7 @@ impl Bridge {
     /// Updater shutdown never invokes the service UI's force-stop fallback.
     pub(crate) fn shutdown_for_update(&mut self, now: Instant) {
         let id = self.view.begin_request(Request::Shutdown, now);
-        self.client.send(id, Msg::Shutdown(ipc::Shutdown {}));
+        self.send_request(id, Msg::Shutdown(ipc::Shutdown {}));
     }
 
     /// Sends one action where it belongs.
@@ -3254,7 +3387,19 @@ impl Bridge {
     /// Puts on the wire what the view model asked for itself: the automatic save, a re-read.
     fn send_outgoing(&mut self) {
         for (id, message) in self.view.take_outgoing() {
-            self.client.send(id, message);
+            self.send_request(id, message);
+        }
+    }
+
+    fn send_request(&mut self, id: u64, message: Msg) {
+        if !self.client.send(id, message) {
+            self.view.apply_op_result(
+                id,
+                ipc::OpResult {
+                    ok: false,
+                    error_code: "GUI_QUEUE_FULL".into(),
+                },
+            );
         }
     }
 
@@ -3278,18 +3423,24 @@ impl Bridge {
                     inflight.pairing_attempt = answer.attempt_id.as_slice().try_into().ok();
                 }
             }
-            self.client.send(id, message);
+            self.send_request(id, message);
             // «Обновить» on the status screen asks for the document as well as the status.
             if let Some((request, message)) = action.extra_wire() {
                 let id = self.view.begin_request(request, now);
-                self.client.send(id, message);
+                self.send_request(id, message);
             }
             return;
         }
         match action {
             Action::StartCore => {
                 self.view.begin_service_start(now);
-                self.client.start_core();
+                if !self.client.start_core() {
+                    self.view.on_core_started(Err(text(
+                        self.view.look.language,
+                        Key::GuiQueueFull,
+                    )
+                    .into()));
+                }
             }
             Action::RestartCore => self.restart_core(now),
             Action::SetAutostart(enabled) => match crate::autostart::set_enabled(enabled) {
@@ -3309,7 +3460,7 @@ impl Bridge {
                     .lan
                     .applied
                     .as_ref()
-                    .is_some_and(|applied| applied.ok) =>
+                    .is_some_and(Outcome::is_success) =>
             {
                 self.restart_core(now);
             }
@@ -3373,7 +3524,13 @@ impl Bridge {
             crate::core_exit::Step::Exited => {
                 self.restart_wait = None;
                 self.view.settings.service.restart = Some(Restart::Starting);
-                self.client.start_core_in_unit(self.restart_unit.take());
+                if !self.client.start_core_in_unit(self.restart_unit.take()) {
+                    self.view.on_core_started(Err(text(
+                        self.view.look.language,
+                        Key::GuiQueueFull,
+                    )
+                    .into()));
+                }
             }
             crate::core_exit::Step::TimedOut => {
                 // Only terminate a PID this GUI actually launched, and only once.
@@ -3440,6 +3597,7 @@ impl Bridge {
                     self.peer_pid = pid;
                     self.core_unit = unit;
                     self.view.on_connected(&endpoint);
+                    self.view.request_audio_status(Instant::now());
                     // §4 of the build spec: a fresh link asks for the status and the document.
                     self.dispatch(Action::Refresh, Instant::now());
                 }
@@ -3522,9 +3680,9 @@ enum Command {
 /// the window come alive without the user touching anything.
 pub struct GuiClient {
     /// Requests on their way to the thread; `None` after [`Drop`] closed the channel.
-    commands: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
+    commands: Option<tokio::sync::mpsc::Sender<Command>>,
     /// Frames on their way back.
-    events: tokio::sync::mpsc::UnboundedReceiver<GuiEvent>,
+    events: tokio::sync::mpsc::Receiver<GuiEvent>,
     /// The thread running the runtime; kept so the channel is not the only thing alive.
     thread: Option<std::thread::JoinHandle<()>>,
     /// Called from the client thread after every event, so the window repaints on an IPC
@@ -3536,16 +3694,23 @@ pub struct GuiClient {
 /// does not know the toolkit.
 type Wake = Box<dyn Fn() + Send + Sync>;
 
+const EVENT_CAPACITY: usize = 128;
+const COMMAND_CAPACITY: usize = 64;
+const EVENTS_PER_FRAME: usize = 32;
+
 /// The sending half of the event channel, with the wake-up that goes with every event.
 #[derive(Clone)]
 struct Events {
-    tx: tokio::sync::mpsc::UnboundedSender<GuiEvent>,
+    tx: tokio::sync::mpsc::Sender<GuiEvent>,
     wake: std::sync::Arc<std::sync::OnceLock<Wake>>,
 }
 
 impl Events {
-    fn send(&self, event: GuiEvent) -> Result<(), tokio::sync::mpsc::error::SendError<GuiEvent>> {
-        let sent = self.tx.send(event);
+    async fn send(
+        &self,
+        event: GuiEvent,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<GuiEvent>> {
+        let sent = self.tx.send(event).await;
         if sent.is_ok() {
             if let Some(wake) = self.wake.get() {
                 wake();
@@ -3562,8 +3727,8 @@ impl GuiClient {
     /// answers «не отправлено», which is exactly what the window says on that host.
     pub fn start(endpoint: Option<Endpoint>, launch: Launch) -> Self {
         let lang = Lang::from_system();
-        let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, command_rx) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        let (event_tx, events) = tokio::sync::mpsc::channel(EVENT_CAPACITY);
         let wake = std::sync::Arc::new(std::sync::OnceLock::new());
         let event_tx = Events {
             tx: event_tx,
@@ -3578,7 +3743,7 @@ impl GuiClient {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        let _ = event_tx.send(GuiEvent::Disconnected {
+                        let _ = event_tx.tx.blocking_send(GuiEvent::Disconnected {
                             why: fill_named(
                                 lang,
                                 Key::CouldNotStartTalkingToTheServiceError,
@@ -3608,7 +3773,7 @@ impl GuiClient {
     pub fn send(&self, id: u64, message: Msg) -> bool {
         self.commands.as_ref().is_some_and(|commands| {
             commands
-                .send(Command::Send {
+                .try_send(Command::Send {
                     id,
                     message: Box::new(message),
                 })
@@ -3624,21 +3789,29 @@ impl GuiClient {
     fn start_core_in_unit(&self, unit: Option<String>) -> bool {
         self.commands
             .as_ref()
-            .is_some_and(|commands| commands.send(Command::StartCore(unit)).is_ok())
+            .is_some_and(|commands| commands.try_send(Command::StartCore(unit)).is_ok())
     }
 
     /// Asks the thread to dial again now.
     pub fn connect_again(&self) -> bool {
         self.commands
             .as_ref()
-            .is_some_and(|commands| commands.send(Command::ConnectAgain).is_ok())
+            .is_some_and(|commands| commands.try_send(Command::ConnectAgain).is_ok())
     }
 
-    /// Takes everything the thread has said since the last frame was drawn.
+    /// Folds a finite batch; bounded backpressure retains every event, including terminal ones.
     pub fn drain(&mut self) -> Vec<GuiEvent> {
-        let mut events = Vec::new();
-        while let Ok(event) = self.events.try_recv() {
+        let mut events = Vec::with_capacity(EVENTS_PER_FRAME);
+        for _ in 0..EVENTS_PER_FRAME {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
             events.push(event);
+        }
+        if !self.events.is_empty() {
+            if let Some(wake) = self.wake.get() {
+                wake();
+            }
         }
         events
     }
@@ -3650,6 +3823,7 @@ impl Drop for GuiClient {
         // returns and the runtime with it. Joining here keeps the window's shutdown ordered,
         // and the thread never blocks on the network — every await in it is cancellable.
         drop(self.commands.take());
+        self.events.close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -3660,14 +3834,14 @@ impl Drop for GuiClient {
 async fn worker(
     endpoint: Option<Endpoint>,
     launch: Launch,
-    mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
+    mut commands: tokio::sync::mpsc::Receiver<Command>,
     events: Events,
 ) {
     let Some(endpoint) = endpoint else {
         // Nothing to connect to: the host has no resolvable endpoint at all. The window
         // still has to answer its buttons.
         while let Some(command) = commands.recv().await {
-            answer_offline(command, &launch, &events);
+            answer_offline(command, &launch, &events).await;
         }
         return;
     };
@@ -3675,6 +3849,9 @@ async fn worker(
     // every try, so an idle window with no service is not woken every 2 s.
     let mut last_failure: Option<String> = None;
     loop {
+        if commands.is_closed() {
+            return;
+        }
         match ::ipc::transport::connect(&endpoint).await {
             Ok(stream) => {
                 last_failure = None;
@@ -3685,24 +3862,26 @@ async fn worker(
                 #[cfg(not(unix))]
                 let pid = None;
                 let unit = pid.and_then(crate::core_exit::systemd_unit);
-                let _ = events.send(GuiEvent::Connected {
-                    endpoint: endpoint.describe(),
-                    pid,
-                    unit,
-                });
+                let _ = events
+                    .send(GuiEvent::Connected {
+                        endpoint: endpoint.describe(),
+                        pid,
+                        unit,
+                    })
+                    .await;
                 let mut link = ::ipc::GuiLink::new(stream);
                 // §4 of the build spec: on connect, ask for the status **and** the document.
                 // The app does that when it sees `Connected` (one request counter, one place
                 // that records deadlines), so this loop only carries the link.
                 if let Some(why) = serve(&mut link, &mut commands, &events).await {
-                    let _ = events.send(GuiEvent::Disconnected { why });
+                    let _ = events.send(GuiEvent::Disconnected { why }).await;
                 }
             }
             Err(error) => {
                 let why = error.to_string();
                 if last_failure.as_deref() != Some(why.as_str()) {
                     last_failure = Some(why.clone());
-                    let _ = events.send(GuiEvent::Disconnected { why });
+                    let _ = events.send(GuiEvent::Disconnected { why }).await;
                 }
             }
         }
@@ -3717,13 +3896,13 @@ async fn worker(
                     Some(Command::ConnectAgain) => break,
                     Some(Command::StartCore(unit)) => {
                         let started = launch_core_in_unit(&launch, unit.as_deref());
-                        let _ = events.send(GuiEvent::CoreStarted { started });
+                        let _ = events.send(GuiEvent::CoreStarted { started }).await;
                         // The core needs a moment before its endpoint exists; the retry below
                         // covers the rest, and on Windows `connect` already waits for a pipe.
                         wake.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(500));
                     }
                     Some(Command::Send { id, .. }) => {
-                        let _ = events.send(GuiEvent::NotSent { id });
+                        let _ = events.send(GuiEvent::NotSent { id }).await;
                     }
                 },
             }
@@ -3742,7 +3921,7 @@ async fn worker(
 /// core accepts a `ClientStream`, while the window dials a `NamedPipeClient` / `UnixStream`.
 async fn serve<S>(
     link: &mut ::ipc::GuiLink<S>,
-    commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+    commands: &mut tokio::sync::mpsc::Receiver<Command>,
     events: &Events,
 ) -> Option<String>
 where
@@ -3767,14 +3946,18 @@ where
         };
         match step {
             Step::Frame(frame) => {
-                if events.send(GuiEvent::Frame(frame)).is_err() {
+                if events.send(GuiEvent::Frame(frame)).await.is_err() {
                     return None;
                 }
             }
             Step::Failed(error) => return Some(error),
             Step::Command(None) => return None,
             Step::Command(Some(Command::Send { id, message })) => {
-                if let Err(error) = link.send(id, *message).await {
+                let sent = tokio::select! {
+                    result = link.send(id, *message) => result,
+                    () = events.tx.closed() => return None,
+                };
+                if let Err(error) = sent {
                     return Some(error.to_string());
                 }
             }
@@ -3789,21 +3972,21 @@ where
                 } else {
                     Err(text(lang, Key::TheServiceIsAlreadyRunningAndAnswering).to_owned())
                 };
-                let _ = events.send(GuiEvent::CoreStarted { started });
+                let _ = events.send(GuiEvent::CoreStarted { started }).await;
             }
         }
     }
 }
 
 /// Answers a command while no link exists.
-fn answer_offline(command: Command, launch: &Launch, events: &Events) {
+async fn answer_offline(command: Command, launch: &Launch, events: &Events) {
     match command {
         Command::Send { id, .. } => {
-            let _ = events.send(GuiEvent::NotSent { id });
+            let _ = events.send(GuiEvent::NotSent { id }).await;
         }
         Command::StartCore(unit) => {
             let started = launch_core_in_unit(launch, unit.as_deref());
-            let _ = events.send(GuiEvent::CoreStarted { started });
+            let _ = events.send(GuiEvent::CoreStarted { started }).await;
         }
         Command::ConnectAgain => {}
     }
@@ -4235,9 +4418,22 @@ pub fn spaced_code(code: &str) -> String {
 /// The name of a message a GUI should never receive, for a log line.
 fn message_name(msg: &Msg) -> &'static str {
     match msg {
+        Msg::GetAudioStatus(_) => "GetAudioStatus",
+        Msg::SetAudio(_) => "SetAudio",
+        Msg::SetSystemAudioSharing(_) => "SetSystemAudioSharing",
+        Msg::StartAudio(_) => "StartAudio",
+        Msg::StopAudio(_) => "StopAudio",
+        Msg::SetMicrophoneMute(_) => "SetMicrophoneMute",
+        Msg::SetPtt(_) => "SetPtt",
+        Msg::AudioStatus(_) => "AudioStatus",
+        Msg::ListAudioDevices(_) => "ListAudioDevices",
+        Msg::AudioDevices(_) => "AudioDevices",
+        Msg::SetAudioPeerGain(_) => "SetAudioPeerGain",
+        Msg::SendMediaCommand(_) => "SendMediaCommand",
         Msg::GetStatus(_) => "GetStatus",
         Msg::GetTopology(_) => "GetTopology",
         Msg::StartPairing(_) => "StartPairing",
+        Msg::ClosePairingWindow(_) => "ClosePairingWindow",
         Msg::PairWith(_) => "PairWith",
         Msg::RequestPairing(_) => "RequestPairing",
         Msg::AnswerPairingRequest(_) => "AnswerPairingRequest",
@@ -4284,6 +4480,8 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::OpResult(_) => "OpResult",
         Msg::TopologyDoc(_) => "TopologyDoc",
         Msg::PendingEdits(_) => "PendingEdits",
+        Msg::GetAudioArtwork(_) => "GetAudioArtwork",
+        Msg::AudioArtwork(_) => "AudioArtwork",
         Msg::PairingWindow(_) => "PairingWindow",
     }
 }
@@ -4291,6 +4489,7 @@ fn message_name(msg: &Msg) -> &'static str {
 /// What a code means, in a sentence the owner can act on.
 fn code_label(lang: Lang, code: &str) -> String {
     match code {
+        "GUI_QUEUE_FULL" => text(lang, Key::GuiQueueFull).to_owned(),
         "" => text(lang, Key::NoCode).to_owned(),
         "EMERGENCY_HOTKEY" => text(lang, Key::NoEmergencyKey).to_owned(),
         "RECEIVER_TAKEOVER" => text(lang, Key::TheSessionCannotBeEndedWithPhysicalInput).to_owned(),
@@ -4311,6 +4510,7 @@ fn code_label(lang: Lang, code: &str) -> String {
         "CLIPBOARD_DISABLED" => text(lang, Key::TheClipboardDidNotTurnOn).to_owned(),
         "EXPORT_FAILED" => text(lang, Key::CouldNotWriteTheDiagnosticsFile).to_owned(),
         "PAIRING_FAILED" => text(lang, Key::ThePairingCouldNotBeAgreed).to_owned(),
+        "PAIRING_CANCELLED" => text(lang, Key::PairingCancelled).to_owned(),
         "PAIRING_GONE" => text(lang, Key::ThePairingWindowIsAlreadyClosed).to_owned(),
         "PAIRING_WINDOW_OPEN" => text(lang, Key::ThePairingWindowIsAlreadyOpen).to_owned(),
         "NO_WINDOW" => text(lang, Key::ThePairingWindowIsNotOpen).to_owned(),
@@ -4355,7 +4555,9 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::Shutdown => text(lang, Key::TheServiceIsStopping2).to_owned(),
         Request::ExportDiagnostics => text(lang, Key::TheDiagnosticsAreSaved).to_owned(),
         Request::StartPairing => text(lang, Key::ThePairingWindowIsOpen).to_owned(),
+        Request::ClosePairingWindow => text(lang, Key::ThePairingWindowIsClosed).to_owned(),
         Request::GetStatus | Request::GetTopology => text(lang, Key::TheCoreAnswered).to_owned(),
+        Request::Audio(_) => text(lang, Key::AudioSettings).to_owned(),
     }
 }
 
@@ -4400,8 +4602,8 @@ mod restart_tests {
                 ..Default::default()
             },
         );
-        let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
-        let (_events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        let (_events, receiver) = tokio::sync::mpsc::channel(EVENT_CAPACITY);
         let client = GuiClient {
             commands: Some(commands),
             events: receiver,
@@ -4451,19 +4653,26 @@ mod restart_tests {
             "timeout never launches a duplicate"
         );
         assert!(bridge.view.settings.service.restart.is_none());
-        assert!(!bridge.view.settings.service.line.as_ref().unwrap().ok);
+        assert!(!bridge
+            .view
+            .settings
+            .service
+            .line
+            .as_ref()
+            .unwrap()
+            .is_success());
     }
 
     #[tokio::test]
     async fn systemd_reconnection_before_queued_start_is_success_not_a_second_launch() {
         let (stream, _peer) = tokio::io::duplex(128);
         let mut link = ::ipc::GuiLink::new(stream);
-        let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
         commands
-            .send(Command::StartCore(Some("fixture.service".into())))
+            .try_send(Command::StartCore(Some("fixture.service".into())))
             .unwrap();
         drop(commands);
-        let (tx, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut receiver) = tokio::sync::mpsc::channel(EVENT_CAPACITY);
         let events = Events {
             tx,
             wake: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -4477,4 +4686,153 @@ mod restart_tests {
         ));
         assert!(receiver.try_recv().is_err());
     }
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    fn client() -> (GuiClient, Events) {
+        let (commands, _requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        let (tx, events) = tokio::sync::mpsc::channel(EVENT_CAPACITY);
+        let wake = std::sync::Arc::new(std::sync::OnceLock::new());
+        (
+            GuiClient {
+                commands: Some(commands),
+                events,
+                thread: None,
+                wake: wake.clone(),
+            },
+            Events { tx, wake },
+        )
+    }
+
+    #[tokio::test]
+    async fn bounded_ingress_backpressures_without_dropping_replies_or_disconnects() {
+        let (mut client, events) = client();
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        client.set_wake({
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        for id in 1..=EVENT_CAPACITY {
+            events
+                .send(GuiEvent::Frame(Box::new(GuiFrame {
+                    request_id: id as u64,
+                    msg: Some(Msg::OpResult(ipc::OpResult {
+                        ok: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })))
+                .await
+                .unwrap();
+        }
+        assert_eq!(events.tx.capacity(), 0);
+        let terminal = tokio::spawn(async move {
+            events
+                .send(GuiEvent::Disconnected {
+                    why: "terminal".into(),
+                })
+                .await
+                .unwrap();
+            events
+                .send(GuiEvent::Connected {
+                    endpoint: "new epoch".into(),
+                    pid: None,
+                    unit: None,
+                })
+                .await
+                .unwrap();
+        });
+        let before = wakes.load(std::sync::atomic::Ordering::Relaxed);
+        let first = client.drain();
+        assert_eq!(first.len(), EVENTS_PER_FRAME);
+        assert!(
+            wakes.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "backlog explicitly repaints"
+        );
+        let mut seen = first;
+        while !client.events.is_empty() {
+            let batch = client.drain();
+            assert!(batch.len() <= EVENTS_PER_FRAME);
+            seen.extend(batch);
+        }
+        terminal.await.unwrap();
+        seen.extend(client.drain());
+        assert_eq!(seen.len(), EVENT_CAPACITY + 2);
+        for (index, event) in seen[..EVENT_CAPACITY].iter().enumerate() {
+            assert!(
+                matches!(event, GuiEvent::Frame(frame) if frame.request_id == (index + 1) as u64)
+            );
+        }
+        assert!(
+            matches!(&seen[EVENT_CAPACITY], GuiEvent::Disconnected { why } if why == "terminal")
+        );
+        assert!(matches!(
+            &seen[EVENT_CAPACITY + 1],
+            GuiEvent::Connected { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn closing_gui_cancels_a_blocked_outgoing_write() {
+        let (stream, _unread_peer) = tokio::io::duplex(1);
+        let mut link = ::ipc::GuiLink::new(stream);
+        let (commands, mut requests) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+        commands
+            .try_send(Command::Send {
+                id: 1,
+                message: Box::new(Msg::GetStatus(ipc::GetStatus {})),
+            })
+            .unwrap();
+        let (tx, receiver) = tokio::sync::mpsc::channel(EVENT_CAPACITY);
+        let events = Events {
+            tx,
+            wake: std::sync::Arc::new(std::sync::OnceLock::new()),
+        };
+        let serving = serve(&mut link, &mut requests, &events);
+        let close = async {
+            tokio::task::yield_now().await;
+            drop(receiver);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(serving, close)
+        })
+        .await
+        .expect("GUI drop must not join a blocked IPC writer forever");
+        assert!(result.is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_full_outgoing_queue_rejects_visibly_without_leaving_an_inflight_request() {
+    let (commands, _receiver) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+    let (_events, events) = tokio::sync::mpsc::channel(EVENT_CAPACITY);
+    let client = GuiClient {
+        commands: Some(commands),
+        events,
+        thread: None,
+        wake: std::sync::Arc::new(std::sync::OnceLock::new()),
+    };
+    for id in 0..COMMAND_CAPACITY {
+        assert!(client.send(id as u64, Msg::GetStatus(ipc::GetStatus {})));
+    }
+    assert!(!client.send(999, Msg::GetStatus(ipc::GetStatus {})));
+    let view = ViewModel::new(
+        CoreEndpoint::Ready {
+            description: "fixture".into(),
+        },
+        LocalConfig::default(),
+    );
+    let mut bridge = Bridge::new(view, client);
+    bridge.dispatch(Action::Claim, Instant::now());
+    assert!(bridge.view.inflight.is_empty());
+    assert_eq!(
+        bridge.view.outcome.as_ref().unwrap().text,
+        text(bridge.view.look.language, Key::GuiQueueFull)
+    );
 }

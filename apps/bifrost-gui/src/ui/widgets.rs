@@ -213,12 +213,12 @@ pub enum Kind {
     Link,
 }
 
-fn brighten(c: Color32, by: f32) -> Color32 {
+pub(super) fn brighten(c: Color32, by: f32) -> Color32 {
     let f = |v: u8| (f32::from(v) * by).min(255.0).round() as u8;
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
-fn dim(c: Color32) -> Color32 {
+pub(super) fn dim(c: Color32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (f32::from(c.a()) * 0.45) as u8)
 }
 
@@ -302,6 +302,9 @@ fn button_sized(
     });
     if enabled {
         response.clone().on_hover_cursor(CursorIcon::PointingHand);
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
     }
     if !ui.is_rect_visible(rect) {
         return response;
@@ -403,7 +406,7 @@ pub fn seg(ui: &mut Ui, pal: &Palette, items: &[&str], on: usize) -> Option<usiz
         .collect();
     let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 28.0).collect();
     let total = widths.iter().sum::<f32>() + 2.0 * (items.len().saturating_sub(1)) as f32 + 6.0;
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(total, 44.0), Sense::hover());
+    let (outer, response) = ui.allocate_exact_size(Vec2::new(total, 44.0), Sense::hover());
     let rounding = pal.rad_btn(44.0 + 6.0);
     ui.painter()
         .rect(outer, rounding, pal.bg2, pal.hairline(), StrokeKind::Inside);
@@ -413,7 +416,7 @@ pub fn seg(ui: &mut Ui, pal: &Palette, items: &[&str], on: usize) -> Option<usiz
     for width in &widths[..on] {
         target_x += width + 2.0;
     }
-    let id = ui.id().with(("seg-pill", items));
+    let id = response.id;
     let x = ui
         .ctx()
         .animate_value_with_time(id.with("x"), target_x, SEG_SLIDE);
@@ -441,7 +444,7 @@ pub fn seg(ui: &mut Ui, pal: &Palette, items: &[&str], on: usize) -> Option<usiz
         let cell = Rect::from_min_size(Pos2::new(x, outer.min.y + 3.0), Vec2::new(widths[i], 38.0));
         x += widths[i] + 2.0;
         let response = ui
-            .interact(cell, ui.id().with(("seg", i, items[i])), Sense::click())
+            .interact(cell, id.with(i), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         response.widget_info(|| {
             egui::WidgetInfo::selected(
@@ -451,6 +454,9 @@ pub fn seg(ui: &mut Ui, pal: &Palette, items: &[&str], on: usize) -> Option<usiz
                 items[i],
             )
         });
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
         if response.clicked() {
             clicked = Some(i);
         }
@@ -467,6 +473,14 @@ pub fn seg(ui: &mut Ui, pal: &Palette, items: &[&str], on: usize) -> Option<usiz
             cell.center().y - galley.size().y / 2.0,
         );
         painter.add(egui::epaint::TextShape::new(at, Arc::clone(galley), ink));
+        if response.has_focus() {
+            painter.rect_stroke(
+                cell,
+                pal.rad_btn(cell.height()),
+                Stroke::new(2.0, pal.accent),
+                StrokeKind::Inside,
+            );
+        }
     }
     clicked
 }
@@ -631,6 +645,10 @@ pub fn duo(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// The icons of the rail and the top bar, in the 22-unit box of the mockup's SVGs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    /// Remote system audio.
+    Audio,
+    /// Audio settings, distinct from the speaker glyph of the popup player.
+    Headphones,
     /// «Пары».
     Pairs,
     /// «Клавиши».
@@ -652,11 +670,32 @@ pub enum Icon {
 enum Prim {
     Rect(f32, f32, f32, f32, f32),
     Line(&'static [(f32, f32)]),
+    /// A circular arc: centre, radius, start and end in degrees, clockwise in screen space.
+    Arc(f32, f32, f32, f32, f32),
 }
 
 fn prims(icon: Icon) -> &'static [Prim] {
-    use Prim::{Line, Rect as R};
+    use Prim::{Arc, Line, Rect as R};
     match icon {
+        // A headband that is one continuous arch, not a faceted loop, and two ear cups that
+        // straddle where the arch ends. 22 grid, inset 3, one stroke weight.
+        Icon::Headphones => &[
+            Arc(11.0, 11.5, 6.0, 180.0, 360.0),
+            R(3.2, 10.3, 3.6, 7.2, 1.8),
+            R(15.2, 10.3, 3.6, 7.2, 1.8),
+        ],
+        Icon::Audio => &[
+            Line(&[
+                (3.0, 9.0),
+                (7.0, 9.0),
+                (12.0, 5.0),
+                (12.0, 17.0),
+                (7.0, 13.0),
+                (3.0, 13.0),
+                (3.0, 9.0),
+            ]),
+            Line(&[(16.0, 7.0), (19.0, 11.0), (16.0, 15.0)]),
+        ],
         Icon::Pairs => &[
             R(2.75, 7.75, 7.5, 6.5, 1.5),
             R(11.75, 7.75, 7.5, 6.5, 1.5),
@@ -740,7 +779,7 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, size: f32, color
     let s = size / view;
     let origin = Pos2::new(c.x - size / 2.0, c.y - size / 2.0);
     let at = |x: f32, y: f32| Pos2::new(origin.x + x * s, origin.y + y * s);
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(if icon == Icon::Headphones { 1.7 } else { 1.5 }, color);
     for prim in prims(icon) {
         match prim {
             Prim::Rect(x, y, w, h, r) => {
@@ -756,6 +795,18 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, size: f32, color
             }
             Prim::Line(points) => {
                 let pts: Vec<Pos2> = points.iter().map(|(x, y)| at(*x, *y)).collect();
+                painter.add(Shape::line(pts, stroke));
+            }
+            Prim::Arc(cx, cy, radius, from, to) => {
+                // One point per two degrees: at the 20 pt rail size that is under a pixel of
+                // chord error, and the arc stays a vector curve rather than a visible polygon.
+                let steps = ((to - from).abs() / 2.0).ceil().max(1.0) as usize;
+                let pts: Vec<Pos2> = (0..=steps)
+                    .map(|i| {
+                        let a = (from + (to - from) * i as f32 / steps as f32).to_radians();
+                        at(cx + radius * a.cos(), cy + radius * a.sin())
+                    })
+                    .collect();
                 painter.add(Shape::line(pts, stroke));
             }
         }

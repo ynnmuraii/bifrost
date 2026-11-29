@@ -218,6 +218,9 @@ pub struct Config {
     /// `[clipboard]`.
     #[serde(default)]
     pub clipboard: ClipboardConfig,
+    /// Explicit opt-in audio preferences; omitted until configured.
+    #[serde(default, skip_serializing_if = "crate::audio::AudioConfig::is_default")]
+    pub audio: crate::audio::AudioConfig,
     /// `[ui]`.
     #[serde(default)]
     pub ui: UiConfig,
@@ -251,6 +254,7 @@ impl Default for Config {
             timing: TimingConfig::default(),
             input: InputConfig::default(),
             clipboard: ClipboardConfig::default(),
+            audio: crate::audio::AudioConfig::default(),
             ui: UiConfig::default(),
             appearance: AppearanceConfig::default(),
             game_guard: crate::game_guard::GameGuardConfig::default(),
@@ -418,6 +422,7 @@ impl Config {
         self.timing.validate()?;
         self.input.validate()?;
         self.clipboard.validate()?;
+        self.audio.validate()?;
         self.log.validate()?;
         self.topology.validate()?;
         Ok(())
@@ -434,15 +439,25 @@ impl Config {
     /// still parses and validates may replace the backup. A damaged or half-written
     /// primary therefore cannot destroy the copy [`Config::load`] would fall back to, and
     /// the next successful save leaves both copies usable.
+    ///
+    /// The first non-default audio save preserves an existing audio-free document
+    /// as `.pre-audio`, without replacing an existing backup. A manually authored
+    /// audio-bearing file has no pre-audio image: downgrade requires explicitly
+    /// restoring an older document or removing all audio tables.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), ConfigError> {
         let text = self.to_toml()?;
+        let path = path.as_ref();
+        // Locked writers keep preservation inside their read/modify/write lock.
+        if !self.audio.is_default() {
+            crate::save::preserve_pre_audio(path)?;
+        }
         let accepts = |previous: &str| {
             Config::from_str(previous)
                 .and_then(|config| config.validate())
                 .is_ok()
         };
         crate::save_atomic_with(
-            path.as_ref(),
+            path,
             &text,
             crate::SaveOptions {
                 previous_is_usable: Some(&accepts),

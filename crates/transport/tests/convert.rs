@@ -1069,6 +1069,34 @@ fn image_clipboard_capability_is_independent_and_unknown_bits_are_ignored() {
 }
 
 #[test]
+fn audio_capabilities_are_independent_optional_flags_and_unknown_bits_are_ignored() {
+    let mut hello = wire::Hello {
+        node_id: some_owner().as_bytes().to_vec(),
+        ..Default::default()
+    };
+    for mask in 0u8..16 {
+        hello.capabilities = vec![999_999];
+        for (bit, capability) in [(1, 16), (2, 17), (4, 20), (8, 19)] {
+            if mask & bit != 0 {
+                hello.capabilities.push(capability);
+            }
+        }
+        assert!(protocol::validate::hello(&hello).is_ok());
+        let info = PeerInfo::from_hello(&hello).unwrap();
+        assert_eq!(info.audio_control, mask & 1 != 0);
+        assert_eq!(info.system_audio_source, mask & 2 != 0);
+        assert_eq!(info.audio_listener, mask & 4 != 0);
+        assert_eq!(info.audio_focus_report, mask & 8 != 0);
+        assert_eq!(info.capabilities, fr::Capabilities::default());
+        assert!(!info.text_clipboard && !info.image_clipboard);
+    }
+    hello.capabilities.clear();
+    let legacy = PeerInfo::from_hello(&hello).unwrap();
+    assert!(!legacy.audio_control && !legacy.system_audio_source && !legacy.audio_listener);
+    assert!(!legacy.audio_focus_report);
+}
+
+#[test]
 fn clipboard_session_epoch_is_capability_gated_and_exactly_sixteen_bytes() {
     let mut hello = wire::Hello {
         node_id: some_owner().as_bytes().to_vec(),
@@ -1171,4 +1199,35 @@ fn clipboard_routing_conversion_validates_metadata_and_lease_scope() {
         ..Default::default()
     }));
     assert!(inbound_from_envelope(&envelope).is_err());
+}
+
+#[test]
+fn capability_changes_are_bounded_before_they_are_copied() {
+    use transport::convert::{inbound_from_envelope, Inbound};
+    let limit = protocol::limits::MAX_HELLO_CAPABILITIES;
+    let mut envelope = wire::Envelope {
+        payload: Some(wire::envelope::Payload::CapabilitiesChanged(
+            wire::CapabilitiesChanged {
+                capabilities: vec![999; limit],
+            },
+        )),
+        ..Default::default()
+    };
+    assert_eq!(
+        inbound_from_envelope(&envelope),
+        Ok(Inbound::CapabilitiesChanged(vec![999; limit]))
+    );
+    envelope.payload = Some(wire::envelope::Payload::CapabilitiesChanged(
+        wire::CapabilitiesChanged {
+            capabilities: vec![999; limit + 1],
+        },
+    ));
+    let Err(ConvertError::Violation(violation)) = inbound_from_envelope(&envelope) else {
+        panic!("overbound capability change must be a wire violation");
+    };
+    assert_eq!(
+        violation,
+        protocol::validate::Violation::TooManyCapabilities { got: limit + 1 }
+    );
+    assert_eq!(violation.error_code(), wire::ErrorCode::InvalidFrame);
 }

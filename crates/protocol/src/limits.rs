@@ -46,9 +46,9 @@ pub const ALPN_PAIR_REQUEST: &str = "bifrost/pair-request/1";
 pub const PROTOCOL_MAJOR: u32 = 1;
 /// Wire minor version.
 ///
-/// Reset to 0 with the 0.4.0 major bump. `crates/transport/src/clipboard.rs`
-/// still requires an exact major **and** minor, so a future minor bump still
-/// breaks the clipboard channel until that check is capability-gated.
+/// Reset to 0 with the 0.4.0 major bump. Parent-bound clipboard channels stamp
+/// and validate the input link's exact major and negotiated minor; optional
+/// additions remain capability-gated rather than requiring a minor bump.
 pub const PROTOCOL_MINOR: u32 = 0;
 
 /// `Envelope` frame body limit on the input/control channel: 1..=65536 bytes.
@@ -59,6 +59,17 @@ pub const MAX_FRAME_CLIPBOARD: usize = 32_768;
 pub const MAX_FRAME_PAIRING: usize = 8_192;
 /// `AgentFrame`/`GuiFrame` body limit on local IPC: 65536 bytes.
 pub const MAX_FRAME_IPC: usize = 65_536;
+
+/// Complete encoded AudioControl ceiling, independent of the input frame ceiling.
+pub const MAX_AUDIO_CONTROL_BYTES: usize = 2_048;
+pub const MAX_AUDIO_ARTWORK_BYTES: usize = 49_152;
+pub const MAX_AUDIO_ARTWORK_CHUNK: usize = 1_024;
+pub const MAX_AUDIO_ARTWORK_EDGE: u32 = 192;
+pub const MAX_AUDIO_MEDIA_VERSIONS: usize = 4;
+pub const AUDIO_CONTROL_VERSION: u32 = 1;
+pub const AUDIO_CONTROL_TTL_MS: u32 = 3_000;
+pub const AUDIO_DIRECTION_SEND: u32 = 1;
+pub const AUDIO_DIRECTION_RECEIVE: u32 = 2;
 
 /// Text payload hard cap, never widened by image support.
 pub const MAX_CLIPBOARD_PAYLOAD_BYTES: u64 = 1_048_576;
@@ -90,6 +101,13 @@ pub const LEASE_ID_LEN: usize = 16;
 pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
 /// `Hello.displays` maximum length.
 pub const MAX_HELLO_DISPLAYS: usize = 16;
+/// Maximum advertised capability wire entries, counting unknown values and duplicates.
+///
+/// The <=22 assigned/planned capabilities leave headroom within this 64-entry bound.
+/// Growing the bound requires a major/minor-gated wire contract change.
+pub const MAX_HELLO_CAPABILITIES: usize = 64;
+/// Maximum Hello requirements; bounds duplicate and offer membership scans.
+pub const MAX_REQUIRED_CAPABILITIES: usize = 32;
 
 /// Hard membership cap `N_max = 4`; a fifth node is refused with
 /// `ERROR_CODE_MEMBERSHIP_FULL`.

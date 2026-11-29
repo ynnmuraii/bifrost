@@ -963,7 +963,7 @@ mod tests {
         .unwrap();
         let parent = [3; 16];
         endpoint
-            .on_link_up(owner_id, parent, true, "127.0.0.1".parse().unwrap())
+            .on_link_up(owner_id, parent, (1, 0), true, "127.0.0.1".parse().unwrap())
             .await;
         let bytes = b"synthetic test item";
         endpoint
@@ -1005,7 +1005,14 @@ mod tests {
             .expect("a carried local copy");
         origin.session.clipboard_links.insert(
             owner_id,
-            (parent, true, false, "127.0.0.1".parse().unwrap(), None),
+            (
+                parent,
+                (1, 0),
+                true,
+                false,
+                "127.0.0.1".parse().unwrap(),
+                None,
+            ),
         );
         origin.session.clipboard = Some(endpoint);
         owner.session.clipboard_follow.routing.copy(item);

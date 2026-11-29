@@ -43,10 +43,26 @@ pub enum LinkDownReason {
     Timeout,
     /// A framing, sequence or conversion violation; the link is closed.
     Protocol(String),
+    /// The peer's implementation cannot satisfy the Hello contract.
+    Incompatible,
+    /// A fatal wire refusal requested a bounded graceful close.
+    ProtocolRefused(wire::ErrorCode),
     /// Socket error.
     Io(String),
     /// Refused: the workspace is already at `max_members`.
     MembershipFull,
+}
+
+impl LinkDownReason {
+    fn permits_graceful_close(&self) -> bool {
+        matches!(
+            self,
+            Self::LocalClosed
+                | Self::Incompatible
+                | Self::ProtocolRefused(_)
+                | Self::MembershipFull
+        )
+    }
 }
 
 /// What the application sees from a link.
@@ -69,12 +85,16 @@ pub enum LinkEvent {
     Up {
         /// The peer.
         peer: NodeId,
+        /// This local link incarnation; consumers must ignore stale replacement events.
+        generation: [u8; 16],
         /// Its `Hello` gossip.
         hello: PeerInfo,
         /// The negotiated `connection_id`: the dialer's random 16 bytes, which the acceptor
         /// adopts. Every `Envelope` of this link carries it, and a clipboard channel is bound
         /// to it as its parent (`docs/05-protocol.md`, «Clipboard канал»).
         connection_id: [u8; 16],
+        /// Exact major and negotiated minor inherited by parent-bound channels.
+        version: (u32, u32),
         /// The peer's address on this connection. A listener the peer owns — the clipboard
         /// one — is reached at *this* address's IP with the port the peer advertises, not at
         /// the address a trust record remembers (`docs/05-protocol.md`, «Clipboard канал»).
@@ -91,6 +111,8 @@ pub enum LinkEvent {
     Down {
         /// The peer.
         peer: NodeId,
+        /// The local link incarnation that ended.
+        generation: [u8; 16],
         /// Why.
         reason: LinkDownReason,
     },
@@ -176,6 +198,14 @@ impl Stream {
 pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<wire::Envelope, TransportError> {
+    read_frame_detailed(reader)
+        .await
+        .map(|(envelope, _)| envelope)
+}
+
+async fn read_frame_detailed<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(wire::Envelope, Option<validate::AudioViolation>), TransportError> {
     let mut prefix = [0u8; 4];
     reader.read_exact(&mut prefix).await?;
     let length = u32::from_be_bytes(prefix) as usize;
@@ -188,9 +218,12 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     let mut framed = vec![0u8; 4 + length];
     framed[..4].copy_from_slice(&prefix);
     reader.read_exact(&mut framed[4..]).await?;
-    decode_message::<wire::Envelope>(Channel::InputControl, &framed)
+    let audio_violation = validate::audio_control_wire_size(&framed[4..])
+        .map_err(|error| TransportError::Protocol(format!("{error:?}")))?;
+    let envelope = decode_message::<wire::Envelope>(Channel::InputControl, &framed)
         .map_err(|error| TransportError::Protocol(format!("{error:?}")))?
-        .ok_or_else(|| TransportError::Protocol("incomplete frame".into()))
+        .ok_or_else(|| TransportError::Protocol("incomplete frame".into()))?;
+    Ok((envelope, audio_violation))
 }
 
 /// The input stream is terminal after either deadline; partial frames are never resumed.
@@ -280,7 +313,7 @@ mod tests {
                 ..Default::default()
             };
             write_frame(&mut sender, &envelope).await.unwrap();
-            let (decoded, _) = frames_rx.recv().await.unwrap().unwrap();
+            let (decoded, _, _) = frames_rx.recv().await.unwrap().unwrap();
             let raw = format!("{:?}", counters.lease_challenge_trace([7; 16]));
             let raw_stage = match &decoded.payload {
                 Some(wire::envelope::Payload::LeaseChallenge(_)) => "challenge_raw_decode",
@@ -613,6 +646,7 @@ fn edge_snapshot(counters: &[AtomicU64; 6]) -> input_model::EdgeCounters {
 pub struct LinkHandle {
     peer: NodeId,
     local: NodeId,
+    auxiliary: Arc<crate::auxiliary::AuxiliaryState>,
     queue: Arc<InputQueue>,
     terminal: tokio::sync::watch::Sender<Option<LinkDownReason>>,
     dropped_motion: Arc<AtomicU64>,
@@ -628,6 +662,11 @@ pub struct LinkHandle {
 }
 
 impl LinkHandle {
+    /// A revocable key-derivation view, available only after validated runtime Hello.
+    pub fn auxiliary_secret(&self) -> Option<crate::AuxiliarySecret> {
+        self.auxiliary.handle()
+    }
+
     /// Published aggregate diagnostics contain durations and counters only.
     pub fn input_metrics(&self) -> crate::input_metrics::InputMetricsSnapshot {
         self.metrics
@@ -782,6 +821,32 @@ impl LinkHandle {
         }
     }
 
+    /// Requires current bilateral opt-in capability, not merely implementation support.
+    /// An audio validation/admission error never terminates a healthy input link.
+    pub async fn send_audio_control(
+        &self,
+        message: wire::AudioControl,
+    ) -> Result<(), TransportError> {
+        validate::audio_control(&message).map_err(TransportError::Audio)?;
+        if !self.queue.audio_allowed(&message) {
+            return Err(TransportError::Audio(validate::AudioViolation::Capability));
+        }
+        if let Some(wire::audio_control::Body::Offer(offer)) = &message.body {
+            let binding = self
+                .auxiliary_secret()
+                .ok_or(TransportError::Audio(
+                    validate::AudioViolation::ParentConnection,
+                ))?
+                .binding();
+            if offer.parent_connection_id.as_slice() != binding.connection_id {
+                return Err(TransportError::Audio(
+                    validate::AudioViolation::ParentConnection,
+                ));
+            }
+        }
+        self.admit(self.queue.push(Outbound::AudioControl(message)))
+    }
+
     pub async fn send_capabilities(&self, capabilities: Vec<i32>) -> Result<(), TransportError> {
         self.admit(self.queue.push(Outbound::CapabilitiesChanged(capabilities)))
     }
@@ -902,6 +967,22 @@ impl LinkHandle {
         Arc::clone(&self.lease_diagnostics)
     }
 
+    /// Seals a refused runtime link, flushing only its terminal refusal within the close budget.
+    pub(crate) fn refuse_membership(&self, connection_id: [u8; 16]) {
+        self.auxiliary.invalidate();
+        let (reply, _flushed) = tokio::sync::oneshot::channel();
+        if self
+            .queue
+            .refuse(connection_id, wire::ErrorCode::MembershipFull, 0, reply)
+            .is_err()
+        {
+            self.close();
+            return;
+        }
+        self.queue.begin_close();
+        set_terminal_once(&self.terminal, || LinkDownReason::MembershipFull);
+    }
+
     #[cfg(test)]
     pub(crate) fn for_counter_test(peer: NodeId) -> Self {
         let (terminal, _) = tokio::sync::watch::channel(None);
@@ -911,6 +992,7 @@ impl LinkHandle {
             terminal,
             local: NodeId::new([0; 32]),
             dropped_motion: Arc::new(AtomicU64::new(0)),
+            auxiliary: Arc::new(crate::auxiliary::AuxiliaryState::new()),
             lease_diagnostics: Arc::new(LeaseTransportCounters::default()),
             metrics: Arc::new(Mutex::new(InputMetrics::default())),
             ack_tracker: Arc::new(Mutex::new(AckTracker::default())),
@@ -922,6 +1004,7 @@ impl LinkHandle {
     /// Requests bounded drain and Shutdown without waiting for queue capacity.
     pub fn close(&self) {
         self.queue.begin_close();
+        self.auxiliary.invalidate();
         self.shutdown.notify_one();
     }
 }
@@ -949,11 +1032,15 @@ pub enum LinkReport {
         hello: PeerInfo,
         /// The negotiated `connection_id` (see [`LinkEvent::Up`]).
         connection_id: [u8; 16],
+        /// Exact major and negotiated minor.
+        version: (u32, u32),
         /// The peer's address on this connection (see [`LinkEvent::Up`]).
         remote: SocketAddr,
     },
     /// A focus/lease message.
     Message {
+        /// The exact admitted link generation, not merely the authenticated peer.
+        key: [u8; 16],
         /// The peer.
         peer: NodeId,
         /// The message, in the layer that owns it.
@@ -1001,6 +1088,7 @@ pub struct LinkConfig {
 /// Spawns independent reader, coordinator and writer tasks.
 pub fn spawn(config: LinkConfig) -> Result<Link, TransportError> {
     let queue = Arc::new(InputQueue::new(config.queue_capacity));
+    queue.set_local_audio(&config.local_hello.capabilities);
     let (terminal, _) = tokio::sync::watch::channel(None);
     let diagnostics = Arc::new(LeaseTransportCounters::default());
     let metrics = Arc::new(Mutex::new(InputMetrics::default()));
@@ -1009,6 +1097,7 @@ pub fn spawn(config: LinkConfig) -> Result<Link, TransportError> {
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let handle = LinkHandle {
         peer: config.peer,
+        auxiliary: Arc::new(crate::auxiliary::AuxiliaryState::new()),
         queue,
         terminal,
         local: config.local,
@@ -1029,10 +1118,12 @@ struct LinkTaskLifetime {
     writer: tokio::task::AbortHandle,
     queue: Arc<InputQueue>,
     terminal: tokio::sync::watch::Sender<Option<LinkDownReason>>,
+    auxiliary: Arc<crate::auxiliary::AuxiliaryState>,
 }
 
 impl Drop for LinkTaskLifetime {
     fn drop(&mut self) {
+        self.auxiliary.invalidate();
         self.reader.abort();
         self.writer.abort();
         self.queue.abort();
@@ -1046,6 +1137,7 @@ async fn run(config: LinkConfig, handle: LinkHandle) {
     let LinkHandle {
         queue,
         terminal,
+        auxiliary,
         lease_diagnostics: diagnostics,
         metrics,
         ack_tracker: tracker,
@@ -1090,6 +1182,15 @@ async fn run(config: LinkConfig, handle: LinkHandle) {
         HelloHandshake::acceptor(limits::PROTOCOL_MAJOR, limits::PROTOCOL_MINOR)
     };
     let remote = stream.peer_addr().ok();
+    // Export once from the authenticated runtime input TLS connection, before split.
+    let pending_auxiliary = match crate::auxiliary::export(&stream) {
+        Ok(root) => Some(root),
+        Err(_) => {
+            auxiliary.invalidate();
+            tracing::warn!(peer = ?peer, "optional auxiliary key binding unavailable");
+            None
+        }
+    };
     let (reader, writer) = tokio::io::split(stream);
     let (frames_tx, mut frames_rx) = mpsc::channel(8);
     let reader_task = tokio::spawn(read_loop(reader, frames_tx, Arc::clone(&diagnostics)));
@@ -1114,6 +1215,7 @@ async fn run(config: LinkConfig, handle: LinkHandle) {
         writer: writer_task.abort_handle(),
         queue: Arc::clone(&queue),
         terminal: terminal.clone(),
+        auxiliary: auxiliary.clone(),
     };
     let mut state = LinkState::new(
         peer,
@@ -1124,6 +1226,7 @@ async fn run(config: LinkConfig, handle: LinkHandle) {
         Arc::clone(&metrics),
         Arc::clone(&tracker),
     );
+    state.auxiliary = pending_auxiliary.map(|root| (auxiliary, root));
     state.remote = remote;
     let mut failure = terminal.subscribe();
     let initial = if direction.is_outgoing() {
@@ -1161,14 +1264,14 @@ async fn run(config: LinkConfig, handle: LinkHandle) {
                             }
                             break reason_from(error);
                         }
-                        Some(Ok((envelope, decoded_at))) => {
+                        Some(Ok((envelope, audio_violation, decoded_at))) => {
                             metrics.lock().unwrap_or_else(|e| e.into_inner())
                                 .record(Stage::InboundDispatch, duration_us(tokio::time::Instant::now().duration_since(decoded_at)));
                             let outcome = tokio::select! {
                                 biased;
                                 _ = failure.changed() => Err(failure.borrow().clone().unwrap_or(LinkDownReason::LocalClosed)),
                                 () = shutdown.notified() => Err(LinkDownReason::LocalClosed),
-                                result = state.on_frame(&queue, &mut handshake, &envelope, &local_hello, &reports) => result,
+                                result = state.on_frame(&queue, &mut handshake, &envelope, audio_violation, &local_hello, &reports) => result,
                             };
                             if let Err(reason) = outcome { break reason; }
                         }
@@ -1200,17 +1303,20 @@ async fn run(config: LinkConfig, handle: LinkHandle) {
             }
         }
     };
+    // Rejected Hello must erase its still-unpublished exporter before reporting Down.
+    drop(state.auxiliary.take());
+    _task_lifetime.auxiliary.invalidate();
     let deadline = queue.begin_close();
     set_terminal_once(&terminal, || reason);
     let reason = terminal
         .borrow()
         .clone()
         .expect("terminal reason was just set");
-    if reason != LinkDownReason::LocalClosed {
+    if !reason.permits_graceful_close() {
         queue.abort();
     }
     let cleanup = async {
-        if reason == LinkDownReason::LocalClosed {
+        if reason.permits_graceful_close() {
             if tokio::time::timeout_at(deadline, &mut writer_task)
                 .await
                 .is_err()
@@ -1274,6 +1380,7 @@ struct LinkState {
     connection_id: [u8; 16],
     announced: bool,
     unpair_notice: bool,
+    remote_requirements: Vec<i32>,
     started: tokio::time::Instant,
     last_pong_ms: u64,
     last_ping_ms: Option<u64>,
@@ -1291,6 +1398,10 @@ struct LinkState {
     rtt: Arc<Mutex<RttMeter>>,
     metrics: Arc<Mutex<InputMetrics>>,
     ack_tracker: Arc<Mutex<AckTracker>>,
+    auxiliary: Option<(
+        Arc<crate::auxiliary::AuxiliaryState>,
+        crate::auxiliary::ExporterRoot,
+    )>,
 }
 
 impl LinkState {
@@ -1309,6 +1420,7 @@ impl LinkState {
             connection_id,
             announced: false,
             unpair_notice: false,
+            remote_requirements: Vec::new(),
             started: lease_diagnostics.trace.started,
             last_pong_ms: 0,
             last_ping_ms: None,
@@ -1321,6 +1433,7 @@ impl LinkState {
             rtt,
             metrics,
             ack_tracker,
+            auxiliary: None,
         }
     }
     fn report_input_batch(&mut self, direction: &'static str, seq: u64, events: &[InputEvent]) {
@@ -1399,11 +1512,35 @@ impl LinkState {
         Ok(())
     }
 
+    async fn refuse(
+        &self,
+        queue: &InputQueue,
+        envelope: &wire::Envelope,
+        code: wire::ErrorCode,
+    ) -> LinkDownReason {
+        let Ok(connection_id) = envelope.connection_id.as_slice().try_into() else {
+            return LinkDownReason::Protocol("invalid refusal connection".into());
+        };
+        let (reply, flushed) = tokio::sync::oneshot::channel();
+        if let Err(error) = queue.refuse(connection_id, code, envelope.seq, reply) {
+            return reason_from(error);
+        }
+        // The dedicated slot bypasses only the Hello barrier, never releases queued input.
+        let deadline = queue.begin_close();
+        let _ = tokio::time::timeout_at(deadline, flushed).await;
+        if code == wire::ErrorCode::UnsupportedVersion {
+            LinkDownReason::Incompatible
+        } else {
+            LinkDownReason::ProtocolRefused(code)
+        }
+    }
+
     async fn on_frame(
         &mut self,
         queue: &InputQueue,
         handshake: &mut HelloHandshake,
         envelope: &wire::Envelope,
+        audio_violation: Option<validate::AudioViolation>,
         local_hello: &wire::Hello,
         reports: &mpsc::Sender<LinkReport>,
     ) -> Result<(), LinkDownReason> {
@@ -1420,6 +1557,30 @@ impl LinkState {
                 .map_err(|error| LinkDownReason::Protocol(format!("{error:?}")))?;
         }
 
+        // A dialer may be refused instead of receiving an answering Hello.
+        if let (false, Some(wire::envelope::Payload::Error(error))) =
+            (self.announced, &envelope.payload)
+        {
+            validate::envelope(envelope)
+                .map_err(|error| LinkDownReason::Protocol(format!("{error:?}")))?;
+            if envelope.seq == 1
+                && envelope.major == limits::PROTOCOL_MAJOR
+                && envelope.connection_id.as_slice() == self.connection_id
+                && envelope.lease_id.is_empty()
+            {
+                match wire::ErrorCode::try_from(error.code) {
+                    Ok(wire::ErrorCode::UnsupportedVersion) => {
+                        return Err(LinkDownReason::Incompatible);
+                    }
+                    Ok(
+                        code @ (wire::ErrorCode::InvalidFrame | wire::ErrorCode::InvalidSequence),
+                    ) => {
+                        return Err(LinkDownReason::ProtocolRefused(code));
+                    }
+                    _ => {}
+                }
+            }
+        }
         // The Hello barrier applies to liveness frames as well.
         if !self.announced && !matches!(envelope.payload, Some(wire::envelope::Payload::Hello(_))) {
             return Err(LinkDownReason::Protocol(
@@ -1464,8 +1625,9 @@ impl LinkState {
                     "a frame arrived before Hello".into(),
                 ));
             };
-            validate::hello(hello)
-                .map_err(|error| LinkDownReason::Protocol(format!("{error:?}")))?;
+            if let Err(violation) = validate::hello(hello) {
+                return Err(self.refuse(queue, envelope, violation.error_code()).await);
+            }
             let info = PeerInfo::from_hello(hello)
                 .map_err(|error| LinkDownReason::Protocol(format!("{error:?}")))?;
             if info.node_id != self.peer {
@@ -1474,11 +1636,23 @@ impl LinkState {
                     "Hello.node_id does not match the certificate SPKI hash".into(),
                 ));
             }
-            let negotiated = handshake
-                .on_remote_hello(envelope)
-                .map_err(|error| LinkDownReason::Protocol(format!("{error:?}")))?;
+            let negotiated = match handshake.on_remote_hello(
+                envelope,
+                convert::IMPLEMENTED_CAPABILITIES,
+                &local_hello.required_capabilities,
+            ) {
+                Ok(negotiated) => negotiated,
+                Err(error) => {
+                    if let Some(code) = error.peer_error_code() {
+                        return Err(self.refuse(queue, envelope, code).await);
+                    }
+                    return Err(LinkDownReason::Protocol(format!("{error:?}")));
+                }
+            };
             self.connection_id = negotiated.connection_id;
             self.announced = true;
+            self.remote_requirements
+                .clone_from(&hello.required_capabilities);
             self.unpair_notice = hello
                 .capabilities
                 .contains(&(wire::Capability::UnpairNotice as i32))
@@ -1499,6 +1673,17 @@ impl LinkState {
             if !handshake.is_established() {
                 self.write_hello(queue, handshake, local_hello.clone())?;
             }
+            if let Some((auxiliary, root)) = self.auxiliary.take() {
+                auxiliary.establish(
+                    root,
+                    crate::AuxiliaryBinding {
+                        peer: self.peer,
+                        connection_id: self.connection_id,
+                        generation: self.key,
+                    },
+                );
+            }
+            queue.set_remote_audio(&hello.capabilities);
             queue.ready(self.unpair_notice);
             return reports
                 .send(LinkReport::Up {
@@ -1506,6 +1691,7 @@ impl LinkState {
                     peer: self.peer,
                     hello: info,
                     connection_id: self.connection_id,
+                    version: (negotiated.major, negotiated.minor),
                     remote: self.remote.expect("a connected socket has a peer address"),
                 })
                 .await
@@ -1544,10 +1730,13 @@ impl LinkState {
             Some(wire::envelope::Payload::Hello(_)) => {
                 return Err(LinkDownReason::Protocol("a second Hello".into()));
             }
-            // «пятый член получает `MEMBERSHIP_FULL`»: the refusal is the reason this link
-            // ends, so the refused side reports it as such instead of a bare `Shutdown`
-            // (or a protocol failure). Every other `ProtocolError` code stays an ordinary
-            // message: only the membership refusal terminates the link.
+            // Fatal compatibility refusals select slow reconnects, not ordinary input errors.
+            Some(wire::envelope::Payload::Error(error))
+                if error.code == wire::ErrorCode::UnsupportedVersion as i32 =>
+            {
+                return Err(LinkDownReason::Incompatible);
+            }
+            // Membership refusal is likewise terminal, not an input message.
             Some(wire::envelope::Payload::Error(error))
                 if matches!(
                     convert::error_code_from_i32(error.code),
@@ -1556,14 +1745,42 @@ impl LinkState {
             {
                 return Err(LinkDownReason::MembershipFull);
             }
+            Some(wire::envelope::Payload::CapabilitiesChanged(changed)) => {
+                if let Err(violation) = validate::capabilities(&changed.capabilities) {
+                    return Err(self.refuse(queue, envelope, violation.error_code()).await);
+                }
+                if local_hello
+                    .required_capabilities
+                    .iter()
+                    .chain(&self.remote_requirements)
+                    .any(|required| !changed.capabilities.contains(required))
+                {
+                    return Err(self
+                        .refuse(queue, envelope, wire::ErrorCode::InvalidFrame)
+                        .await);
+                }
+                queue.set_remote_audio(&changed.capabilities);
+            }
             _ => {}
         }
         // Recorded before the vocabulary check: the diagnostics counter describes what arrived
         // on the wire, whether or not this build could read it (audit F4 keeps the link up).
         self.lease_diagnostics
             .record(envelope.payload.as_ref(), false);
-        let message = match convert::inbound_from_envelope(envelope) {
+        let converted = if let Some(violation) = audio_violation {
+            Err(convert::ConvertError::Audio(violation))
+        } else {
+            convert::inbound_from_envelope(envelope)
+        };
+        let message = match converted {
             Ok(message) => message,
+            Err(convert::ConvertError::Audio(violation)) => convert::Inbound::AudioRejected {
+                violation,
+                connection_id: self.connection_id,
+            },
+            Err(convert::ConvertError::Violation(violation)) => {
+                return Err(self.refuse(queue, envelope, violation.error_code()).await);
+            }
             Err(error) => {
                 // A payload this node cannot read — an event with no wire form, an absolute
                 // position without a display id, a vocabulary member from another build — is
@@ -1581,6 +1798,16 @@ impl LinkState {
                 }
                 return Ok(());
             }
+        };
+        let message = if matches!(&message, convert::Inbound::Audio { message, .. }
+            if !queue.audio_allowed(message))
+        {
+            convert::Inbound::AudioRejected {
+                violation: validate::AudioViolation::Capability,
+                connection_id: self.connection_id,
+            }
+        } else {
+            message
         };
         match &message {
             convert::Inbound::Focus(fr::Message::InputBatch { events, .. }) => {
@@ -1633,6 +1860,7 @@ impl LinkState {
         static LOG_RATE: logging::LogRateLimit = logging::LogRateLimit::new();
         let result = reports
             .send(LinkReport::Message {
+                key: self.key,
                 peer: self.peer,
                 message,
             })
@@ -1678,19 +1906,26 @@ impl WriterState {
     }
 }
 
+type ReceivedFrame = (
+    wire::Envelope,
+    Option<validate::AudioViolation>,
+    tokio::time::Instant,
+);
+
 async fn read_loop<R: AsyncRead + Unpin>(
     mut reader: ReadHalf<R>,
-    frames: mpsc::Sender<Result<(wire::Envelope, tokio::time::Instant), TransportError>>,
+    frames: mpsc::Sender<Result<ReceivedFrame, TransportError>>,
     lease_diagnostics: Arc<LeaseTransportCounters>,
 ) {
     loop {
-        let frame = read_frame(&mut reader).await;
+        let frame = read_frame_detailed(&mut reader).await;
         let decoded_at = tokio::time::Instant::now();
-        if let Ok(envelope) = &frame {
+        if let Ok((envelope, _)) = &frame {
             lease_diagnostics.record_trace(envelope, true, false);
         }
         let stop = frame.is_err();
-        let frame = frame.map(|envelope| (envelope, decoded_at));
+        let frame =
+            frame.map(|(envelope, audio_violation)| (envelope, audio_violation, decoded_at));
         let queued = frames.send(frame).await;
         if queued.is_err() || stop {
             return;
@@ -1717,12 +1952,31 @@ async fn writer_loop<W: AsyncWrite + Unpin>(
             notified.as_mut().enable();
             let reason = closing.borrow().clone();
             if let Some(reason) = reason {
-                if reason != LinkDownReason::LocalClosed {
+                if !reason.permits_graceful_close() {
                     return Err(TransportError::LinkClosed);
                 }
                 local_close = true;
             }
             if let Some(intent) = queue.pop() {
+                if let Intent::Refuse {
+                    connection_id,
+                    code,
+                    related_seq,
+                    reply,
+                } = intent
+                {
+                    state.connection_id = connection_id;
+                    let envelope =
+                        state.envelope(wire::envelope::Payload::Error(wire::ProtocolError {
+                            code: code as i32,
+                            related_seq,
+                            ..Default::default()
+                        }));
+                    let sent = write_measured(&mut writer, &envelope, &metrics).await;
+                    let _ = reply.send(sent.is_ok());
+                    sent?;
+                    continue;
+                }
                 if let Intent::Unpair(notice, reply) = intent {
                     if !local_hello
                         .capabilities
@@ -1841,6 +2095,14 @@ async fn write_intent<W: AsyncWrite + Unpin>(
             envelope
         }
         Intent::Outbound(item) => match item {
+            Outbound::AudioControl(message) => {
+                // Withdrawal purges queued metadata; recheck items already selected by
+                // the writer too. Never consume an envelope sequence for a dropped item.
+                if !queue.audio_allowed(&message) {
+                    return Ok(());
+                }
+                state.envelope(wire::envelope::Payload::AudioControl(message))
+            }
             Outbound::Guaranteed(message) => {
                 if let fr::Message::Leave { lease_id, .. } | fr::Message::LeaveAck { lease_id } =
                     &message
@@ -1884,7 +2146,9 @@ async fn write_intent<W: AsyncWrite + Unpin>(
             }
             Outbound::Motion { .. } => unreachable!("motion is admitted through the latest slot"),
         },
-        Intent::Unpair(..) => unreachable!("unpair completion belongs to writer loop"),
+        Intent::Unpair(..) | Intent::Refuse { .. } => {
+            unreachable!("terminal completion belongs to writer loop")
+        }
     };
     let started = tokio::time::Instant::now();
     if let Some(wire::envelope::Payload::Ping(ping)) = &envelope.payload {
@@ -1927,6 +2191,9 @@ async fn write_intent<W: AsyncWrite + Unpin>(
         metrics.increment(Counter::AckPendingExpired, expired);
     }
     write_measured(writer, &envelope, metrics).await?;
+    if let Some(wire::envelope::Payload::CapabilitiesChanged(changed)) = &envelope.payload {
+        queue.local_capabilities_written(&changed.capabilities);
+    }
     state.lease_diagnostics.record_trace(&envelope, false, true);
     state
         .lease_diagnostics
@@ -1985,3 +2252,116 @@ async fn report_down(
 #[cfg(test)]
 #[path = "link/input_pipeline_tests.rs"]
 mod input_pipeline_tests;
+
+#[cfg(test)]
+mod audio_admission_tests {
+    use super::*;
+    use protocol::validate::AudioViolation;
+
+    fn report() -> wire::AudioControl {
+        wire::AudioControl {
+            control_version: 1,
+            body: Some(wire::audio_control::Body::Report(wire::AudioReport {
+                session_id: vec![1; 16],
+                device_state: wire::AudioDeviceState::Ready as i32,
+                ..Default::default()
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_saturation_is_nonfatal_and_stop_has_reserved_priority() {
+        let handle = LinkHandle::for_counter_test(NodeId::new([2; 32]));
+        let caps = [wire::Capability::AudioControlV1 as i32];
+        handle.queue.set_local_audio(&caps);
+        handle.queue.set_remote_audio(&caps);
+        // Capability support cannot bypass the Hello barrier.
+        assert!(matches!(
+            handle.send_audio_control(report()).await,
+            Err(TransportError::Audio(AudioViolation::Capability))
+        ));
+        assert!(handle.queue.pop().is_none());
+        handle.queue.ready(false);
+        for _ in 0..8 {
+            handle.send_audio_control(report()).await.unwrap();
+        }
+        assert!(matches!(
+            handle.send_audio_control(report()).await,
+            Err(TransportError::Audio(AudioViolation::QueueFull))
+        ));
+        assert!(handle.terminal.borrow().is_none());
+        handle
+            .send_audio_control(wire::AudioControl {
+                control_version: 1,
+                body: Some(wire::audio_control::Body::Stop(wire::AudioStop {
+                    session_id: vec![1; 16],
+                    reason: wire::AudioStopCode::UserStop as i32,
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            handle.queue.pop(),
+            Some(Intent::Outbound(Outbound::AudioControl(
+                wire::AudioControl {
+                    body: Some(wire::audio_control::Body::Stop(_)),
+                    ..
+                }
+            )))
+        ));
+        handle
+            .send(fr::Message::LeaseRenew {
+                lease_id: [3; 16],
+                nonce: [7; 16],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            handle.queue.pop(),
+            Some(Intent::Outbound(Outbound::Guaranteed(
+                fr::Message::LeaseRenew { .. }
+            )))
+        ));
+        // A local withdrawal purges queued audio without losing KVM controls.
+        handle.send_capabilities(vec![]).await.unwrap();
+        assert!(matches!(
+            handle.send_audio_control(report()).await,
+            Err(TransportError::Audio(AudioViolation::Capability))
+        ));
+        assert!(matches!(
+            handle.queue.pop(),
+            Some(Intent::Outbound(Outbound::CapabilitiesChanged(_)))
+        ));
+        assert!(handle.queue.pop().is_none());
+        assert!(handle.terminal.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn audio_budget_preserves_all_existing_metadata_slots() {
+        let handle = LinkHandle::for_counter_test(NodeId::new([2; 32]));
+        let caps = vec![wire::Capability::AudioControlV1 as i32];
+        handle.queue.set_local_audio(&caps);
+        handle.queue.set_remote_audio(&caps);
+        handle.queue.ready(false);
+        for _ in 0..8 {
+            handle.send_audio_control(report()).await.unwrap();
+        }
+        for _ in 0..16 {
+            handle.send_capabilities(caps.clone()).await.unwrap();
+        }
+        assert!(matches!(
+            handle.send_audio_control(report()).await,
+            Err(TransportError::Audio(AudioViolation::QueueFull))
+        ));
+        assert!(handle.terminal.borrow().is_none());
+        handle.queue.set_remote_audio(&[]);
+        assert!(!handle.queue.audio_allowed(&wire::AudioControl::default()));
+        for _ in 0..16 {
+            assert!(matches!(
+                handle.queue.pop(),
+                Some(Intent::Outbound(Outbound::CapabilitiesChanged(_)))
+            ));
+        }
+        assert!(handle.queue.pop().is_none());
+    }
+}

@@ -17,6 +17,7 @@ protocol = { path = "../protocol" }
 # only geometry, protocol, serde and toml) and one-way.
 config = { path = "../config" }
 prost = "0.14"
+zeroize = "1"
 # `net` covers Unix sockets and Windows named pipes; tokio has no separate
 # feature for them, so it also compiles TCP/UDP. The agent's "no network
 # sockets" invariant is therefore enforced by the CI symbol check described in
@@ -34,6 +35,7 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
 

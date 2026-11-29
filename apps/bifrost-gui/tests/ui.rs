@@ -81,7 +81,7 @@ fn paired_link_failure_is_visible_in_both_themes_and_languages() {
             })));
             let outcome = vm.outcome.as_ref().expect("paired warning");
             let expected = ui_text::text(lang, ui_text::Key::PairingSavedLinkFailed);
-            assert!(outcome.ok, "pairing was saved");
+            assert!(outcome.is_success(), "pairing was saved");
             assert_eq!(outcome.text, expected);
             let mut harness = Harness::new();
             let frame = harness.settle(&vm, false);
@@ -291,6 +291,7 @@ struct Frame {
     texts: Vec<(String, egui::Rect)>,
     text_clips: Vec<egui::Rect>,
     buttons: Vec<(egui::accesskit::NodeId, String)>,
+    visible_texts: Vec<(String, egui::Rect)>,
     rects: Vec<egui::Rect>,
     output: Output,
 }
@@ -343,6 +344,7 @@ impl Harness {
             texts: Vec::new(),
             text_clips: Vec::new(),
             buttons: Vec::new(),
+            visible_texts: Vec::new(),
             rects: Vec::new(),
             output: produced,
         };
@@ -381,17 +383,27 @@ impl Harness {
     }
 }
 
-fn collect(shape: &Shape, clip: egui::Rect, frame: &mut Frame) {
+fn collect(shape: &Shape, clip_rect: egui::Rect, frame: &mut Frame) {
     match shape {
         Shape::Text(text) => {
-            frame.texts.push((
-                text.galley.text().to_owned(),
-                text.galley.mesh_bounds.translate(text.pos.to_vec2()),
-            ));
-            frame.text_clips.push(clip);
+            let bounds = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+            frame.texts.push((text.galley.text().to_owned(), bounds));
+            frame.text_clips.push(clip_rect);
+            if clip_rect.contains_rect(bounds) {
+                let painted = text
+                    .galley
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.glyphs)
+                    .map(|glyph| glyph.chr)
+                    .collect();
+                frame.visible_texts.push((painted, bounds));
+            }
         }
         Shape::Rect(rect) => frame.rects.push(rect.rect),
-        Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, clip, frame)),
+        Shape::Vec(shapes) => shapes
+            .iter()
+            .for_each(|shape| collect(shape, clip_rect, frame)),
         _ => {}
     }
 }
@@ -493,7 +505,7 @@ fn empty_and_disabled_discovery_preserve_map_labels_and_manual_pairing() {
 }
 
 #[test]
-fn discovered_rows_keep_identity_window_state_and_manual_pairing_visible() {
+fn discovered_rows_keep_identity_and_manual_pairing_visible() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         for theme in [Theme::Light, Theme::Dark] {
             for size in [egui::vec2(1280.0, 720.0), egui::vec2(1745.0, 1091.0)] {
@@ -520,6 +532,8 @@ fn discovered_rows_keep_identity_window_state_and_manual_pairing_visible() {
                         supports_pairing_requests: true,
                     },
                 ];
+                let address = "192.168.1.60:47901";
+                vm.pairing.address = address.to_owned();
                 let mut harness = Harness::new();
                 harness.frame(&vm, false, size, Vec::new());
                 let frame = harness.frame(&vm, false, size, Vec::new());
@@ -533,8 +547,6 @@ fn discovered_rows_keep_identity_window_state_and_manual_pairing_visible() {
                         "192.168.1.42:47901",
                         "Linux",
                         ui_text::text(lang, ui_text::Key::PairingWindowOpen),
-                        ui_text::text(lang, ui_text::Key::PairingWindowClosed),
-                        &ui_text::text(lang, ui_text::Key::ConnectByAddress2).to_uppercase(),
                     ],
                 );
                 for (text, bounds) in &frame.texts {
@@ -542,6 +554,19 @@ fn discovered_rows_keep_identity_window_state_and_manual_pairing_visible() {
                         assert!(bounds.top() >= 0.0 && bounds.bottom() < size.y);
                     }
                 }
+                let manual_address = frame
+                    .texts
+                    .iter()
+                    .find(|(label, _)| label == address)
+                    .expect("manual pairing remains visible beside discovered computers")
+                    .1;
+                assert!(manual_address.top() >= 0.0 && manual_address.bottom() < size.y);
+                harness.frame(&vm, false, size, click_at(manual_address.center()));
+                let frame = harness.frame(&vm, false, size, vec![key(egui::Key::Enter)]);
+                assert_eq!(
+                    frame.output.actions,
+                    vec![Action::PairWith(address.to_owned())]
+                );
             }
         }
     }
@@ -774,6 +799,58 @@ fn settings_version_is_a_padded_bottom_row_in_both_languages_and_themes() {
 }
 
 #[test]
+fn settings_discovery_and_pairing_toggles_have_independent_stable_interactions() {
+    for theme in [Theme::Dark, Theme::Light] {
+        let mut vm = connected();
+        vm.look.theme = theme;
+        vm.status.as_mut().unwrap().discovery_enabled = true;
+        vm.status.as_mut().unwrap().accept_pairing_requests = true;
+        vm.local(&Action::ToggleModal(Modal::Settings));
+        let mut harness = Harness::new();
+        for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+            vm.look.language = lang;
+            harness.frame(&vm, false, SIZE, Vec::new());
+            harness.now += Duration::from_millis(500);
+            let frame = harness.frame(&vm, false, SIZE, Vec::new());
+            assert!(
+                !frame
+                    .texts
+                    .iter()
+                    .any(|(text, _)| text.contains("widget ID")),
+                "settings must not show egui duplicate-ID diagnostics: {:?}",
+                frame.texts
+            );
+            for (label_key, expected) in [
+                (ui_text::Key::LanDiscovery, Action::SetDiscovery(false)),
+                (
+                    ui_text::Key::PairingRequests,
+                    Action::SetPairingRequests(false),
+                ),
+            ] {
+                let label = frame
+                    .texts
+                    .iter()
+                    .find(|(text, _)| text == &ui_text::text(lang, label_key).to_uppercase())
+                    .expect("visible setting label")
+                    .1;
+                let off = frame
+                    .texts
+                    .iter()
+                    .find(|(text, rect)| {
+                        text == ui_text::text(lang, ui_text::Key::Off)
+                            && rect.left() > label.right()
+                            && (rect.center().y - label.center().y).abs() < 20.0
+                    })
+                    .expect("visible independent off option")
+                    .1;
+                let clicked = harness.frame(&vm, false, SIZE, click_at(off.center()));
+                assert_eq!(clicked.output.actions, vec![expected]);
+            }
+        }
+    }
+}
+
+#[test]
 fn pairing_request_setting_keeps_its_label_clear_of_the_toggle() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         for theme in [Theme::Dark, Theme::Light] {
@@ -992,7 +1069,6 @@ fn the_pairing_dock_shows_the_real_window_countdown_and_the_real_code() {
         &[
             "192.168.1.24:47901",
             "Ждём, пока другой компьютер подключится…",
-            "Закрыть окно · скоро",
         ],
     );
     assert!(
@@ -1132,12 +1208,12 @@ fn clicking_the_rail_opens_a_section_and_the_theme_button_asks_for_the_other_the
     let mut harness = Harness::new();
     harness.settle(&vm, false);
 
-    // The rail: 64 px at the right edge, the first button's centre is 12 + 22 below the bar.
+    // Persistent rail captions leave the icon centred in the 120 px rail.
     let frame = harness.frame(
         &vm,
         false,
         SIZE,
-        click_at(egui::pos2(SIZE.x - 32.0, 60.0 + 12.0 + 22.0)),
+        click_at(egui::pos2(SIZE.x - 60.0, 60.0 + 12.0 + 22.0)),
     );
     assert!(
         frame
@@ -1148,16 +1224,35 @@ fn clicking_the_rail_opens_a_section_and_the_theme_button_asks_for_the_other_the
         frame.output.actions
     );
 
-    // Appearance is the sixth slot of that same column, right under the five sections.
-    let at = egui::pos2(SIZE.x - 32.0, 60.0 + 12.0 + 5.0 * 50.0 + 22.0);
+    // Appearance follows the service sections, including Audio.
+    let at = egui::pos2(
+        SIZE.x - 60.0,
+        60.0 + 12.0 + Modal::ALL.len() as f32 * 62.0 + 22.0,
+    );
     let frame = harness.frame(&vm, false, SIZE, click_at(at));
     assert!(frame.output.actions.contains(&Action::ToggleAppearance));
+    let audio_slot = Modal::ALL
+        .iter()
+        .position(|modal| *modal == Modal::Audio)
+        .unwrap();
+    let at = egui::pos2(SIZE.x - 60.0, 60.0 + 12.0 + audio_slot as f32 * 62.0 + 22.0);
+    let frame = harness.frame(&vm, false, SIZE, click_at(at));
+    assert!(frame
+        .output
+        .actions
+        .contains(&Action::ToggleModal(Modal::Audio)));
+    let at = egui::pos2(
+        SIZE.x - 60.0,
+        60.0 + 12.0 + (Modal::ALL.len() + 1) as f32 * 62.0 + 22.0,
+    );
+    let frame = harness.frame(&vm, false, SIZE, click_at(at));
+    assert!(frame.output.actions.contains(&Action::OpenAudioPlayer));
     // Nothing sits at the bottom of the rail any more.
     let frame = harness.frame(
         &vm,
         false,
         SIZE,
-        click_at(egui::pos2(SIZE.x - 32.0, SIZE.y - 40.0)),
+        click_at(egui::pos2(SIZE.x - 60.0, SIZE.y - 40.0)),
     );
     assert!(
         frame.output.actions.is_empty(),
@@ -1510,35 +1605,6 @@ fn map_zoom_buttons_and_wheel_only_change_gui_local_look() {
         .actions
         .iter()
         .any(|action| matches!(action, Action::SetLook(_))));
-}
-
-#[test]
-fn removed_layout_controls_stay_absent_and_pairing_close_is_disabled() {
-    let mut vm = connected();
-    let mut harness = Harness::new();
-    let frame = harness.settle(&vm, false);
-    for removed in [
-        "ПРИМЕНЕНО",
-        "Расположить автоматически",
-        "Применить",
-        "СТОРОНА",
-    ] {
-        assert!(!shows(&frame, removed), "{removed} must not be drawn");
-    }
-    vm.modal = None;
-    vm.apply(event(Msg::PairingWindow(protocol::ipc::PairingWindow {
-        open: true,
-        address: "127.0.0.1:47901".to_owned(),
-        seconds_remaining: 60,
-        attempt_id: support::attempt_id(),
-    })));
-    harness.settle(&vm, false);
-    let at = text_position(&mut harness, &vm, "Закрыть окно · скоро");
-    let frame = harness.frame(&vm, false, SIZE, click_at(at));
-    assert!(
-        frame.output.actions.is_empty(),
-        "unimplemented close must not send a command"
-    );
 }
 
 #[test]
@@ -2047,5 +2113,448 @@ fn clipboard_send_result_stays_above_scrolling_history_in_both_languages_and_the
                 }
             }
         }
+    }
+}
+
+fn cancelled_pairing(lang: ui_text::Lang, theme: Theme) -> ViewModel {
+    let mut vm = connected();
+    vm.look.language = lang;
+    vm.look.theme = theme;
+    vm.look.dock_open = true;
+    vm.apply(event(Msg::PairingPrompt(pairing_prompt())));
+    vm.apply(event(Msg::PairingResult(ipc::PairingResult {
+        outcome: ipc::PairingOutcome::Rejected as i32,
+        ceremony_id: vec![0x42; 16],
+        error_code: "PAIRING_CANCELLED".into(),
+        ..Default::default()
+    })));
+    vm
+}
+
+#[test]
+fn cancelled_pairing_shows_localized_status_without_the_old_code() {
+    for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let vm = cancelled_pairing(lang, theme);
+            let mut harness = Harness::new();
+            let frame = harness.settle(&vm, false);
+            expect(
+                &frame,
+                &[ui_text::text(lang, ui_text::Key::PairingCancelled)],
+            );
+            assert!(frame
+                .texts
+                .iter()
+                .any(|(line, _)| line == ui_text::text(lang, ui_text::Key::PairingCancelled)));
+            assert!(!shows(&frame, "482 913"));
+            assert!(!shows(
+                &frame,
+                ui_text::text(lang, ui_text::Key::YesTheyMatch)
+            ));
+        }
+    }
+}
+
+#[test]
+fn optional_cancelled_pairing_pngs() {
+    let Some(dir) = std::env::var_os("BIFROST_PAIRING_SHOTS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (lang, language) in [(ui_text::Lang::En, "en"), (ui_text::Lang::Ru, "ru")] {
+        for (theme, theme_name) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+            let vm = cancelled_pairing(lang, theme);
+            let now = Instant::now();
+            let mut state = UiState::new(now);
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(SIZE)
+                .wgpu()
+                .build_ui(move |ui| {
+                    ui::draw(
+                        ui,
+                        &vm,
+                        &mut state,
+                        Env {
+                            now,
+                            animate: false,
+                        },
+                    );
+                });
+            harness.run_steps(3);
+            harness
+                .render()
+                .unwrap()
+                .save(dir.join(format!("pairing-cancelled-{language}-{theme_name}.png")))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn audio_sidebar_destinations_have_distinct_accessible_names_and_tooltips() {
+    for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        let settings = Modal::Audio.title(lang);
+        let player = ui_text::text(lang, ui_text::Key::AudioPlayer);
+        assert_ne!(settings, player);
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let now = Instant::now();
+        let mut state = UiState::new(now);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                ..Default::default()
+            },
+            |ui| {
+                ui::draw(
+                    ui,
+                    &vm,
+                    &mut state,
+                    Env {
+                        now,
+                        animate: false,
+                    },
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        for label in [settings, player] {
+            assert!(tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some(label)));
+        }
+        let mut harness = Harness::new();
+        harness.settle(&vm, false);
+        let settings_slot = Modal::ALL
+            .iter()
+            .position(|modal| *modal == Modal::Audio)
+            .unwrap();
+        for (slot, label) in [(settings_slot, settings), (Modal::ALL.len() + 1, player)] {
+            let at = egui::pos2(SIZE.x - 60.0, 60.0 + 12.0 + slot as f32 * 62.0 + 22.0);
+            let frame = harness.frame(&vm, false, SIZE, vec![egui::Event::PointerMoved(at)]);
+            expect(&frame, &[label]);
+        }
+    }
+}
+
+#[test]
+fn modal_keyboard_focus_stays_on_its_layer_and_returns_to_the_invoker() {
+    let mut vm = connected();
+    let mut harness = Harness::new();
+    harness.settle(&vm, false);
+    let slot = Modal::ALL
+        .iter()
+        .position(|modal| *modal == Modal::Pairs)
+        .unwrap();
+    let launcher = egui::pos2(SIZE.x - 60.0, 60.0 + 12.0 + slot as f32 * 62.0 + 22.0);
+    let frame = harness.frame(&vm, false, SIZE, click_at(launcher));
+    assert!(frame
+        .output
+        .actions
+        .contains(&Action::ToggleModal(Modal::Pairs)));
+    let invoker = harness
+        .ctx
+        .memory(|memory| memory.focused())
+        .expect("the activated navigation control owns focus");
+    vm.local(&Action::ToggleModal(Modal::Pairs));
+    harness.settle(&vm, false);
+    harness.now += Duration::from_secs(1);
+    harness.frame(&vm, false, SIZE, Vec::new());
+    let close = harness
+        .ctx
+        .memory(|memory| memory.focused())
+        .expect("opening a modal focuses its Close control");
+
+    let mut reverse_tab = key(egui::Key::Tab);
+    if let egui::Event::Key { modifiers, .. } = &mut reverse_tab {
+        modifiers.shift = true;
+    }
+    harness.frame(&vm, false, SIZE, vec![reverse_tab]);
+    let frame = harness.frame(&vm, false, SIZE, Vec::new());
+    let focus = harness
+        .ctx
+        .memory(|memory| memory.focused())
+        .expect("reverse traversal wraps to a visible modal action");
+    let response = harness.ctx.read_response(focus).unwrap();
+    assert_ne!(focus, close);
+    assert_eq!(
+        Some(response.layer_id),
+        harness.ctx.memory(|memory| memory.top_modal_layer())
+    );
+    assert!(
+        frame.visible_texts.iter().any(|(text, bounds)| {
+            text == ui_text::text(vm.look.language, ui_text::Key::OpenThePairingWindow2)
+                && response.rect.contains(bounds.center())
+        }),
+        "the focused modal action must have a fully painted label, not the matching underlay label"
+    );
+    let frame = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Enter)]);
+    assert!(frame
+        .output
+        .actions
+        .contains(&Action::StartPairing { window_s: 120 }));
+
+    harness.frame(&vm, false, SIZE, vec![key(egui::Key::Tab)]);
+    harness.frame(&vm, false, SIZE, Vec::new());
+    assert_eq!(harness.ctx.memory(|memory| memory.focused()), Some(close));
+    let frame = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Escape)]);
+    assert!(frame.output.actions.contains(&Action::CloseModal));
+    vm.local(&Action::CloseModal);
+    harness.frame(&vm, false, SIZE, Vec::new());
+    assert_eq!(harness.ctx.memory(|memory| memory.focused()), Some(invoker));
+    harness.frame(&vm, false, SIZE, Vec::new());
+    assert_eq!(harness.ctx.memory(|memory| memory.focused()), Some(invoker));
+}
+
+#[test]
+fn escape_dismisses_display_properties_before_the_open_pairing_window() {
+    let mut vm = connected();
+    vm.apply(event(Msg::PairingWindow(ipc::PairingWindow {
+        open: true,
+        address: "192.168.1.24:47901".into(),
+        seconds_remaining: 120,
+        attempt_id: vec![1; 16],
+    })));
+    let mut harness = Harness::new();
+    harness.settle(&vm, false);
+    let node = &vm.editor.nodes[0];
+    harness.state.selected_display = Some((node.node_id.clone(), node.displays[0].id.clone()));
+    harness.settle(&vm, false);
+    let first = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Escape)]);
+    assert!(harness.state.selected_display.is_none());
+    assert!(!first.output.actions.contains(&Action::ClosePairingWindow));
+    let second = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Escape)]);
+    assert!(second.output.actions.contains(&Action::ClosePairingWindow));
+}
+
+#[test]
+fn popup_escape_does_not_also_dismiss_its_containing_dialog() {
+    let mut vm = connected();
+    vm.modal = Some(Modal::Audio);
+    vm.audio.available = true;
+    vm.audio.status = Some(ipc::AudioStatus {
+        revision: 1,
+        config: Some(vm.audio.draft.clone()),
+        ..Default::default()
+    });
+    let mut harness = Harness::new();
+    harness.settle(&vm, false);
+    harness.now += Duration::from_secs(1);
+    harness.settle(&vm, false);
+    let at = text_position(
+        &mut harness,
+        &vm,
+        ui_text::text(vm.look.language, ui_text::Key::AudioNoTarget),
+    );
+    harness.frame(&vm, false, SIZE, click_at(at));
+    assert!(egui::Popup::is_any_open(&harness.ctx));
+    let frame = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Escape)]);
+    assert!(!frame.output.actions.contains(&Action::CloseModal));
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+}
+
+#[test]
+fn reverse_tab_reveals_the_scrolled_audio_checkbox() {
+    let mut vm = connected();
+    vm.modal = Some(Modal::Audio);
+    vm.audio.available = true;
+    vm.audio.status = Some(ipc::AudioStatus {
+        revision: 1,
+        config: Some(vm.audio.draft.clone()),
+        ..Default::default()
+    });
+    let mut harness = Harness::new();
+    harness.settle(&vm, false);
+    harness.now += Duration::from_secs(1);
+    harness.settle(&vm, false);
+    let close = harness.ctx.memory(|memory| memory.focused()).unwrap();
+    let advanced = text_position(
+        &mut harness,
+        &vm,
+        ui_text::text(vm.look.language, ui_text::Key::AudioAdvanced),
+    );
+    harness.frame(&vm, false, SIZE, click_at(advanced));
+    for _ in 0..20 {
+        harness.frame(&vm, false, SIZE, Vec::new());
+    }
+    // Start from the actual Close response captured on opening, not a fabricated ID.
+    harness.ctx.memory_mut(|memory| memory.request_focus(close));
+    let frame = harness.frame(&vm, false, SIZE, Vec::new());
+    let label = ui_text::text(vm.look.language, ui_text::Key::AudioAllowDefaultMic);
+    assert!(!frame.visible_texts.iter().any(|(text, _)| text == label));
+
+    let mut reverse_tab = key(egui::Key::Tab);
+    if let egui::Event::Key { modifiers, .. } = &mut reverse_tab {
+        modifiers.shift = true;
+    }
+    harness.frame(&vm, false, SIZE, vec![reverse_tab]);
+    let mut frame = harness.frame(&vm, false, SIZE, Vec::new());
+    for _ in 0..24 {
+        frame = harness.frame(&vm, false, SIZE, Vec::new());
+    }
+    let focused = harness.ctx.memory(|memory| memory.focused()).unwrap();
+    let response = harness.ctx.read_response(focused).unwrap();
+    assert!(
+        frame
+            .visible_texts
+            .iter()
+            .any(|(text, bounds)| { text == label && response.rect.contains(bounds.center()) }),
+        "reverse traversal must reveal the focused checkbox without manual scrolling"
+    );
+}
+
+#[test]
+fn compact_pairing_preserves_readable_map_and_navigation_captions() {
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.dock_open = true;
+        vm.config.display_name = "REVIEW-WORKSTATION".into();
+        let mut doc = two_node_doc(15);
+        doc.members[0]
+            .display_name
+            .clone_from(&vm.config.display_name);
+        vm.apply(event(Msg::TopologyDoc(doc)));
+        let mut status = status_with("LOCAL");
+        status.members[0]
+            .display_name
+            .clone_from(&vm.config.display_name);
+        vm.apply(event(Msg::Status(status)));
+        let mut harness = Harness::new();
+        let size = egui::vec2(960.0, 720.0);
+        harness.frame(&vm, false, size, Vec::new());
+        harness.now += Duration::from_secs(1);
+        let frame = harness.frame(&vm, false, size, Vec::new());
+        let model = vm.map_model();
+        for node in &model.nodes {
+            assert!(
+                frame
+                    .visible_texts
+                    .iter()
+                    .any(|(text, bounds)| text == &node.name && bounds.bottom() < 400.0),
+                "computer-name glyphs remain unelided and unclipped in the compact map"
+            );
+        }
+        assert!(frame
+            .rects
+            .iter()
+            .any(|rect| rect.width() >= 90.0 && rect.height() >= 45.0 && rect.bottom() < 400.0));
+        for modal in Modal::ALL {
+            assert!(frame
+                .texts
+                .iter()
+                .any(|(label, bounds)| label == modal.title(lang)
+                    && bounds.left() >= 840.0
+                    && bounds.right() <= 960.0));
+        }
+    }
+}
+
+#[test]
+fn compact_pairing_close_is_reachable_by_scrolling_without_resizing() {
+    let mut vm = connected();
+    vm.look.dock_open = true;
+    vm.config.listen_address = "0.0.0.0".into();
+    vm.apply(event(Msg::PairingWindow(ipc::PairingWindow {
+        open: true,
+        address: "0.0.0.0:47901".into(),
+        seconds_remaining: 120,
+        attempt_id: vec![1; 16],
+    })));
+    let size = egui::vec2(960.0, 720.0);
+    let mut harness = Harness::new();
+    harness.frame(&vm, false, size, Vec::new());
+    let mut frame = harness.frame(&vm, false, size, Vec::new());
+    let label = ui_text::text(vm.look.language, ui_text::Key::ClosePairingWindow);
+    let mut close_at = None;
+    for _ in 0..12 {
+        if let Some((_, bounds)) = frame.visible_texts.iter().find(|(text, _)| text == label) {
+            close_at = Some(bounds.center());
+            break;
+        }
+        harness.frame(
+            &vm,
+            false,
+            size,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(size.x / 2.0, size.y - 70.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -120.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..8 {
+            frame = harness.frame(&vm, false, size, Vec::new());
+        }
+    }
+    let close_at = close_at.expect("Close becomes fully visible without changing window size");
+    let frame = harness.frame(&vm, false, size, click_at(close_at));
+    assert!(frame.output.actions.contains(&Action::ClosePairingWindow));
+}
+
+#[test]
+fn pairing_close_and_rename_are_real_discoverable_actions() {
+    let mut vm = connected();
+    vm.apply(event(Msg::PairingWindow(ipc::PairingWindow {
+        open: true,
+        address: "192.168.1.24:47901".into(),
+        seconds_remaining: 120,
+        attempt_id: vec![1; 16],
+    })));
+    let mut harness = Harness::new();
+    harness.settle(&vm, false);
+    for (key, action) in [
+        (ui_text::Key::ClosePairingWindow, Action::ClosePairingWindow),
+        (ui_text::Key::RenameComputer, Action::OpenConfigFile),
+    ] {
+        let at = text_position(&mut harness, &vm, ui_text::text(vm.look.language, key));
+        let frame = harness.frame(&vm, false, SIZE, click_at(at));
+        assert!(frame.output.actions.contains(&action));
+    }
+}
+
+#[test]
+fn cached_map_reuses_stable_presentation_without_stale_focus_language_or_drag() {
+    let mut vm = connected();
+    let mut cache = bifrost_gui::view_model::layout::MapCache::default();
+    let nodes = cache.get(&vm).nodes.as_ptr();
+    assert_eq!(
+        nodes,
+        cache.get(&vm).nodes.as_ptr(),
+        "stable paints reuse node labels and links"
+    );
+    for change in [
+        "focus",
+        "language",
+        "drag",
+        "guard",
+        "version",
+        "disconnect",
+    ] {
+        match change {
+            "focus" => vm.status = Some(status_with("REMOTE")),
+            "language" => vm.look.language = ui_text::Lang::En,
+            "drag" => vm.editor.placement[0].x += 30.0,
+            "guard" => vm.status.as_mut().unwrap().game_guard_reason = "fullscreen".into(),
+            "version" => {
+                vm.app_versions.insert(PEER_NODE.into(), "999.0.0".into());
+            }
+            _ => vm.on_disconnected("fixture".into()),
+        }
+        assert_eq!(
+            cache.get(&vm),
+            &vm.map_model(),
+            "{change} must invalidate independently of topology revision"
+        );
     }
 }

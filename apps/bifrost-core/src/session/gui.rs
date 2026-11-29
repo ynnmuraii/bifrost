@@ -24,15 +24,7 @@ use protocol::ipc::{self as ipc, gui_frame::Msg};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{ctl, pairing, Handled, LayoutSource, Session, LAYOUT_VERDICT_TIMEOUT};
-use crate::gui::Outgoing;
-
-/// How long the loop waits for one GUI connection to take a frame.
-///
-/// The connection's queue holds [`crate::gui::OUTBOUND_QUEUE`] frames, so this only triggers
-/// for a GUI that is not reading at all. Core must not be stalled by its own GUI («GUI не
-/// участвует в горячем пути»), so the frame is dropped with a warning instead of being
-/// written into a void.
-const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
+use crate::gui::Replies;
 
 impl Session {
     /// Applies a retained item locally without offering it to another computer.
@@ -649,6 +641,42 @@ impl Session {
 
     /// One `GuiFrame` request, answered on the connection it came from.
     pub(crate) async fn on_gui_request(&mut self, request: crate::gui::Request) {
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &self.audio {
+            audio.gui_activity(request.connection_id);
+        }
+        let audio_request = ::ipc::audio::is_request(&request.message);
+        if audio_request {
+            #[cfg(feature = "audio")]
+            let (request_id, out) = if let Some(audio) = &self.audio {
+                if matches!(
+                    &request.message,
+                    Msg::SetAudio(_) | Msg::SetSystemAudioSharing(_) | Msg::SetAudioPeerGain(_)
+                ) {
+                    audio.trusted(&self.trust);
+                }
+                match audio.submit(request) {
+                    Ok(()) => return,
+                    // A full queue still latches microphone safety; it does not acknowledge
+                    // native completion or persistence, so retain the correlated error.
+                    Err(request) => request,
+                }
+            } else {
+                (request.request_id, request.out)
+            };
+            #[cfg(not(feature = "audio"))]
+            let (request_id, out) = (request.request_id, request.out);
+            answer(
+                &out,
+                request_id,
+                Msg::OpResult(ipc::OpResult {
+                    ok: false,
+                    error_code: "AUDIO_UNAVAILABLE".to_owned(),
+                }),
+            )
+            .await;
+            return;
+        }
         if matches!(request.message, Msg::SetHotkey(_)) {
             self.queue_hotkey(request).await;
             return;
@@ -898,17 +926,21 @@ impl Session {
                         }
                         let count = ranges.len() as u32;
                         for (index, range) in ranges.into_iter().enumerate() {
-                            answer(
-                                &out,
-                                request_id,
-                                Msg::ClipboardHistoryItem(ipc::ClipboardHistoryItem {
-                                    id: get.id,
-                                    text: text[range].to_owned(),
-                                    chunk_index: index as u32,
-                                    chunk_count: count,
-                                }),
-                            )
-                            .await;
+                            if out
+                                .send_wait((
+                                    request_id,
+                                    Msg::ClipboardHistoryItem(ipc::ClipboardHistoryItem {
+                                        id: get.id,
+                                        text: text[range].to_owned(),
+                                        chunk_index: index as u32,
+                                        chunk_count: count,
+                                    }),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
                     });
                 }
@@ -1023,6 +1055,17 @@ impl Session {
                 };
                 answer(&out, request_id, Msg::OpResult(result)).await;
             }
+            Msg::ClosePairingWindow(_) => {
+                if let Some(window) = self.pairing.close() {
+                    self.publish(Msg::PairingWindow(ipc::PairingWindow {
+                        open: false,
+                        address: String::new(),
+                        seconds_remaining: 0,
+                        attempt_id: window.attempt_id.to_vec(),
+                    }));
+                }
+                answer(&out, request_id, Msg::OpResult(ok())).await;
+            }
             Msg::MutePairingRequester(request) => {
                 let result = self.mute_pair_requester(&request.node_id);
                 answer(&out, request_id, Msg::OpResult(result)).await;
@@ -1044,8 +1087,7 @@ impl Session {
                 answer(&out, request_id, Msg::OpResult(result)).await;
             }
             Msg::PairWith(dial) => {
-                let wait = self.pairing.dial_started();
-                self.spawn_pair_dial(dial.address);
+                let wait = self.spawn_pair_dial(dial.address);
                 spawn_op_result(request_id, out, wait).await;
             }
             Msg::PairingAnswer(peer_answer) => {
@@ -1139,6 +1181,7 @@ impl Session {
             }
             pairing::PublishedEvent::Finished {
                 ceremony_id,
+                cancelled,
                 outcome,
                 window_closed,
                 address,
@@ -1274,7 +1317,11 @@ impl Session {
                     ceremony_id,
                     reported,
                     peer_name,
-                    self.pairing_error.clone(),
+                    if cancelled {
+                        Some("PAIRING_CANCELLED".to_owned())
+                    } else {
+                        self.pairing_error.clone()
+                    },
                 );
                 self.publish(Msg::PairingResult(message));
                 if let Some(reply) = reply {
@@ -1354,10 +1401,12 @@ impl Session {
     }
 
     /// `PairWith`: dial the address the user typed and run the dialer's half.
-    pub(super) fn spawn_pair_dial(&mut self, address: String) {
-        // The dialer's ceremony exists before the dial, under its own id: a dial that never
-        // reaches the peer is reported back against that id, and two dials can never share one.
-        let (ceremony_id, answer) = self.pairing.begin();
+    pub(super) fn spawn_pair_dial(
+        &mut self,
+        address: String,
+    ) -> oneshot::Receiver<pairing::Verdict> {
+        let (ceremony_id, answer, mut cancelled) = self.pairing.begin();
+        let wait = self.pairing.dial_started(ceremony_id);
         let parsed: std::net::SocketAddr = match address.parse() {
             Ok(address) => address,
             Err(error) => {
@@ -1366,7 +1415,7 @@ impl Session {
                     "BAD_ADDRESS",
                     format!("{address:?}: {error}"),
                 );
-                return;
+                return wait;
             }
         };
         let identity = Arc::clone(&self.identity);
@@ -1378,20 +1427,31 @@ impl Session {
         // (`PairHello.listen_port`): the dialer's source port is ephemeral.
         let listen_port = self.listen.port();
         tokio::spawn(async move {
-            match identity::dial(
+            let dial = identity::dial(
                 parsed,
                 &identity,
                 crate::pair::WINDOW,
                 listen_port,
                 &display_name,
-            )
-            .await
-            {
+            );
+            let result = tokio::select! {
+                biased;
+                _ = &mut cancelled => {
+                    let _ = events.send(pairing::Event::Finished {
+                        ceremony_id,
+                        outcome: pairing::Outcome::Rejected,
+                    }).await;
+                    return;
+                }
+                result = dial => result,
+            };
+            match result {
                 Ok(driver) => {
                     pairing::run(
                         driver,
                         ceremony_id,
                         answer,
+                        cancelled,
                         false,
                         local_fingerprint,
                         events,
@@ -1411,13 +1471,20 @@ impl Session {
                 }
             }
         });
+        wait
     }
 
     /// One accepted `pair/1` connection: the opener's half of the ceremony.
     pub(crate) fn spawn_pair_accept(&mut self, connection: transport::PairingConnection) {
-        // Each connection gets its own ceremony id, so a second concurrent dialer of the same
-        // window cannot overwrite the first (`docs/05-protocol.md` admits up to three).
-        let (ceremony_id, answer) = self.pairing.begin();
+        if self.pairing.window().is_none_or(|window| {
+            window.attempt_id != *connection.window.attempt_id()
+                || self.now_ms() >= window.deadline_ms
+        }) {
+            return;
+        }
+        let (ceremony_id, answer, mut cancelled) = self.pairing.begin();
+        self.pairing
+            .accepted(ceremony_id, *connection.window.attempt_id());
         let identity = Arc::clone(&self.identity);
         let events = self.pairing_events_tx.clone();
         let local_fingerprint = self.local_fingerprint();
@@ -1427,22 +1494,35 @@ impl Session {
         let address = connection.address.to_string();
         let hello_timeout = opener_hello_timeout(&window, self.now_ms());
         tokio::spawn(async move {
-            match within(
-                hello_timeout,
-                identity::accept_stream(
-                    connection.stream,
-                    &identity,
-                    &window,
-                    Some(address),
-                    listen_port,
-                    &display_name,
-                ),
-            )
-            .await
-            {
+            let accepted = tokio::select! {
+                biased;
+                _ = &mut cancelled => {
+                    let _ = events.send(pairing::Event::Finished {
+                        ceremony_id,
+                        outcome: pairing::Outcome::Rejected,
+                    }).await;
+                    return;
+                }
+                result = within(
+                    hello_timeout,
+                    identity::accept_stream(
+                        connection.stream, &identity, &window, Some(address),
+                        listen_port, &display_name,
+                    ),
+                ) => result,
+            };
+            match accepted {
                 Ok(driver) => {
-                    pairing::run(driver, ceremony_id, answer, true, local_fingerprint, events)
-                        .await;
+                    pairing::run(
+                        driver,
+                        ceremony_id,
+                        answer,
+                        cancelled,
+                        true,
+                        local_fingerprint,
+                        events,
+                    )
+                    .await;
                 }
                 Err(error) => {
                     // A dialer that completes TLS and then says nothing must not hold its slot:
@@ -1508,13 +1588,13 @@ impl Session {
             let mut out = clipboard
                 .set_local_image_support(self.capabilities.image_clipboard)
                 .await;
-            for (&peer, &(connection, supported, image_supported, address, epoch)) in
+            for (&peer, &(connection, version, supported, image_supported, address, epoch)) in
                 &self.clipboard_links
             {
                 clipboard.set_peer_session(peer, connection, epoch);
                 out.extend(
                     clipboard
-                        .on_link_up(peer, connection, supported, address)
+                        .on_link_up(peer, connection, version, supported, address)
                         .await,
                 );
                 out.extend(
@@ -1640,6 +1720,10 @@ impl Session {
         if node == self.node_id {
             return bad_request();
         }
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &self.audio {
+            audio.revoke(node);
+        }
         if self.trust.is_trusted(&node) {
             let state = self.paths.state_dir().join("pending-unpairs.toml");
             if let Err(error) = self.manager.queue_unpair(node, &state).await {
@@ -1676,6 +1760,10 @@ impl Session {
 
     /// Both removal paths share the same trust and stale-layout tombstones.
     async fn forget_peer(&mut self, node: NodeId) -> ipc::OpResult {
+        #[cfg(feature = "audio")]
+        if let Some(audio) = &self.audio {
+            audio.revoke(node);
+        }
         let mut trust = self.trust.clone();
         let removed_trust = trust.revoke(&node, identity::trust::now_unix_ms());
         if !removed_trust && !crate::topology::layout_has_node(&self.layout, &node) {
@@ -1842,12 +1930,7 @@ impl Session {
     }
 
     /// Sends an answer now, or hands it to a task that waits for a verdict.
-    async fn reply_handled(
-        &mut self,
-        request_id: u64,
-        out: mpsc::Sender<Outgoing>,
-        handled: Handled,
-    ) {
+    async fn reply_handled(&mut self, request_id: u64, out: Replies, handled: Handled) {
         match handled {
             Handled::Reply(response) => {
                 answer(&out, request_id, Msg::OpResult(op_result(&response))).await;
@@ -1884,11 +1967,7 @@ impl Session {
 }
 
 /// Answers a request whose reply arrives when the coordinator (or the other user) does.
-async fn spawn_op_result(
-    request_id: u64,
-    out: mpsc::Sender<Outgoing>,
-    wait: oneshot::Receiver<pairing::Verdict>,
-) {
+async fn spawn_op_result(request_id: u64, out: Replies, wait: oneshot::Receiver<pairing::Verdict>) {
     tokio::spawn(async move {
         let result = match wait.await {
             Ok(Ok(())) => ok(),
@@ -1906,11 +1985,16 @@ async fn spawn_op_result(
 }
 
 /// Sends one frame, bounded so a wedged GUI cannot stall the loop.
-async fn answer(out: &mpsc::Sender<Outgoing>, request_id: u64, message: Msg) {
-    match tokio::time::timeout(ANSWER_TIMEOUT, out.send((request_id, message))).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => tracing::debug!("a GUI connection went away before its answer"),
-        Err(_) => tracing::warn!("a GUI did not take its answer; dropping it"),
+async fn answer(out: &Replies, request_id: u64, message: Msg) {
+    match out.try_send((request_id, message)) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            tracing::debug!("a GUI connection went away before its answer")
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            // The connection-owned sender explicitly cancels its writer on saturation.
+            tracing::warn!("GUI reply queue full; connection must resynchronize");
+        }
     }
 }
 
@@ -2623,7 +2707,7 @@ mod pairing_publication_tests {
             &peer
         ));
 
-        let (ceremony_id, _answer) = fixture.session.pairing.begin();
+        let (ceremony_id, _answer, _cancelled) = fixture.session.pairing.begin();
         fixture
             .session
             .on_pairing_event(pairing::Event::Finished {
@@ -2685,7 +2769,7 @@ mod pairing_publication_tests {
             &peer
         ));
 
-        let (ceremony_id, _answer) = fixture.session.pairing.begin();
+        let (ceremony_id, _answer, _cancelled) = fixture.session.pairing.begin();
         fixture
             .session
             .on_pairing_event(pairing::Event::Finished {
@@ -2721,7 +2805,7 @@ mod pairing_publication_tests {
         std::fs::create_dir_all(trust_path.with_extension("toml.tmp")).expect("blocker directory");
         let peer = NodeId::new([0x22; 32]);
 
-        let (ceremony_id, _answer) = fixture.session.pairing.begin();
+        let (ceremony_id, _answer, _cancelled) = fixture.session.pairing.begin();
         fixture
             .session
             .on_pairing_event(pairing::Event::Finished {

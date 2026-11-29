@@ -56,6 +56,7 @@ message AgentFrame {
     HotkeyPressed hotkey_pressed = 57;
     GameGuardSignals game_guard_signals = 58;
     ClipboardApplied clipboard_applied = 59;         // sent after validated text reaches the backend
+    PhysicalPressed physical_pressed = 60; // physical source admission, never the synthetic recovery ledger
   }
 }
 
@@ -129,12 +130,13 @@ enum CaptureKind {
 message BeginCapture {
   CaptureKind kind = 1;
   bytes lease_id = 2;          // 16 bytes for TEMPORARY/REMOTE
-  uint32 self_timeout_ms = 3;  // agent ends capture by itself, max 1000;
-                               // on Wayland bounds how long an activated (diverted) capture is held
+  reserved 3; // old receipt-time self_timeout_ms; never restart a duration after IPC
   bool dev_capture_injected = 4; // core dev-only opt-in; meaningful only on the source owner
+  uint64 issued_at_us = 5; // same-host monotonic issuance; terminal capture fence
+  uint64 self_deadline_us = 6; // TEMPORARY only: absolute same-host monotonic deadline, max 1000 ms ahead
 }
 message EndCapture { bytes lease_id = 1; bool replay_buffered_locally = 2; }
-message PrepareInject { bytes lease_id = 1; }
+message PrepareInject { bytes lease_id = 1; uint64 issued_at_us = 2; } // host monotonic issuance, terminal fence
 
 message HidKey { uint32 usage_page = 1; uint32 usage = 2; bool down = 3; }
 message PointerAbs { string display_id = 1; double x = 2; double y = 3; }
@@ -146,7 +148,7 @@ message LocalEvent {
 }
 
 message Inject { bytes lease_id = 1; uint64 input_batch_seq = 2; repeated LocalEvent events = 3; }
-message ArmDeadline { bytes lease_id = 1; uint32 remaining_ms = 2; } // 1..1000, agent clock
+message ArmDeadline { bytes lease_id = 1; reserved 2; uint64 deadline_us = 3; } // absolute same-host monotonic deadline, never reset on delivery
 message ReleaseSession { bytes lease_id = 1; }
 message ReleaseKeys { repeated HidKey keys = 1; repeated uint32 buttons = 2; } // recovery
 message QueryDisplays {}
@@ -200,6 +202,7 @@ message EdgeCounters {
   uint64 wheel_h = 6;
 }
 message CapturedBatch { repeated LocalEvent events = 1; bool at_edge = 2; PortalActivation activation = 3; EdgeCounters hook_edges = 4; }
+message PhysicalPressed { repeated HidKey keys = 1; repeated uint32 buttons = 2; bool known = 3; }
 message EmergencyFired { bytes lease_id = 1; } // agent has already restored local control
 message InjectResult { bytes lease_id = 1; uint64 input_batch_seq = 2; uint32 applied_count = 3; string os_error = 4; PointerAbs actual = 5; EdgeCounters applied_edges = 6; }
 message DeadlineExpired { bytes lease_id = 1; }
@@ -237,7 +240,7 @@ message PortalPermissionRequired { string portal_interface = 1; string purpose =
 message PortalPermissionRestoring { string portal_interface = 1; string purpose = 2; } // a persisted grant is being restored
 message PortalGrantChanged { PortalGrant grant = 1; bool revoked = 2; }
 // code: PORTAL_DENIED, PORTAL_UNAVAILABLE, PORTAL_SESSION_LOST, PORTAL_FRONTEND_STUCK, QUEUE_OVERFLOW, ...
-message AgentError { string code = 1; string detail = 2; } // never contains key/clipboard payload
+message AgentError { string code = 1; string detail = 2; bytes lease_id = 3; } // never contains key/clipboard payload
 
 // ---------- clipboard over local IPC ----------
 // ADR-008 keeps clipboard content off the input path; between core and the agent it still has to
@@ -332,6 +335,21 @@ message GuiFrame {
     OutgoingPairingRequest outgoing_pairing_request = 57;
     MutePairingRequester mute_pairing_requester = 58;
     PairingResult pairing_result = 59; // explicit ceremony outcome; OpResult only acknowledges a request
+    GetAudioStatus get_audio_status = 61;
+    SetAudio set_audio = 62;
+    StartAudio start_audio = 63;
+    StopAudio stop_audio = 64;
+    SetMicrophoneMute set_microphone_mute = 65;
+    SetPtt set_ptt = 66;
+    AudioStatus audio_status = 67;
+    ListAudioDevices list_audio_devices = 68;
+    AudioDevices audio_devices = 69;
+    SetAudioPeerGain set_audio_peer_gain = 70;
+    SendMediaCommand send_media_command = 71;
+    SetSystemAudioSharing set_system_audio_sharing = 72;
+    GetAudioArtwork get_audio_artwork = 73;
+    AudioArtwork audio_artwork = 74;
+    ClosePairingWindow close_pairing_window = 75;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -342,6 +360,7 @@ message SwitchTo { string peer = 1; } // a node id (hex) or a display name; empt
 message ClaimOwnership {}
 message AbandonOwnership {}
 message StartPairing { uint32 window_s = 1; } // max 120
+message ClosePairingWindow {}
 message PairWith { string address = 1; }
 message PairingAnswer { bytes attempt_id = 1; bool approve = 2; }
 message RequestPairing { string address = 1; string node_id = 2; string display_name = 3; bool supports_requests = 4; }
@@ -524,11 +543,13 @@ message PairingResult {
   string peer_name = 2;
   // The local ceremony this result belongs to: the 16 bytes the same GUI saw in
   // PairingPrompt.attempt_id and sent back in PairingAnswer.attempt_id — unique per
-  // connection, never the window's shared network attempt id. Empty means an older core
-  // that did not carry it ("uncorrelated"); any other length is invalid.
+  // connection, never the window's shared network attempt id, and never clears a
+  // different prompt. Empty means an older core that did not carry it ("uncorrelated");
+  // any other length is invalid.
   bytes ceremony_id = 3;
   // Machine-readable warning for the outcome, empty for a plain one. `LINK_START` with
   // PAIRED means the TRUSTED_PEER record is durable but the peer link did not start.
+  // `PAIRING_CANCELLED` means this ceremony was superseded by a newer local dial.
   string error_code = 4;
 }
 
@@ -634,3 +655,165 @@ message ClipboardHistoryItem {
   uint32 chunk_index = 3; // zero-based; UTF-8 boundaries are preserved
   uint32 chunk_count = 4;
 }
+
+// Audio is local control-plane data only. Required enum selections reject zero.
+enum AudioRole { AUDIO_ROLE_UNSPECIFIED = 0; AUDIO_ROLE_SOURCE = 1; AUDIO_ROLE_LISTENER = 2; }
+enum AudioMode { AUDIO_MODE_UNSPECIFIED = 0; AUDIO_MODE_MIX_ALL = 1; AUDIO_MODE_FOLLOW_FOCUS = 2; }
+enum AudioProfile { AUDIO_PROFILE_UNSPECIFIED = 0; AUDIO_PROFILE_ETHERNET = 1; AUDIO_PROFILE_WIFI = 2; }
+enum AudioKind { AUDIO_KIND_UNSPECIFIED = 0; AUDIO_KIND_SYSTEM = 1; }
+enum AudioSessionState {
+  AUDIO_SESSION_STATE_UNSPECIFIED = 0; AUDIO_SESSION_STATE_IDLE = 1;
+  AUDIO_SESSION_STATE_AWAIT_CONSENT = 2; AUDIO_SESSION_STATE_PREPARING = 3;
+  AUDIO_SESSION_STATE_AWAIT_COMMIT = 4; AUDIO_SESSION_STATE_PATH_VALIDATION = 5;
+  AUDIO_SESSION_STATE_RUNNING = 6; AUDIO_SESSION_STATE_REBUFFERING = 7;
+  AUDIO_SESSION_STATE_DEVICE_PAUSED = 8; AUDIO_SESSION_STATE_STOPPING = 9;
+  AUDIO_SESSION_STATE_FAILED = 10;
+}
+enum AudioStreamHealth { AUDIO_STREAM_HEALTH_UNSPECIFIED = 0; AUDIO_STREAM_HEALTH_READY = 1; AUDIO_STREAM_HEALTH_BUFFERING = 2; AUDIO_STREAM_HEALTH_DEGRADED = 3; }
+// Observations only; zero preserves legacy snapshots with no path diagnostic.
+enum AudioPathDiagnostic {
+  AUDIO_PATH_DIAGNOSTIC_NONE = 0;
+  AUDIO_PATH_DIAGNOSTIC_NO_AUTHENTICATED_PEER_PACKETS = 1;
+  AUDIO_PATH_DIAGNOSTIC_PEER_PROBES_MISSING = 2;
+  AUDIO_PATH_DIAGNOSTIC_PROBE_RESPONSES_MISSING = 3;
+  AUDIO_PATH_DIAGNOSTIC_AUTHENTICATION_FAILURES = 4;
+}
+enum AudioBackendCapability { AUDIO_BACKEND_CAPABILITY_UNSPECIFIED = 0; AUDIO_BACKEND_CAPABILITY_SYSTEM_CAPTURE = 1; AUDIO_BACKEND_CAPABILITY_RENDER = 2; AUDIO_BACKEND_CAPABILITY_ENDPOINT_MUTE = 3; AUDIO_BACKEND_CAPABILITY_GLOBAL_PTT = 4; AUDIO_BACKEND_CAPABILITY_MEDIA_SESSIONS = 5; }
+enum AudioAvailability { AUDIO_AVAILABILITY_UNSPECIFIED = 0; AUDIO_AVAILABILITY_AVAILABLE = 1; AUDIO_AVAILABILITY_UNSUPPORTED = 2; AUDIO_AVAILABILITY_UNAVAILABLE = 3; }
+enum AudioUnavailableReason {
+  AUDIO_UNAVAILABLE_REASON_UNSPECIFIED = 0; AUDIO_UNAVAILABLE_REASON_FEATURE_NOT_BUILT = 1;
+  AUDIO_UNAVAILABLE_REASON_NOT_SUPPORTED_BY_PLATFORM = 2; AUDIO_UNAVAILABLE_REASON_OS_BUILD_TOO_OLD = 3;
+  AUDIO_UNAVAILABLE_REASON_PROCESS_EXCLUSION_UNAVAILABLE = 4; AUDIO_UNAVAILABLE_REASON_RELEASE_OBSERVATION_UNAVAILABLE = 5;
+  AUDIO_UNAVAILABLE_REASON_SERVER_UNAVAILABLE = 6; AUDIO_UNAVAILABLE_REASON_PERMISSION_DENIED = 7;
+  AUDIO_UNAVAILABLE_REASON_DEVICE_GONE = 8; AUDIO_UNAVAILABLE_REASON_DEVICE_NOT_SELECTED = 9;
+  AUDIO_UNAVAILABLE_REASON_WORKER_UNAVAILABLE = 10;
+}
+enum AudioPlaybackState { AUDIO_PLAYBACK_STATE_UNSPECIFIED = 0; AUDIO_PLAYBACK_STATE_UNKNOWN = 1; AUDIO_PLAYBACK_STATE_PLAYING = 2; AUDIO_PLAYBACK_STATE_PAUSED = 3; AUDIO_PLAYBACK_STATE_STOPPED = 4; }
+enum AudioMediaCommand { AUDIO_MEDIA_COMMAND_UNSPECIFIED = 0; AUDIO_MEDIA_COMMAND_PLAY = 1; AUDIO_MEDIA_COMMAND_PAUSE = 2; AUDIO_MEDIA_COMMAND_TOGGLE = 3; AUDIO_MEDIA_COMMAND_NEXT = 4; AUDIO_MEDIA_COMMAND_PREVIOUS = 5; AUDIO_MEDIA_COMMAND_SEEK = 6; }
+enum AudioDeviceKind { AUDIO_DEVICE_KIND_UNSPECIFIED = 0; AUDIO_DEVICE_KIND_OUTPUT = 1; AUDIO_DEVICE_KIND_CAPTURE = 2; AUDIO_DEVICE_KIND_MICROPHONE = 3; }
+message GetAudioStatus {}
+message SetAudio { AudioConfig config = 1; uint64 expected_revision = 2; }
+// A deliberate system-audio action, separate from Advanced full-config edits.
+// ON uses snapshot CAS. OFF ignores stale role/target/revision and reduces only
+// system-audio authority; it must not overwrite unrelated current preferences.
+message SetSystemAudioSharing {
+  bool enabled = 1;
+  AudioRole role = 2;
+  bytes listener_node_id = 3;
+  uint64 expected_revision = 4;
+}
+message StartAudio { bytes peer_node_id = 1; AudioKind kind = 2; AudioProfile profile = 3; uint64 expected_revision = 4; }
+message StopAudio { bytes peer_node_id = 1; bytes session_id = 2; bool stop_all = 3; }
+message SetMicrophoneMute { bool muted = 1; uint64 expected_revision = 2; }
+message SetPtt { bool pressed = 1; uint64 expected_revision = 2; }
+message SetAudioPeerGain { bytes peer_node_id = 1; uint32 gain_percent = 2; bool muted = 3; uint64 expected_revision = 4; }
+message SendMediaCommand { bytes peer_node_id = 1; bytes session_id = 2; uint64 session_token = 3; uint64 media_revision = 4; AudioMediaCommand command = 5; optional uint64 position_ms = 6; }
+message AudioConfig {
+  bool enabled = 1; AudioRole role = 2; bytes listener_node_id = 3; bytes group_id = 4;
+  AudioMode mode = 5; uint32 udp_port = 6; AudioProfile profile = 7;
+  string output_device = 8; bool output_fallback_to_default = 9; string capture_device = 10;
+  bool resume_system_audio = 11; uint32 focus_debounce_ms = 12; uint32 focus_ramp_ms = 13;
+  sint32 background_gain_db = 14; bool background_mute = 15;
+  AudioMicrophoneConfig microphone = 16; repeated AudioPeerConfig peers = 17;
+  // Absent preserves legacy nonempty Source group = Advanced override.
+  // Explicit false follows the authenticated selected Listener, even with a resolved group.
+  // Explicit true pins a valid nonempty Source group; snapshots preserve persisted absence.
+  optional bool group_id_override = 18;
+  // Absent keeps legacy manual allowlists. Explicit true is local simplified
+  // system consent, not proof of a running Source or a microphone/media grant.
+  optional bool system_sharing = 19;
+}
+message AudioMicrophoneConfig {
+  bool control_enabled = 1; bool streaming_enabled = 2; bool experimental_acknowledged = 3;
+  string capture_device = 4; bool allow_default_mic_changes = 5; string virtual_device = 6;
+  bool muted = 7; bool ptt_enabled = 8; string ptt_hotkey = 9; bytes pinned_target_node_id = 10;
+}
+message AudioPeerConfig {
+  bytes node_id = 1; bool allow_system_send = 2; bool allow_system_receive = 3;
+  bool allow_mic_send = 4; bool allow_mic_receive = 5; bool allow_mic_control = 6;
+  bool allow_media_control = 7; uint32 volume_percent = 8;
+  optional bool system_send_override = 9;
+  optional bool system_receive_override = 10;
+}
+enum AudioPttArmingState {
+  AUDIO_PTT_ARMING_STATE_UNSPECIFIED = 0;
+  AUDIO_PTT_ARMING_STATE_ARMED = 1;
+  AUDIO_PTT_ARMING_STATE_NEEDS_PHYSICAL_RELEASE = 2;
+  AUDIO_PTT_ARMING_STATE_UNAVAILABLE = 3;
+}
+enum AudioPttUnavailableReason {
+  AUDIO_PTT_UNAVAILABLE_REASON_UNSPECIFIED = 0;
+  AUDIO_PTT_UNAVAILABLE_REASON_HOST_CLOCK_UNAVAILABLE = 1;
+  AUDIO_PTT_UNAVAILABLE_REASON_PORTAL_FRESHNESS_UNVERIFIABLE = 2;
+  AUDIO_PTT_UNAVAILABLE_REASON_REGISTRATION_UNAVAILABLE = 3;
+}
+message AudioMicrophoneState {
+  bool muted = 1; bool ptt_pressed = 2; bool capture_active = 3;
+  bytes target_node_id = 4; bool control_active = 5;
+  // Native hotkey observation only; absent is unknown, not ready to talk.
+  // Registration starts unarmed; an accepted configured-key release arms the next press.
+  optional AudioPttArmingState native_ptt_arming = 6;
+  // Optional detail only while native_ptt_arming is UNAVAILABLE.
+  optional AudioPttUnavailableReason native_ptt_unavailable_reason = 7;
+}
+message AudioStatus {
+  uint64 revision = 1; bool enabled = 2; AudioRole role = 3; AudioMode mode = 4;
+  repeated AudioCapabilityAvailability backend = 5; repeated AudioSessionStatus sessions = 6;
+  AudioConfig config = 7; AudioMicrophoneState microphone = 8;
+  // Source: current-core explicit intent (not capture); false after restart when
+  // resume is off. Listener: persisted receive policy. Absent is legacy status.
+  optional bool system_sharing_requested = 9;
+  // Existing AUDIO_* typed code only, at most 64 UTF-8 bytes; empty means none.
+  string system_sharing_error = 10;
+}
+message AudioCapabilityAvailability { AudioBackendCapability capability = 1; AudioAvailability availability = 2; AudioUnavailableReason reason = 3; }
+message AudioConsentFlags { bool allow_system_send = 1; bool allow_system_receive = 2; bool allow_mic_control = 3; bool allow_media_control = 4; }
+message AudioSessionConsent { AudioConsentFlags local = 1; AudioConsentFlags remote = 2; }
+message AudioHealth { uint64 received_packets = 1; uint64 lost_frames = 2; uint64 late_frames = 3; uint64 concealed_frames = 4; uint64 underruns = 5; uint64 discontinuities = 6; uint64 limiter_frames = 7; }
+// Receiver-reported counters, independent of the Source's local pipeline health.
+message AudioRemoteQuality { uint64 received_packets = 1; uint64 lost_frames = 2; uint64 late_frames = 3; }
+// Local stage microseconds, each <=2,000,000; jitter target and occupancy overlap.
+// Native output depth is absent without a valid device/host-clock snapshot.
+message AudioLatencyDiagnostics {
+  uint32 packetization_us = 1;
+  uint32 capture_queue_us = 2;
+  uint32 codec_lookahead_us = 3;
+  uint32 jitter_target_us = 4;
+  uint32 jitter_buffer_us = 5;
+  uint32 decoded_queue_us = 6;
+  uint32 render_queue_us = 7;
+  uint32 resampler_delay_us = 8;
+  optional uint32 native_render_buffer_us = 9;
+}
+message AudioSessionStatus {
+  bytes session_id = 1; bytes peer = 2; string source_name = 3; AudioRole local_role = 4;
+  AudioSessionState state = 5; AudioProfile profile = 6; AudioHealth health = 7;
+  AudioStreamHealth health_state = 8; optional uint32 latency_estimate_ms = 9;
+  uint32 gain_percent = 10; bool muted = 11; AudioSessionConsent consent = 12;
+  MediaInfo media_info = 13; bool focus_primary = 14; AudioKind kind = 15;
+  // Actual Source observations; absent means unknown, never inferred from lifecycle.
+  optional bool capture_active = 16;
+  optional bool sending = 17;
+  AudioPathDiagnostic path_diagnostic = 18;
+  // Zero is unknown and permitted only with no path diagnostic.
+  uint32 local_udp_port = 19;
+  uint32 peer_udp_port = 20;
+  AudioRemoteQuality remote_quality = 21;
+  AudioLatencyDiagnostics latency_stages = 22;
+}
+message AudioMediaCommands { bool play = 1; bool pause = 2; bool toggle = 3; bool next = 4; bool previous = 5; bool seek = 6; }
+// Private, transient user metadata. Debug output must remain redacted.
+message MediaInfo {
+  string app_id = 1; string title = 2; string subtitle = 3;
+  optional uint64 position_ms = 4; uint64 session_token = 5; optional uint64 duration_ms = 6;
+  AudioPlaybackState playback = 7; AudioMediaCommands commands = 8; uint64 revision = 9;
+  optional uint64 seek_min_ms = 10; optional uint64 seek_max_ms = 11;
+  bytes artwork_id = 12; // Empty or SHA256; pixels never repeat in AudioStatus.
+}
+// Current consented session and native token must match. A miss is an unavailable OpResult.
+message GetAudioArtwork { bytes session_id = 1; uint64 session_token = 2; bytes artwork_id = 3; }
+// One in-memory source-normalized JPEG thumbnail, <=49152 bytes and <=192x192 pixels.
+message AudioArtwork { bytes session_id = 1; uint64 session_token = 2; bytes artwork_id = 3; string mime = 4; bytes data = 5; uint32 width = 6; uint32 height = 7; }
+message ListAudioDevices { AudioDeviceKind kind = 1; }
+message AudioDevice { string id = 1; string name = 2; bool is_default = 3; bool available = 4; }
+message AudioDevices { AudioDeviceKind kind = 1; uint64 revision = 2; repeated AudioDevice devices = 3; bool complete = 4; }
