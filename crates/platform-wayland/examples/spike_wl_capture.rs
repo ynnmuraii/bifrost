@@ -133,7 +133,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let compositor = Compositor::detect()?;
     let versions = portal_versions().await;
-    let signature = compositor_signature(compositor, &versions);
+    let signature = compositor_signature(&compositor, &versions);
     println!("compositor: {compositor}");
     println!(
         "portal versions: input_capture={} remote_desktop={} clipboard={} global_shortcuts={}",

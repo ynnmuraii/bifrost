@@ -19,6 +19,11 @@
 //! the portal calls this process; the compositor keys permissions and global shortcuts
 //! by that name, so the backend establishes it before its first portal call.
 //!
+//! The compositor *name* never decides whether the backend works: any compositor whose
+//! portals implement `InputCapture >= 2` and `RemoteDesktop >= 2` is served. The name is
+//! still part of the restore-token signature (KVM-017), so a token issued on one
+//! compositor is never replayed against another (ADR-002 A1).
+//!
 //! `overlay` is unrelated to input: the optional edge-effect strip, a wlr-layer-shell
 //! surface on its own thread and connection (`edgefx` owns the animation).
 //!
@@ -71,13 +76,22 @@ pub const CLIPBOARD_INTERFACE: &str = "org.freedesktop.portal.Clipboard";
 pub const GLOBAL_SHORTCUTS_INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 
 // The clipboard decision is pure (the portal's own constraints are the input), so it builds
-// and tests on any host; the portal stream itself is not driven yet, see the module.
+// and tests on any host.
 pub mod clipboard;
+
+// The selection vocabulary both Wayland clipboard routes share (MIME choice, the KDE secret
+// hint, echo suppression). Pure, so it builds and tests on any host too.
+pub mod selection;
 
 // The adapter is Linux-only (it speaks `ext-data-control-v1` through wayland-client); gating
 // the whole module keeps its pure helpers from being dead code on Windows.
 #[cfg(target_os = "linux")]
 mod data_control;
+
+// The `org.freedesktop.portal.Clipboard` fallback, driven on the session the backend already
+// opened (KVM-041). Linux-only: it speaks D-Bus through ashpd.
+#[cfg(target_os = "linux")]
+pub mod portal_clipboard;
 
 #[cfg(target_os = "linux")]
 pub mod appid;
@@ -100,10 +114,16 @@ mod relative;
 #[cfg(target_os = "linux")]
 mod shortcuts;
 
-pub use clipboard::{availability, Availability, Unavailable};
+pub use clipboard::{
+    availability, availability_for, portal_content_is_carriable, portal_markers, Availability,
+    SessionKind, Unavailable,
+};
 
 #[cfg(target_os = "linux")]
 pub use data_control::Clipboard;
+
+#[cfg(target_os = "linux")]
+pub use portal_clipboard::PortalClipboard;
 
 #[cfg(target_os = "linux")]
 pub use capture::{
@@ -111,7 +131,9 @@ pub use capture::{
     WaylandCapture,
 };
 #[cfg(target_os = "linux")]
-pub use compositor::{compositor_signature, portal_interfaces, Compositor, PortalVersions};
+pub use compositor::{
+    compositor_signature, is_placeholder_name, portal_interfaces, Compositor, PortalVersions,
+};
 #[cfg(target_os = "linux")]
 pub use grant::{GrantStore, PortalGrant};
 #[cfg(target_os = "linux")]
@@ -138,7 +160,8 @@ pub use ashpd::desktop::input_capture::{Barrier, BarrierID, BarrierPosition, Cap
 pub struct BackendInfo {
     /// Backend identifier: always `wayland`.
     pub backend: String,
-    /// Compositor identifier: `gnome` or `kde`.
+    /// Compositor identifier: `gnome`, `kde`, the detected name of any other desktop,
+    /// or `unknown` when no session variable named one.
     pub compositor: String,
     /// Portal interfaces available at the recorded versions.
     pub portals: Vec<&'static str>,
@@ -213,10 +236,12 @@ pub enum WaylandError {
         /// The requested actions the portal answered without a trigger, as `id (chord)` pairs.
         missing: String,
     },
-    /// Neither GNOME nor KDE: the backend has no EIS/portal behaviour for it.
+    /// No session variable named a compositor at all, so no restore-token signature
+    /// can be computed. This is *not* "the compositor is not supported": the backend
+    /// serves any compositor whose portals satisfy the version gates (ADR-002 A1).
     #[error(
-        "unsupported compositor (XDG_CURRENT_DESKTOP={xdg_current_desktop:?}); the Wayland \
-         backend supports GNOME and KDE only"
+        "no compositor could be identified (XDG_CURRENT_DESKTOP={xdg_current_desktop:?}); \
+         the Wayland backend needs a name to sign portal restore tokens with"
     )]
     UnsupportedCompositor {
         /// The value we could not classify.

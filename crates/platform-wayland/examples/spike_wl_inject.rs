@@ -124,7 +124,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // reboot) so the permission dialog does not come back. The store is keyed by
     // the compositor signature, exactly like the capture side.
     let compositor = Compositor::detect()?;
-    let signature = compositor_signature(compositor, &versions);
+    let signature = compositor_signature(&compositor, &versions);
     let mut store = match &args.grant_store {
         Some(path) => match std::fs::read_to_string(path) {
             Ok(text) => GrantStore::from_toml(&text)?,

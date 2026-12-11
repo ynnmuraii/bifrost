@@ -8,7 +8,7 @@ use platform_wayland::{
 };
 
 #[test]
-fn desktop_lists_recognize_supported_compositors_without_environment_access() {
+fn desktop_lists_classify_every_compositor_without_environment_access() {
     for names in [
         "GNOME",
         " ubuntu:GNOME ",
@@ -25,8 +25,37 @@ fn desktop_lists_recognize_supported_compositors_without_environment_access() {
     for names in ["KDE", "unknown: plasma ", "PLASMAWAYLAND"] {
         assert_eq!(Compositor::from_desktop_names(names), Some(Compositor::Kde));
     }
-    for names in ["", "::", "sway", "Hyprland", "not-gnome"] {
-        assert_eq!(Compositor::from_desktop_names(names), None);
+    // An unrecognised desktop is no longer a refusal: it is carried as `Other` under its
+    // own lower-cased name, which is what the restore-token signature signs.
+    for (names, expected) in [
+        ("sway", "sway"),
+        ("Hyprland", "hyprland"),
+        ("not-gnome", "not-gnome"),
+        ("unknown:COSMIC", "cosmic"),
+        (" wlroots ", "wlroots"),
+    ] {
+        assert_eq!(
+            Compositor::from_desktop_names(names),
+            Some(Compositor::Other(expected.to_owned())),
+            "{names}"
+        );
+    }
+    // A placeholder before the real name is skipped, so two desktops reporting a
+    // placeholder prefix still sign different restore-token signatures.
+    for (names, expected) in [
+        ("unknown:COSMIC", "cosmic"),
+        ("unknown:Sway", "sway"),
+        ("x:Hyprland", "hyprland"),
+    ] {
+        assert_eq!(
+            Compositor::from_desktop_names(names),
+            Some(Compositor::Other(expected.to_owned())),
+            "{names}"
+        );
+    }
+    // Only "nothing named anything" cannot be signed.
+    for names in ["", "::", "  :  ", "unknown", "unknown:x"] {
+        assert_eq!(Compositor::from_desktop_names(names), None, "{names:?}");
     }
 }
 
@@ -38,13 +67,32 @@ fn signatures_change_for_each_portal_version_and_compositor() {
         clipboard: 3,
         global_shortcuts: 4,
     };
-    let signature = compositor_signature(Compositor::Gnome, &versions);
+    let signature = compositor_signature(&Compositor::Gnome, &versions);
     assert_eq!(signature, "bifrost;gnome;ic=1;rd=2;cb=3;gs=4");
     assert_eq!(
-        compositor_signature(Compositor::Gnome, &versions),
+        compositor_signature(&Compositor::Gnome, &versions),
         signature
     );
-    assert_ne!(compositor_signature(Compositor::Kde, &versions), signature);
+    assert_ne!(compositor_signature(&Compositor::Kde, &versions), signature);
+    // Every name is signed, known or not: two different unknown compositors must not
+    // produce the same signature, or a token issued on one could be replayed on the other.
+    let other = compositor_signature(&Compositor::Other("sway".to_owned()), &versions);
+    assert_eq!(other, "bifrost;sway;ic=1;rd=2;cb=3;gs=4");
+    assert_ne!(other, signature);
+    assert_ne!(
+        other,
+        compositor_signature(&Compositor::Other("hyprland".to_owned()), &versions)
+    );
+    assert_ne!(
+        other,
+        compositor_signature(&Compositor::Other("cosmic".to_owned()), &versions)
+    );
+    // The exact spelling survives the round trip: a name that differs only in case or
+    // surrounding whitespace is still a different signature.
+    assert_ne!(
+        compositor_signature(&Compositor::Other("Sway".to_owned()), &versions),
+        other
+    );
     for changed in [
         PortalVersions {
             input_capture: 0,
@@ -63,7 +111,14 @@ fn signatures_change_for_each_portal_version_and_compositor() {
             ..versions
         },
     ] {
-        assert_ne!(compositor_signature(Compositor::Gnome, &changed), signature);
+        assert_ne!(
+            compositor_signature(&Compositor::Gnome, &changed),
+            signature
+        );
+        assert_ne!(
+            compositor_signature(&Compositor::Other("sway".to_owned()), &changed),
+            other
+        );
     }
 }
 

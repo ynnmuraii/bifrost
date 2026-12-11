@@ -222,7 +222,11 @@ pub struct WaylandCapture {
     zones: Vec<Region>,
     zone_set: u32,
     capabilities: BitFlags<Capabilities>,
+    /// The portal's own answer from `Start`: `clipboard_enabled`.
     clipboard_enabled: bool,
+    /// Whether `Clipboard.RequestClipboard` was accepted before `Start` (diagnostics only;
+    /// [`WaylandCapture::clipboard_enabled`] is what decides the capability).
+    clipboard_requested: bool,
     compositor: Compositor,
     versions: PortalVersions,
     restore_token: Option<String>,
@@ -264,7 +268,7 @@ impl WaylandCapture {
     pub async fn connect(grant: Option<&PortalGrant>) -> Result<Self, WaylandError> {
         let compositor = Compositor::detect()?;
         let versions = portal_versions().await;
-        let signature = compositor_signature(compositor, &versions);
+        let signature = compositor_signature(&compositor, &versions);
 
         let input_capture = input_capture_portal().await?;
         let portal_version = input_capture.version();
@@ -288,6 +292,13 @@ impl WaylandCapture {
             .create_session2(CreateSession2Options::default())
             .await
             .map_err(|error| map_portal_error(INPUT_CAPTURE_INTERFACE, error))?;
+
+        // `org.freedesktop.portal.Clipboard` extends an existing session and «must be made
+        // before the session starts», so the request belongs here and nowhere else. It can
+        // only ever *add* a capability: a refused or absent clipboard portal leaves the
+        // capture session exactly as it was, and the answer that decides the capability is
+        // `clipboard_enabled` in the `Start` response below.
+        let clipboard_requested = crate::portal_clipboard::request(&session).await;
 
         let start_options = StartOptions::default()
             .set_capabilities(capabilities)
@@ -353,6 +364,7 @@ impl WaylandCapture {
             zone_set,
             capabilities: granted,
             clipboard_enabled,
+            clipboard_requested,
             compositor,
             versions,
             restore_token: fresh_token,
@@ -613,16 +625,31 @@ impl WaylandCapture {
         self.capabilities
     }
 
-    /// Whether the portal reported the clipboard as enabled (recorded, never driven).
+    /// The portal's own answer from this session's `Start` response: `clipboard_enabled`.
+    ///
+    /// This is the real portal answer, and it is the only source for
+    /// `BackendInfo.has_portal_clipboard`. On an `InputCapture` session it also carries the
+    /// portal's restriction — the clipboard is reachable only while the session is `Active`
+    /// (`crate::clipboard::SessionKind`).
     #[must_use]
     pub fn clipboard_enabled(&self) -> bool {
         self.clipboard_enabled
     }
 
+    /// Whether `Clipboard.RequestClipboard` was accepted before this session was started.
+    ///
+    /// Diagnostics only: a granted request with `clipboard_enabled = false` means the user
+    /// (or the portal) declined it, and a refused request with `clipboard_enabled = true`
+    /// cannot happen — the request is what makes the answer possible.
+    #[must_use]
+    pub fn clipboard_requested(&self) -> bool {
+        self.clipboard_requested
+    }
+
     /// The compositor this session runs on.
     #[must_use]
-    pub fn compositor(&self) -> Compositor {
-        self.compositor
+    pub fn compositor(&self) -> &Compositor {
+        &self.compositor
     }
 
     /// The portal versions observed when the session was created.
@@ -638,7 +665,7 @@ impl WaylandCapture {
         Some(PortalGrant::new(
             INPUT_CAPTURE_INTERFACE,
             token,
-            compositor_signature(self.compositor, &self.versions),
+            compositor_signature(&self.compositor, &self.versions),
         ))
     }
 

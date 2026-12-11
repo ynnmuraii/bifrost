@@ -73,31 +73,38 @@ impl SessionKind {
 }
 
 /// A compositor as identified by `XDG_CURRENT_DESKTOP` / the impl-portal owner.
+///
+/// The variant is *reporting* data, never a gate: whether a Wayland session can be
+/// served is decided by the portal versions alone (see [`decide`]). The name is still
+/// carried into `BackendInfo.compositor` and into the Wayland backend's restore-token
+/// signature, where a token issued for one compositor must not be replayed against
+/// another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Compositor {
     /// GNOME / Mutter, via `xdg-desktop-portal-gnome`.
     Gnome,
     /// KDE Plasma / KWin, via `xdg-desktop-portal-kde`.
     Kde,
-    /// A wlroots compositor (`Sway`, `Hyprland`, `Wayfire`, `river`, ...):
-    /// level 2, after the MVP (ADR-002).
+    /// A wlroots compositor (`Sway`, `Hyprland`, `Wayfire`, `river`, ...). Whether it
+    /// can be served depends on its portals, not on this name.
     Wlroots(String),
-    /// Any other desktop, unsupported for the Wayland backend.
+    /// Any other named desktop.
     Other(String),
+    /// Nothing named the compositor: no `XDG_CURRENT_DESKTOP`,
+    /// `XDG_SESSION_DESKTOP` or impl-portal owner. The session is still accepted on
+    /// its portal versions; the Wayland backend then has no name to sign a restore
+    /// token with and reports that honestly.
+    Unknown,
 }
 
 impl Compositor {
-    /// `true` for the level-1 compositors whose portals this backend speaks.
-    pub const fn is_supported(&self) -> bool {
-        matches!(self, Compositor::Gnome | Compositor::Kde)
-    }
-
     /// The value for `BackendInfo.compositor` (`mutter` | `kwin` | the raw name).
     pub fn ipc_name(&self) -> String {
         match self {
             Compositor::Gnome => "mutter".to_owned(),
             Compositor::Kde => "kwin".to_owned(),
             Compositor::Wlroots(name) | Compositor::Other(name) => name.clone(),
+            Compositor::Unknown => "unknown".to_owned(),
         }
     }
 
@@ -107,6 +114,7 @@ impl Compositor {
             Compositor::Gnome => "GNOME (mutter)".to_owned(),
             Compositor::Kde => "KDE Plasma (kwin)".to_owned(),
             Compositor::Wlroots(name) | Compositor::Other(name) => name.clone(),
+            Compositor::Unknown => "unknown compositor".to_owned(),
         }
     }
 }
@@ -118,10 +126,10 @@ pub enum Backend {
     Windows,
     /// `platform-x11`.
     X11,
-    /// `platform-wayland`. Only the level-1 compositors are reachable here.
+    /// `platform-wayland`. Reachable on any compositor whose portals satisfy the
+    /// version gates in [`decide`].
     Wayland {
-        /// The detected compositor (always [`Compositor::Gnome`] or
-        /// [`Compositor::Kde`]).
+        /// The detected compositor, whatever it is; it is reporting data, not a gate.
         compositor: Compositor,
     },
 }
@@ -345,6 +353,9 @@ impl SessionInfo {
 
     fn wayland(compositor: Compositor, portals: PortalVersions, xwayland: bool) -> Self {
         let global_shortcuts = portals.global_shortcuts >= 1;
+        // `decide` refuses `remote_desktop == 0` before reaching here, so a Wayland
+        // session that gets this far has a `RemoteDesktop` portal; injection is only
+        // claimed for the version that actually offers `ConnectToEIS`.
         let remote_desktop_v2 = portals.remote_desktop >= MIN_REMOTE_DESKTOP_VERSION;
         let input_capture_v2 = portals.input_capture >= MIN_INPUT_CAPTURE_VERSION;
         Self {
@@ -357,7 +368,7 @@ impl SessionInfo {
             xwayland,
             capabilities: Capabilities {
                 capture: input_capture_v2,
-                inject: true,
+                inject: remote_desktop_v2,
                 // Provisional: the version gate is real, the region is the KVM-016 gate.
                 absolute_pointer: remote_desktop_v2,
                 physical_hid_keys: true,
@@ -407,10 +418,19 @@ pub type ProbeError = UnsupportedSession;
 
 /// Resolves the compositor from the impl-portal backend token, falling back to the
 /// desktop strings.
-fn resolve_compositor(snapshot: &EnvSnapshot) -> Option<Compositor> {
+///
+/// The result is reporting data only: [`decide`] accepts a Wayland session on its portal
+/// versions alone, so an unrecognised or unnamed desktop resolves to
+/// [`Compositor::Other`] / [`Compositor::Unknown`] instead of refusing the session.
+///
+/// Name *precedence* is unchanged: a recognised impl-portal owner still wins over the
+/// desktop strings, and a weak `ubuntu:` token still loses to a stronger one. Only when
+/// nothing is recognised does the raw name get carried, so the restore-token signature
+/// stays unique per endpoint rather than collapsing every unknown to one value.
+fn resolve_compositor(snapshot: &EnvSnapshot) -> Compositor {
     if let Some(token) = snapshot.impl_portal_backend.as_deref() {
         if let Some(compositor) = compositor_from_impl_portal(token) {
-            return Some(compositor);
+            return compositor;
         }
     }
     for desktop in [
@@ -421,10 +441,43 @@ fn resolve_compositor(snapshot: &EnvSnapshot) -> Option<Compositor> {
     .flatten()
     {
         if let Some(compositor) = compositor_from_desktop_string(desktop) {
-            return Some(compositor);
+            return compositor;
         }
     }
-    None
+    // Nothing recognised: carry the raw name of whichever source named something, so the
+    // signature still identifies this exact endpoint. Generic placeholders (`unknown`,
+    // `x`, …) name no endpoint, so they are skipped: otherwise `unknown:COSMIC` and
+    // `unknown:Sway` would both sign `bifrost;unknown;…` and their restore tokens would be
+    // interchangeable. This mirrors `platform_wayland::compositor::is_placeholder_name`
+    // so the probe and the backend agree on the name. `None` means nothing named the
+    // compositor at all.
+    let raw = snapshot
+        .impl_portal_backend
+        .as_deref()
+        .into_iter()
+        .chain(snapshot.xdg_current_desktop.as_deref())
+        .chain(snapshot.xdg_session_desktop.as_deref())
+        .flat_map(|value| value.split(':'))
+        .map(str::trim)
+        .find(|token| !token.is_empty() && !is_placeholder_name(token));
+    raw.map_or(Compositor::Unknown, |token| {
+        Compositor::Other(token.to_owned())
+    })
+}
+
+/// Generic placeholder tokens a session may report *before* the real desktop name
+/// (`XDG_CURRENT_DESKTOP=unknown:COSMIC`).
+///
+/// Such a token names no endpoint, so signing it would let two different compositors
+/// share a restore-token signature and make their tokens interchangeable. The list is
+/// deliberately short and explicit, and it is applied **only** to the fallback name in
+/// [`resolve_compositor`]; the recognised-name tables above are unaffected.
+#[must_use]
+pub fn is_placeholder_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "unknown" | "x" | "none" | "default" | "generic"
+    )
 }
 
 /// Maps an `org.freedesktop.impl.portal.desktop.<token>` owner to a compositor.
@@ -598,33 +651,26 @@ pub fn decide(
                      org.freedesktop.portal.Desktop",
                 ));
             }
-            let compositor = resolve_compositor(snapshot).ok_or_else(|| {
-                UnsupportedSession::new(format!(
-                    "unknown compositor: XDG_CURRENT_DESKTOP={:?}, XDG_SESSION_DESKTOP={:?}, \
-                     no org.freedesktop.impl.portal.desktop.* owner on the session bus",
-                    snapshot.xdg_current_desktop.as_deref().unwrap_or(""),
-                    snapshot.xdg_session_desktop.as_deref().unwrap_or(""),
-                ))
-            })?;
-            match &compositor {
-                Compositor::Wlroots(name) => {
-                    return Err(UnsupportedSession::new(format!(
-                        "compositor {name} is level 2 (after MVP): no \
-                         org.freedesktop.portal.InputCapture backend exists for wlroots \
-                         (XDP-wlr); layer-shell/pointer-constraints are out of scope (ADR-002)"
-                    )));
-                }
-                Compositor::Other(name) => {
-                    return Err(UnsupportedSession::new(format!(
-                        "compositor {name} is not level 1: needs \
-                         xdg-desktop-portal-gnome >= 45 (GNOME >= 45) or \
-                         xdg-desktop-portal-kde with Plasma >= 6.1"
-                    )));
-                }
-                Compositor::Gnome | Compositor::Kde => {}
-            }
+            // The compositor name is reporting data, not a gate: the backend speaks the
+            // desktop portals, so what decides this session is the portal versions
+            // below. `resolve_compositor` never fails — an unnamed desktop resolves to
+            // `Compositor::Unknown` — so no name-based refusal is left here (ADR-002 A1).
+            let compositor = resolve_compositor(snapshot);
 
+            // Capability gating. `RemoteDesktop >= 2` is required in every case
+            // (`ConnectToEIS`); `InputCapture >= 2` only turns the node into a source,
+            // so it is reported as a capability and never refuses the session.
             let portals = snapshot.portals;
+            if portals.remote_desktop == 0 {
+                return Err(UnsupportedSession::new(format!(
+                    "{} is not implemented by this desktop's portal: need version \
+                     >= {MIN_REMOTE_DESKTOP_VERSION} for ConnectToEIS \
+                     (xdg-desktop-portal >= {MIN_XDP_VERSION} with a RemoteDesktop \
+                     backend for {})",
+                    PortalVersions::REMOTE_DESKTOP,
+                    compositor.display_name(),
+                )));
+            }
             if portals.remote_desktop < MIN_REMOTE_DESKTOP_VERSION {
                 return Err(UnsupportedSession::new(format!(
                     "{} version {} is too old: need >= {MIN_REMOTE_DESKTOP_VERSION} for \

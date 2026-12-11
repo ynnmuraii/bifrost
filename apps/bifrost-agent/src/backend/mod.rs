@@ -223,7 +223,7 @@ impl Backend {
             #[cfg(target_os = "linux")]
             Backend::X11(backend) => backend.clipboard_available(),
             #[cfg(target_os = "linux")]
-            Backend::Wayland(backend) => backend.clipboard_available(),
+            Backend::Wayland(backend) => backend.image_clipboard_available(),
         }
     }
 

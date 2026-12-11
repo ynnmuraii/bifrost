@@ -21,7 +21,7 @@ clipboard = { path = "../clipboard" }
 # ashpd: XDG desktop portal client (pure Rust, MIT). Chosen runtime: tokio, because
 # reis' `tokio` feature gives the EIS event streams directly (see ADR-002/report).
 # `clipboard` is only used to read the Clipboard portal's version (KVM-017 records it);
-# the clipboard stream itself is never driven here.
+# the portal clipboard stream itself is driven by `src/portal_clipboard.rs`, not here.
 # `screencast` is not optional: ashpd 0.13's `remote_desktop` module imports
 # `screencast::Stream` unconditionally, so the module does not compile without the
 # feature. It only pulls `serde_repr` (pure Rust), not pipewire.

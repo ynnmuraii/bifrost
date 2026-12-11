@@ -198,6 +198,32 @@ fn synthetic_scenarios() {
         BackendOverride::Auto,
     );
 
+    // wlroots with the portals present: accepted on capabilities, not refused by name.
+    let sway_with_portals = EnvSnapshot::from_vars(
+        HostOs::Linux,
+        [
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("XDG_CURRENT_DESKTOP", "sway"),
+        ],
+    )
+    .with_portals(
+        PortalVersions {
+            input_capture: 2,
+            remote_desktop: 2,
+            clipboard: 0,
+            global_shortcuts: 0,
+        },
+        Some("wlr".to_owned()),
+    );
+    report(
+        "wlroots (sway) with the portals present",
+        &sway_with_portals,
+        BackendOverride::Auto,
+    );
+
+    // The same desktop without any portal: an honest "capability absent" refusal, not a
+    // name-based one.
     let sway = EnvSnapshot::from_vars(
         HostOs::Linux,
         [
@@ -215,7 +241,11 @@ fn synthetic_scenarios() {
         },
         Some("wlr".to_owned()),
     );
-    report("wlroots (sway)", &sway, BackendOverride::Auto);
+    report(
+        "wlroots (sway) without the portals",
+        &sway,
+        BackendOverride::Auto,
+    );
 
     let old_portal = EnvSnapshot::from_vars(
         HostOs::Linux,
@@ -273,14 +303,42 @@ fn synthetic_scenarios() {
     )
     .with_portals(
         PortalVersions {
-            input_capture: 1,
+            input_capture: 2,
             remote_desktop: 2,
             clipboard: 1,
             global_shortcuts: 1,
         },
         None,
     );
-    report("unknown compositor", &unknown, BackendOverride::Auto);
+    report(
+        "unknown compositor with the portals present",
+        &unknown,
+        BackendOverride::Auto,
+    );
+
+    // Nothing named the compositor at all: accepted on capabilities, and the missing
+    // name is reported rather than invented.
+    let unnamed = EnvSnapshot::from_vars(
+        HostOs::Linux,
+        [
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+        ],
+    )
+    .with_portals(
+        PortalVersions {
+            input_capture: 2,
+            remote_desktop: 2,
+            clipboard: 1,
+            global_shortcuts: 1,
+        },
+        None,
+    );
+    report(
+        "unnamed compositor with the portals present",
+        &unnamed,
+        BackendOverride::Auto,
+    );
 
     let tty = EnvSnapshot::from_vars(HostOs::Linux, [("XDG_SESSION_TYPE", "tty")]);
     report("tty", &tty, BackendOverride::Auto);

@@ -770,6 +770,12 @@ pub enum Key {
     TheSharedClipboardIsOff,
     /// «Служба сообщила: общий буфер обмена недоступен»
     TheServiceReportedThatTheSharedClipboardIsUnavailable,
+    /// «Буфер обмена работает только через портал рабочего стола: копирование с этого
+    /// компьютера не передаётся, пока курсор не уйдёт на другой.»
+    TheClipboardGoesThroughTheDesktopPortalAndOnlyWorksWhileTheSessionIsActive,
+    /// «Портал не сообщает, что скопированное не является секретом, поэтому содержимое не
+    /// передаётся. Отключите пропуск секретов, если готовы передавать его.»
+    ThePortalCannotTellWhetherTheCopyIsSecretSoNothingIsSent,
     /// «Что передаётся»
     WhatIsCarried,
     /// «Только текст. Файлы и изображения — нет.»
@@ -1579,6 +1585,8 @@ const fn ru(key: Key) -> &'static str {
         Key::TextCanBeCopiedOnOneComputerAndPastedOnTheOther => "Текст можно копировать на одном компьютере и вставлять на другом",
         Key::TheSharedClipboardIsOff => "Общий буфер обмена выключен",
         Key::TheServiceReportedThatTheSharedClipboardIsUnavailable => "Служба сообщила: общий буфер обмена недоступен",
+        Key::TheClipboardGoesThroughTheDesktopPortalAndOnlyWorksWhileTheSessionIsActive => "Буфер обмена работает только через портал рабочего стола: копирование с этого компьютера не передаётся, пока курсор не уйдёт на другой.",
+        Key::ThePortalCannotTellWhetherTheCopyIsSecretSoNothingIsSent => "Портал не сообщает, что скопированное не является секретом, поэтому содержимое не передаётся. Отключите пропуск секретов, если готовы передавать его.",
         Key::WhatIsCarried => "Что передаётся",
         Key::TextOnlyNoFilesNoImages => "Только текст. Файлы и изображения — нет.",
         Key::TextAndImagesNoFiles => "Текст и изображения. Файлы — нет.",
@@ -2247,6 +2255,8 @@ const fn en(key: Key) -> &'static str {
         Key::TextCanBeCopiedOnOneComputerAndPastedOnTheOther => "Text can be copied on one computer and pasted on the other",
         Key::TheSharedClipboardIsOff => "The shared clipboard is off",
         Key::TheServiceReportedThatTheSharedClipboardIsUnavailable => "The service reported that the shared clipboard is unavailable",
+        Key::TheClipboardGoesThroughTheDesktopPortalAndOnlyWorksWhileTheSessionIsActive => "The clipboard goes through the desktop portal only: a copy made here is not carried until the pointer moves to the other computer.",
+        Key::ThePortalCannotTellWhetherTheCopyIsSecretSoNothingIsSent => "The portal cannot tell whether a copy is a secret, so nothing is sent. Turn secret skipping off if you are willing to carry it.",
         Key::WhatIsCarried => "What is carried",
         Key::TextOnlyNoFilesNoImages => "Text only. No files, no images.",
         Key::TextAndImagesNoFiles => "Text and images. No files.",
@@ -3091,6 +3101,8 @@ mod tests {
         Key::TextCanBeCopiedOnOneComputerAndPastedOnTheOther,
         Key::TheSharedClipboardIsOff,
         Key::TheServiceReportedThatTheSharedClipboardIsUnavailable,
+        Key::TheClipboardGoesThroughTheDesktopPortalAndOnlyWorksWhileTheSessionIsActive,
+        Key::ThePortalCannotTellWhetherTheCopyIsSecretSoNothingIsSent,
         Key::WhatIsCarried,
         Key::TextOnlyNoFilesNoImages,
         Key::TextAndImagesNoFiles,

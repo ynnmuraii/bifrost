@@ -137,19 +137,48 @@ fn display_fallbacks_select_the_graphical_backend() {
 
 #[test]
 fn portal_minimum_failures_identify_interface_observed_and_required_versions() {
-    for (ic, rd, interface, observed, minimum) in [
-        (1, 0, PortalVersions::REMOTE_DESKTOP, "version 0", ">= 2"),
-        (1, 1, PortalVersions::REMOTE_DESKTOP, "version 1", ">= 2"),
-    ] {
+    // `RemoteDesktop` v1 is "too old": the interface exists, the version is not enough.
+    for (ic, rd) in [(1, 1), (2, 1)] {
         let mut snapshot = wayland();
         snapshot.portals.input_capture = ic;
         snapshot.portals.remote_desktop = rd;
         let error = decide(&snapshot, BackendOverride::Auto).unwrap_err();
-        for detail in [interface, observed, minimum] {
+        for detail in [
+            PortalVersions::REMOTE_DESKTOP,
+            "version 1",
+            ">= 2",
+            "ConnectToEIS",
+        ] {
             assert!(error.reason.contains(detail), "missing {detail}: {error}");
         }
     }
     assert!(decide(&wayland(), BackendOverride::Auto).is_ok());
+}
+
+#[test]
+fn absent_remote_desktop_portal_is_a_missing_capability_not_a_version_failure() {
+    for desktop in [
+        "GNOME",
+        "Sway",
+        "Hyprland",
+        "COSMIC",
+        "Lomiri",
+        "unknown-desktop",
+    ] {
+        let mut snapshot = wayland();
+        snapshot.xdg_current_desktop = Some(desktop.into());
+        snapshot.portals.remote_desktop = 0;
+        let error = decide(&snapshot, BackendOverride::Auto).unwrap_err();
+        assert!(
+            error.reason.contains(PortalVersions::REMOTE_DESKTOP),
+            "{error}"
+        );
+        // "not implemented" and "too old" are distinct reasons: a portal that is absent
+        // must never be reported as a version problem.
+        assert!(error.reason.contains("is not implemented"), "{error}");
+        assert!(!error.reason.contains("is too old"), "{error}");
+        assert!(error.reason.contains(">= 2"), "{error}");
+    }
 }
 
 #[test]
@@ -165,13 +194,72 @@ fn missing_or_v1_capture_portal_is_receiver_only_not_an_unsupported_session() {
 }
 
 #[test]
-fn unsupported_compositors_and_unreachable_bus_are_refused() {
-    for desktop in ["Sway", "Hyprland", "COSMIC", "MATE", "unknown-desktop"] {
+fn every_compositor_is_accepted_on_portal_capabilities_alone() {
+    // The name is reporting data, never a gate: with the portals present, an unknown or
+    // wlroots desktop is served exactly like GNOME/KDE.
+    for desktop in [
+        "Sway",
+        "Hyprland",
+        "COSMIC",
+        "MATE",
+        "Lomiri",
+        "unknown-desktop",
+    ] {
         let mut snapshot = wayland();
         snapshot.xdg_current_desktop = Some(desktop.into());
-        let error = decide(&snapshot, BackendOverride::Auto).unwrap_err();
-        assert!(error.reason.contains(desktop));
+        let session = decide(&snapshot, BackendOverride::Auto).unwrap();
+        assert_eq!(session.session_kind, SessionKind::Wayland);
+        assert!(matches!(session.backend, Backend::Wayland { .. }));
+        assert!(session.capabilities.capture && session.capabilities.inject);
+        // The name is still carried, so the restore-token signature stays unique.
+        assert_eq!(
+            session.compositor.as_ref().map(Compositor::ipc_name),
+            Some(desktop.to_owned())
+        );
+        assert_eq!(session.to_backend_info().compositor, desktop);
     }
+    // Nothing named the compositor at all: still accepted, and reported honestly.
+    let mut snapshot = wayland();
+    snapshot.xdg_current_desktop = None;
+    snapshot.xdg_session_desktop = None;
+    snapshot.impl_portal_backend = None;
+    let session = decide(&snapshot, BackendOverride::Auto).unwrap();
+    assert_eq!(session.compositor, Some(Compositor::Unknown));
+    assert_eq!(session.to_backend_info().compositor, "unknown");
+
+    // An unrecognised impl-portal owner keeps its exact token in the name.
+    let mut snapshot = wayland();
+    snapshot.impl_portal_backend = Some("unrecognized".into());
+    snapshot.xdg_current_desktop = None;
+    snapshot.xdg_session_desktop = None;
+    let session = decide(&snapshot, BackendOverride::Auto).unwrap();
+    assert_eq!(
+        session.compositor,
+        Some(Compositor::Other("unrecognized".to_owned()))
+    );
+}
+
+#[test]
+fn unknown_compositor_is_refused_only_by_the_portal_version_gates() {
+    // Portal absent → the "missing" reason.
+    let mut absent = wayland();
+    absent.xdg_current_desktop = Some("Lomiri".into());
+    absent.portals.remote_desktop = 0;
+    let error = decide(&absent, BackendOverride::Auto).unwrap_err();
+    assert!(error.reason.contains("is not implemented"), "{error}");
+    assert!(!error.reason.contains("is too old"), "{error}");
+
+    // Portal present but too old → the "too old" reason, and only that one.
+    let mut too_old = wayland();
+    too_old.xdg_current_desktop = Some("Lomiri".into());
+    too_old.portals.remote_desktop = 1;
+    let error = decide(&too_old, BackendOverride::Auto).unwrap_err();
+    assert!(error.reason.contains("is too old"), "{error}");
+    assert!(!error.reason.contains("is not implemented"), "{error}");
+}
+
+#[test]
+fn unreachable_session_bus_is_refused() {
     let mut snapshot = wayland();
     snapshot.portals_queried = false;
     assert!(decide(&snapshot, BackendOverride::Auto).is_err());
@@ -281,6 +369,8 @@ fn desktop_and_portal_identity_respect_precedence_and_fallback() {
     ] {
         assert_eq!(compositor_from_desktop_string(name), Some(expected));
     }
+    // The mappers stay table-driven: they answer `None` for a name they do not know, and
+    // `resolve_compositor` is what turns that into a reported name instead of a refusal.
     assert_eq!(compositor_from_desktop_string("unknown::"), None);
     assert_eq!(compositor_from_impl_portal(" KDE "), Some(Compositor::Kde));
     assert_eq!(compositor_from_impl_portal("unknown"), None);
@@ -290,6 +380,8 @@ fn desktop_and_portal_identity_respect_precedence_and_fallback() {
         decide(&snapshot, BackendOverride::Auto).unwrap().compositor,
         Some(Compositor::Kde)
     );
+    // A recognised desktop string still wins over an unrecognised impl-portal owner, so
+    // the name a token was signed with does not change for a known desktop.
     snapshot.impl_portal_backend = Some("unrecognized".into());
     snapshot.xdg_current_desktop = Some("unknown".into());
     snapshot.xdg_session_desktop = Some("plasma".into());
@@ -297,6 +389,29 @@ fn desktop_and_portal_identity_respect_precedence_and_fallback() {
         decide(&snapshot, BackendOverride::Auto).unwrap().compositor,
         Some(Compositor::Kde)
     );
+    // With nothing recognised, the raw name is carried verbatim rather than refused.
+    // `xdg_session_desktop` still names plasma above, so clear it; `unknown` is a
+    // placeholder and must not be signed, so this leaves nothing to name.
+    snapshot.impl_portal_backend = None;
+    snapshot.xdg_session_desktop = None;
+    assert_eq!(
+        decide(&snapshot, BackendOverride::Auto).unwrap().compositor,
+        Some(Compositor::Unknown)
+    );
+    // A placeholder before the real name is skipped, so two desktops that both report a
+    // placeholder prefix still sign different restore-token signatures. (`Sway` is a
+    // *recognised* name, so it resolves before the fallback; use names the tables do not
+    // know.)
+    for (desktop, expected) in [("unknown:COSMIC-X", "COSMIC-X"), ("x:Lomiri", "Lomiri")] {
+        let mut snapshot = wayland();
+        snapshot.impl_portal_backend = None;
+        snapshot.xdg_current_desktop = Some(desktop.into());
+        assert_eq!(
+            decide(&snapshot, BackendOverride::Auto).unwrap().compositor,
+            Some(Compositor::Other(expected.to_owned())),
+            "{desktop}"
+        );
+    }
 }
 
 #[test]

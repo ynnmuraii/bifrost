@@ -14,7 +14,10 @@
 //!    `WAYLAND_DISPLAY` wins over `DISPLAY`; neither means `UnsupportedSession`.
 //! 2. X11 requires XTEST, XInput2 and RandR.
 //! 3. Wayland requires `WAYLAND_DISPLAY` and `RemoteDesktop >= 2`; persistent capture additionally needs `InputCapture >= 2`.
-//! 4. GNOME (Mutter) and KDE (KWin) are level 1; wlroots is level 2 (post-MVP).
+//! 4. The compositor name is reporting data, not a gate: any compositor whose portals
+//!    satisfy rule 3 is served by `platform-wayland`. The name is still carried into
+//!    `BackendInfo.compositor` and into the backend's restore-token signature, so a
+//!    token issued for one compositor is never replayed against another (ADR-002 A1).
 //! 5. `DISPLAY` + `WAYLAND_DISPLAY` means Xwayland: the session stays Wayland and
 //!    `platform-x11` is NEVER chosen for it.
 //! 6. `[platform].backend` overrides auto-detection but never the checks: a
@@ -25,10 +28,10 @@ pub mod decision;
 pub mod env;
 
 pub use decision::{
-    compositor_from_desktop_string, compositor_from_impl_portal, decide, Backend, BackendInfo,
-    BackendOverride, Capabilities, Compositor, PortalInterface, ProbeError, SessionInfo,
-    SessionKind, UnsupportedSession, MIN_INPUT_CAPTURE_VERSION, MIN_REMOTE_DESKTOP_VERSION,
-    MIN_XDP_VERSION,
+    compositor_from_desktop_string, compositor_from_impl_portal, decide, is_placeholder_name,
+    Backend, BackendInfo, BackendOverride, Capabilities, Compositor, PortalInterface, ProbeError,
+    SessionInfo, SessionKind, UnsupportedSession, MIN_INPUT_CAPTURE_VERSION,
+    MIN_REMOTE_DESKTOP_VERSION, MIN_XDP_VERSION,
 };
 pub use env::{EnvSnapshot, HostOs, PortalVersions, X11Extensions};
 

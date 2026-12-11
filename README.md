@@ -102,14 +102,14 @@ Closing the window does not stop the core or an active session. Use the app's ex
 | Linux X11 | Capture and receive input | Pulse-compatible monitor audio/MPRIS; focused GUI PTT, not native global X11 PTT |
 | KDE Plasma ≥6.1 · Wayland | Portal receiving; outgoing switching unavailable while physical state is unknown | Pulse-compatible audio/MPRIS; current zero portal timestamps cannot prove native PTT freshness; GUI hold-to-talk remains available |
 | GNOME ≥45 · Wayland | Receive where RemoteDesktop is available; outgoing switching unavailable while physical state is unknown | Pulse-compatible audio/MPRIS; native PTT requires a present portal with verifiable fresh timestamps, not GNOME 46 |
-| wlroots-based Wayland desktops | Not supported | Not a supported Bifrost desktop |
+| wlroots-based Wayland desktops | Served by the same portal gates as any other Wayland desktop: receiving needs `RemoteDesktop ≥ 2`, capture needs `InputCapture ≥ 2`; the compositor name is not a gate. Without `RemoteDesktop ≥ 2` the node stays Local and reports the missing portal version | Pulse-compatible audio/MPRIS; native global PTT requires verifiable portal clocks, so GUI hold-to-talk remains available |
 | macOS | Not supported | Not supported |
 
 
 ## Before you rely on it
 
 - Keep a local keyboard available and test Emergency release. On Wayland, check the shortcut status in **Keys**: a running app does not mean the portal supports that shortcut.
-- GNOME Wayland cannot share PNG clipboard images; GNOME 46 can receive input but cannot capture it for another computer. wlroots desktops and macOS are unsupported.
+- GNOME Wayland cannot share PNG clipboard images; GNOME 46 can receive input but cannot capture it for another computer. wlroots desktops are not refused by name: they are served when their desktop portal provides `RemoteDesktop ≥ 2` (and `InputCapture ≥ 2` to capture), and report the missing capability otherwise. macOS is unsupported.
 - This is not a hard-realtime audio link. Linux monitor capture cannot exclude individual apps; microphone mute affects every app using that physical microphone.
 
 ## Technical details
@@ -210,6 +210,8 @@ Existing settings, pairing and the private key move from the old `lan-workspace`
 Directory overrides are handled separately: `--state-dir` or `--runtime-dir` does not prevent the default settings and identity directories from migrating. `--root` keeps the whole profile isolated, and arbitrary explicit directory paths remain unchanged. Legacy default paths passed by a 0.3.x updater are translated to the effective migrated paths before the tray, window or core starts.
 
 **Clipboard destinations:** sharing is opt-in; once enabled, `clipboard.policy = "follow"` is the default. Copying keeps text on its origin until the cursor settles on another computer (first key/button press or `clipboard.settle_ms`, default 700 ms, clamped to 200–3000). Passing through a screen does not overwrite its clipboard. History’s **Send to…** sends only to the chosen online trusted computer; sending the current copied item stops it following until the next copy. Sending an older row leaves the current carry intact. Settings can restore `"broadcast"` for copies made on this computer; the source’s policy applies even when the keyboard is on another computer. Secret-marked text is never carried or stored.
+
+**Secret filtering and the desktop-portal clipboard.** `[clipboard] skip_secret_marked` (default `true`) refuses content a password manager marked as a secret. On GNOME Wayland the clipboard is reachable only through the `org.freedesktop.portal.Clipboard` portal, which has no way to say whether a copy is a secret, so every portal copy is treated as secret and **nothing is sent** while the filter is on — the copy is refused before its bytes are read. Set `skip_secret_marked = false` in `config.toml` on that computer if you accept carrying such content; the default is deliberately conservative and the refusal is not a defect.
 
 For routed input, capable peers acknowledge application before the first press is released (up to 150 ms). Native local input is never held: observed key/button presses or the dwell trigger delivery, and an explicit return to local triggers it immediately. Wayland may not expose local key presses, so an automatic return there uses the dwell. Pasting locally before the transfer completes can still paste the previous clipboard, especially with large text.
 

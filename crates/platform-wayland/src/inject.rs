@@ -19,6 +19,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::remote_desktop::{
@@ -315,7 +316,13 @@ impl InjectionLedger {
 
 /// EIS sender that merges independently advertised interfaces from one seat.
 pub struct WaylandInjector {
-    session: Option<Session<RemoteDesktop>>,
+    /// Shared with the portal clipboard stream ([`crate::portal_clipboard`]), which addresses
+    /// the same session handle; `disconnect` still closes it exactly once.
+    session: Option<Arc<Session<RemoteDesktop>>>,
+    /// Whether `Clipboard.RequestClipboard` was accepted before `Start` (diagnostics only).
+    clipboard_requested: bool,
+    /// The portal's own answer from `Start`: `clipboard_enabled`.
+    clipboard_enabled: bool,
     connection: event::Connection,
     events: EiStream,
     devices: Vec<SenderDevice>,
@@ -352,7 +359,7 @@ impl WaylandInjector {
     pub async fn connect(grant: Option<&PortalGrant>) -> Result<Self, WaylandError> {
         let compositor = Compositor::detect()?;
         let versions = portal_versions().await;
-        let signature = compositor_signature(compositor, &versions);
+        let signature = compositor_signature(&compositor, &versions);
 
         let remote_desktop = RemoteDesktop::new()
             .await
@@ -385,12 +392,20 @@ impl WaylandInjector {
             .select_devices(&session, select)
             .await
             .map_err(|error| map_portal_error(REMOTE_DESKTOP_INTERFACE, error))?;
+        // `org.freedesktop.portal.Clipboard` extends an existing session and «must be made
+        // before the session starts», so the request belongs here and nowhere else. It can
+        // only ever *add* a capability: a refused or absent clipboard portal leaves the
+        // injection session exactly as it was, and the answer that decides the capability is
+        // `clipboard_enabled` in the `Start` response below.
+        let clipboard_requested = crate::portal_clipboard::request(&session).await;
         let selected = remote_desktop
             .start(&session, None, PortalStartOptions::default())
             .await
             .map_err(|error| map_portal_error(REMOTE_DESKTOP_INTERFACE, error))?
             .response()
             .map_err(|error| map_portal_error(REMOTE_DESKTOP_INTERFACE, error))?;
+        // The portal's own answer, and the only source for `BackendInfo.has_portal_clipboard`.
+        let clipboard_enabled = selected.is_clipboard_enabled();
         // The portal issues a fresh token for this endpoint; a token we sent in is only
         // an input to the dialog.
         let fresh_token = selected.restore_token().map(ToOwned::to_owned);
@@ -402,7 +417,7 @@ impl WaylandInjector {
         let context = ei::Context::new(UnixStream::from(fd))?;
         context.flush().map_err(std::io::Error::from)?;
 
-        Self::attach(
+        let mut injector = Self::attach(
             context,
             InjectSource::Portal,
             Some(compositor),
@@ -410,7 +425,12 @@ impl WaylandInjector {
             fresh_token,
             Some(session),
         )
-        .await
+        .await?;
+        // The portal's two clipboard answers are recorded after the handshake, so the
+        // direct-socket path and every existing caller of `attach` are untouched.
+        injector.clipboard_requested = clipboard_requested;
+        injector.clipboard_enabled = clipboard_enabled;
+        Ok(injector)
     }
 
     /// Connects to a compositor-provided EI socket (`LIBEI_SOCKET`) without a portal
@@ -535,7 +555,10 @@ impl WaylandInjector {
             }
         }
         let mut injector = Self {
-            session: portal_session,
+            session: portal_session.map(Arc::new),
+            // No portal session means no clipboard answer; `connect` records the real ones.
+            clipboard_requested: false,
+            clipboard_enabled: false,
             connection,
             events: Box::pin(events),
             devices,
@@ -752,6 +775,8 @@ impl WaylandInjector {
         self.connection.connection().disconnect();
         let _ = self.connection.flush();
         if let Some(session) = self.session.take() {
+            // The clipboard stream may still hold a clone; closing is the session's own
+            // `Close`, which the portal applies to the session, not to one handle.
             session
                 .close()
                 .await
@@ -799,10 +824,34 @@ impl WaylandInjector {
         self.source
     }
 
+    /// The portal's own answer from this session's `Start` response: `clipboard_enabled`.
+    ///
+    /// This is the real portal answer, and the only source for
+    /// `BackendInfo.has_portal_clipboard`. A `RemoteDesktop` session carries no activation
+    /// restriction (`crate::clipboard::SessionKind::RemoteDesktop`).
+    #[must_use]
+    pub fn clipboard_enabled(&self) -> bool {
+        self.clipboard_enabled
+    }
+
+    /// Whether `Clipboard.RequestClipboard` was accepted before this session was started.
+    ///
+    /// Diagnostics only; [`WaylandInjector::clipboard_enabled`] decides the capability.
+    #[must_use]
+    pub fn clipboard_requested(&self) -> bool {
+        self.clipboard_requested
+    }
+
+    /// The portal session this injector drives, for the clipboard stream to attach to.
+    #[must_use]
+    pub fn session(&self) -> Option<Arc<Session<RemoteDesktop>>> {
+        self.session.clone()
+    }
+
     /// The compositor, when it could be detected.
     #[must_use]
-    pub fn compositor(&self) -> Option<Compositor> {
-        self.compositor
+    pub fn compositor(&self) -> Option<&Compositor> {
+        self.compositor.as_ref()
     }
 
     /// The name the EIS server gave the device.
@@ -855,7 +904,7 @@ impl WaylandInjector {
     #[must_use]
     pub fn grant(&self) -> Option<PortalGrant> {
         let token = self.restore_token.clone()?;
-        let compositor = self.compositor?;
+        let compositor = self.compositor.as_ref()?;
         Some(PortalGrant::new(
             REMOTE_DESKTOP_INTERFACE,
             token,
@@ -888,7 +937,8 @@ impl WaylandInjector {
             backend: BackendInfo::BACKEND.to_owned(),
             compositor: self
                 .compositor
-                .map_or("unknown", Compositor::as_str)
+                .as_ref()
+                .map_or("unknown", |compositor| compositor.as_str())
                 .to_owned(),
             portals: portal_interfaces(&self.versions),
             has_emergency_hotkey: self.versions.global_shortcuts > 0,
@@ -1559,6 +1609,9 @@ mod tests {
         );
         assert_eq!(retry.applied_count, 0);
         assert_eq!((retry.released_keys, retry.released_buttons), (0, 0));
+        // The missing-keyboard scenario is complete; the flush-retry scenario below starts
+        // from a clean key ledger, so its own assertions are about the flush path alone.
+        injector.ledger.held.keys.clear();
         // A failed client flush may have sent any prefix; retrying release must
         // still queue an Up. `applied_count` stays the queued prefix; only the
         // release counters require a successful flush.

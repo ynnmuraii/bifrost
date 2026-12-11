@@ -15,9 +15,9 @@
 //!   6.7.5: the global is advertised *and* `wl-paste --list-types` answers from a background
 //!   client;
 //! * Mutter implements neither `ext-` nor `wlr-data-control`, so on GNOME the portal stays
-//!   the only route. That decision is [`crate::clipboard::availability`]; this build still
-//!   does not drive the portal stream, and it does not pretend to (a route announced as
-//!   available while unimplemented would be a lie, ADR-008).
+//!   the only route. That decision is [`crate::clipboard::availability`]; the other route —
+//!   `org.freedesktop.portal.Clipboard` attached to a live portal session — is driven by
+//!   [`crate::portal_clipboard`].
 //!
 //! [`Clipboard`] is a handle to one background thread that owns the Wayland connection, the
 //! way [`crate::overlay::EdgeOverlay`] does for the effect strip: `connect` returns only once
@@ -34,27 +34,23 @@
 //! between the source and `applied`, and one equal reading is swallowed. Comparison runs
 //! on this dedicated adapter thread, never the agent session loop.
 
-use std::sync::Arc;
+use clipboard::{ClipboardContent, Marker};
 
-use clipboard::{ClipboardContent, ContentKind, Marker};
-
-/// Preferred text MIME type.
-pub const TEXT_MIME: &str = clipboard::MIME;
-/// Native PNG bytes are carried unchanged.
-pub const IMAGE_MIME: &str = clipboard::IMAGE_MIME;
-
-/// The other text MIME types a selection may offer, in the order they are preferred after
-/// [`TEXT_MIME`].
-///
-/// `UTF8_STRING` is the X11-flavoured spelling a bridged application offers; `text/plain` is
-/// the polymorphic fallback, used only when nothing better is offered. Decoding still
-/// requires valid UTF-8, so a Latin-1 `text/plain` payload is refused rather than mangled.
-pub const TEXT_FALLBACK_MIMES: [&str; 2] = ["UTF8_STRING", "text/plain"];
-
-/// `x-kde-passwordManagerHint`: the MIME type KDE's password managers add to a copy they made.
-pub const KDE_PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
-/// The hint value that means "this is a secret".
-pub const KDE_SECRET: &str = "secret";
+// The MIME/hint/echo vocabulary is shared with the portal route (`crate::portal_clipboard`)
+// and lives in `crate::selection`; these re-exports keep this module's own names — and its
+// tests — reading the same as before the two routes existed. They are `pub(crate)`: the
+// crate root publishes the vocabulary once, from `selection`.
+// The adapter itself only needs the four the glue calls; the rest are named by this module's
+// tests, which assert the two routes cannot drift apart.
+#[cfg(target_os = "linux")]
+pub(crate) use crate::selection::{
+    content_mime_of, kde_hint_marker, offers_kde_hint, swallow_echo, PayloadError,
+    KDE_PASSWORD_HINT,
+};
+#[cfg(test)]
+pub(crate) use crate::selection::{
+    kde_hint_is_secret, text_mime_of, IMAGE_MIME, KDE_SECRET, TEXT_FALLBACK_MIMES, TEXT_MIME,
+};
 
 /// One content item the local selection now holds.
 ///
@@ -65,99 +61,6 @@ pub struct Change {
     pub content: ClipboardContent,
     /// Every secret marker it carried.
     pub markers: Vec<Marker>,
-}
-
-/// The MIME type to ask a selection for: [`TEXT_MIME`], else the best fallback.
-///
-/// `None`: this selection offers no supported text MIME; PNG is chosen separately.
-pub fn text_mime_of(mimes: &[String]) -> Option<&str> {
-    let exact = |mime: &str| mimes.iter().find(|offered| offered.as_str() == mime);
-    let ci = |mime: &str| {
-        mimes
-            .iter()
-            .find(|offered| offered.eq_ignore_ascii_case(mime))
-    };
-    exact(TEXT_MIME)
-        .or_else(|| ci(TEXT_MIME))
-        .or_else(|| {
-            TEXT_FALLBACK_MIMES
-                .iter()
-                .find_map(|mime| exact(mime).or_else(|| ci(mime)))
-        })
-        .map(String::as_str)
-}
-
-/// Text wins over PNG; unsupported selections are ignored.
-pub fn content_mime_of(mimes: &[String]) -> Option<(&str, ContentKind)> {
-    text_mime_of(mimes)
-        .map(|mime| (mime, ContentKind::Text))
-        .or_else(|| {
-            mimes
-                .iter()
-                .find(|mime| mime.eq_ignore_ascii_case(IMAGE_MIME))
-                .map(|mime| (mime.as_str(), ContentKind::Png))
-        })
-}
-
-/// Whether a selection offers the KDE secret hint at all.
-pub fn offers_kde_hint(mimes: &[String]) -> bool {
-    mimes
-        .iter()
-        .any(|mime| mime.eq_ignore_ascii_case(KDE_PASSWORD_HINT))
-}
-
-/// Classifies the KDE hint's *value*, as read from the selection.
-///
-/// Pure: the adapter reads the value, this decides. The rule is the one
-/// `platform_x11::clipboard::kde_hint_is_secret` applies to the same hint over X11, so a copy
-/// is classified the same way whichever Linux backend this node runs.
-pub fn kde_hint_is_secret(value: &[u8]) -> bool {
-    std::str::from_utf8(value)
-        .map(|text| text.trim_matches('\0').eq_ignore_ascii_case(KDE_SECRET))
-        .unwrap_or(false)
-}
-
-/// The secret marker a KDE hint yields.
-///
-/// `value` is `None` when the hint was offered but its value could not be read (the source
-/// never answered the transfer). That case is still marked: an unreadable hint is the one
-/// place where precision and safety disagree, and a password leaving the machine is the worse
-/// outcome (`ADR-008`: «Контент, помеченный менеджером паролей, по умолчанию не передаётся»).
-pub fn kde_hint_marker(offered: bool, value: Option<&[u8]>) -> Option<Marker> {
-    if !offered {
-        return None;
-    }
-    match value {
-        Some(bytes) => kde_hint_is_secret(bytes).then_some(Marker::KdeSecret),
-        None => Some(Marker::KdeSecret),
-    }
-}
-
-/// Why a payload was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PayloadError {
-    /// The source sent more than the limit: the payload is abandoned unread.
-    TooLarge,
-    /// The source did not answer within the transfer budget.
-    Timeout,
-    /// The pipe could not be read.
-    Io,
-}
-
-/// Whether one reading is the echo of `applied`, and whether that echo was the last one.
-///
-/// Cleared after one sighting, like the X11 adapter: a *later* copy of the same content by the
-/// user is then reported, which is the safe direction (a stale echo would instead swallow a
-/// real copy).
-pub fn swallow_echo(
-    applied: &mut Option<Arc<ClipboardContent>>,
-    content: &ClipboardContent,
-) -> bool {
-    if applied.as_deref() != Some(content) {
-        return false;
-    }
-    *applied = None;
-    true
 }
 
 #[cfg(target_os = "linux")]
@@ -189,9 +92,11 @@ mod glue {
         ext_data_control_source_v1::{self, ExtDataControlSourceV1},
     };
 
+    use clipboard::ContentKind;
+
     use super::{
         content_mime_of, kde_hint_marker, offers_kde_hint, swallow_echo, Change, ClipboardContent,
-        ContentKind, PayloadError, KDE_PASSWORD_HINT,
+        PayloadError, KDE_PASSWORD_HINT,
     };
 
     /// How long [`Clipboard::connect`] waits for the global to be bound.
@@ -201,11 +106,11 @@ mod glue {
     /// Leaves room for the input hold deadline without blocking the agent runtime thread.
     const APPLY_TIMEOUT: Duration = Duration::from_millis(120);
     /// How long one payload read waits for the source to answer.
-    const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5);
+    pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5);
     /// How long the (tiny) hint value waits after the payload.
-    const HINT_TIMEOUT: Duration = Duration::from_millis(250);
+    pub(crate) const HINT_TIMEOUT: Duration = Duration::from_millis(250);
     /// Largest hint value this adapter reads: the value is a word, not a document.
-    const HINT_BYTES: u64 = 64;
+    pub(crate) const HINT_BYTES: u64 = 64;
 
     /// One thing the caller asked the thread to do.
     enum Command {
@@ -814,7 +719,11 @@ mod glue {
     }
 
     /// PNG secret checks precede even its receive request; report marker-only invalidation.
-    fn read_content(
+    ///
+    /// Shared with the portal route (`crate::portal_clipboard`) so both Wayland clipboard
+    /// backends apply the same bounds, the same timeout and the same UTF-8/PNG validation to
+    /// a payload, whichever transport delivered its file descriptor.
+    pub(crate) fn read_content(
         receive: impl FnOnce() -> Option<OwnedFd>,
         kind: ContentKind,
         markers: &[clipboard::Marker],
@@ -841,7 +750,9 @@ mod glue {
     }
 
     /// Reads up to `limit` bytes, giving up when the source has not closed the pipe in time.
-    fn read_bounded(
+    ///
+    /// Shared with the portal route (`crate::portal_clipboard`).
+    pub(crate) fn read_bounded(
         read: &OwnedFd,
         limit: u64,
         timeout: Duration,
@@ -949,7 +860,11 @@ mod glue {
         }
     }
 
-    fn serve(
+    /// Serves one paste request on a blocking thread, cancellable and bounded.
+    ///
+    /// Shared with the portal route (`crate::portal_clipboard`) so a paste is served the same
+    /// way whichever Wayland clipboard backend owns the selection.
+    pub(crate) fn serve(
         fd: OwnedFd,
         bytes: &[u8],
         stopping: &AtomicBool,
@@ -1446,95 +1361,63 @@ mod glue {
 #[cfg(target_os = "linux")]
 pub use glue::Clipboard;
 
+// The bounded reader, the cancellable paste worker and their budgets are shared with the
+// portal route (`crate::portal_clipboard`): both Wayland clipboard backends apply the same
+// limits to a payload, whichever transport delivered its file descriptor.
+#[cfg(target_os = "linux")]
+pub(crate) use glue::{
+    read_bounded, read_content, serve, HINT_BYTES, HINT_TIMEOUT, TRANSFER_TIMEOUT,
+};
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
-    fn mimes(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| (*name).to_owned()).collect()
-    }
-
+    /// The adapter's names are the shared vocabulary's names: a route-specific copy would let
+    /// the two Wayland clipboard backends drift apart, which is exactly what moving them to
+    /// `crate::selection` prevents. The behaviour itself is tested there, once.
     #[test]
-    fn the_payload_mime_is_the_wire_mime() {
-        // A test, not a re-export: the wire carries exactly one text type (`ADR-008`), and a
-        // Wayland offer has to be asked for that same type.
-        assert_eq!(TEXT_MIME, "text/plain;charset=utf-8");
-        assert_eq!(TEXT_MIME, clipboard::MIME);
-    }
-
-    #[test]
-    fn the_exact_mime_wins_over_every_fallback() {
+    fn this_adapter_speaks_the_shared_selection_vocabulary() {
+        let mimes = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        assert_eq!(TEXT_MIME, crate::selection::TEXT_MIME);
+        assert_eq!(IMAGE_MIME, crate::selection::IMAGE_MIME);
+        assert_eq!(KDE_PASSWORD_HINT, crate::selection::KDE_PASSWORD_HINT);
+        assert_eq!(KDE_SECRET, crate::selection::KDE_SECRET);
+        assert_eq!(TEXT_FALLBACK_MIMES, crate::selection::TEXT_FALLBACK_MIMES);
         assert_eq!(
-            text_mime_of(&mimes(&["text/plain", "UTF8_STRING", TEXT_MIME])),
-            Some(TEXT_MIME)
+            text_mime_of(&mimes(&["UTF8_STRING"])),
+            crate::selection::text_mime_of(&mimes(&["UTF8_STRING"]))
         );
         assert_eq!(
-            text_mime_of(&mimes(&["text/plain;charset=UTF-8"])),
-            Some("text/plain;charset=UTF-8")
+            content_mime_of(&mimes(&[IMAGE_MIME])),
+            crate::selection::content_mime_of(&mimes(&[IMAGE_MIME]))
         );
         assert_eq!(
-            text_mime_of(&mimes(&["text/html", "UTF8_STRING", "text/plain"])),
-            Some("UTF8_STRING")
-        );
-        assert_eq!(text_mime_of(&mimes(&["TEXT"])), None);
-        assert_eq!(text_mime_of(&mimes(&["text/html", "image/png"])), None);
-        assert_eq!(text_mime_of(&[]), None);
-    }
-
-    #[test]
-    fn text_wins_then_png_and_other_selections_are_ignored() {
-        assert_eq!(
-            content_mime_of(&mimes(&[IMAGE_MIME, "text/plain"])),
-            Some(("text/plain", ContentKind::Text))
+            offers_kde_hint(&mimes(&[KDE_PASSWORD_HINT])),
+            crate::selection::offers_kde_hint(&mimes(&[KDE_PASSWORD_HINT]))
         );
         assert_eq!(
-            content_mime_of(&mimes(&["text/html", IMAGE_MIME])),
-            Some((IMAGE_MIME, ContentKind::Png))
+            kde_hint_is_secret(b"secret"),
+            crate::selection::kde_hint_is_secret(b"secret")
         );
         assert_eq!(
-            content_mime_of(&mimes(&["image/jpeg", "text/uri-list"])),
-            None
+            kde_hint_marker(true, None),
+            crate::selection::kde_hint_marker(true, None)
         );
-        assert_eq!(content_mime_of(&[]), None);
-    }
-
-    #[test]
-    fn the_kde_hint_marks_a_secret_and_only_from_its_value() {
-        assert!(!offers_kde_hint(&mimes(&[TEXT_MIME])));
-        assert!(offers_kde_hint(&mimes(&[TEXT_MIME, KDE_PASSWORD_HINT])));
-        assert!(kde_hint_is_secret(b"secret"));
-        assert!(kde_hint_is_secret(b"SECRET"));
-        assert!(kde_hint_is_secret(b"secret\0"));
-        assert!(!kde_hint_is_secret(b"clipboard"));
-        assert!(!kde_hint_is_secret(b""));
-        assert!(!kde_hint_is_secret(&[0xff]));
-        assert_eq!(kde_hint_marker(false, Some(b"secret")), None);
+        let content = ClipboardContent::Text("x".into());
+        let mut mine = Some(Arc::new(content.clone()));
+        let mut shared = Some(Arc::new(content.clone()));
         assert_eq!(
-            kde_hint_marker(true, Some(b"secret")),
-            Some(Marker::KdeSecret)
+            swallow_echo(&mut mine, &content),
+            crate::selection::swallow_echo(&mut shared, &content)
         );
-        assert_eq!(kde_hint_marker(true, Some(b"clipboard")), None);
-        // The hint was offered but its value never arrived: the safe reading, not the silent one.
-        assert_eq!(kde_hint_marker(true, None), Some(Marker::KdeSecret));
-    }
-
-    #[test]
-    fn an_echo_is_swallowed_once_and_a_real_copy_never_is() {
-        for content in [
-            ClipboardContent::Text("copied on this machine".into()),
-            ClipboardContent::Image {
-                png: b"\x89PNG\r\n\x1a\nunchanged".to_vec(),
-            },
-        ] {
-            let mut applied = Some(Arc::new(content.clone()));
-            assert!(!swallow_echo(
-                &mut applied,
-                &ClipboardContent::Text("other".into())
-            ));
-            assert_eq!(applied.as_deref(), Some(&content));
-            assert!(swallow_echo(&mut applied, &content));
-            assert_eq!(applied, None);
-            assert!(!swallow_echo(&mut applied, &content));
-        }
+        assert_eq!(
+            PayloadError::TooLarge,
+            crate::selection::PayloadError::TooLarge
+        );
     }
 }

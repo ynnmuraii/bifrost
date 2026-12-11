@@ -37,6 +37,7 @@
 //!   combination.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 
 use crate::backend::wayland_barriers::{self, BarrierSegment, Zone};
 use crate::backend::{ClipboardChange, Event, Injected, Ready, Refusal, Released, POLL_TICK};
@@ -273,8 +274,11 @@ pub struct Wayland {
     /// The local selection through `ext-data-control-v1`.
     ///
     /// `None` when this compositor does not implement it (GNOME has no data-control at all),
-    /// in which case this backend has no clipboard and says so in `AgentReady` (ADR-008).
+    /// in which case the portal route below is the only one (ADR-008).
     clipboard: Option<platform_wayland::Clipboard>,
+    /// The local selection through `org.freedesktop.portal.Clipboard`, the fallback used only
+    /// when the compositor has no data-control. Never both: a selection has one owner.
+    portal_clipboard: Option<platform_wayland::PortalClipboard>,
 }
 
 impl Wayland {
@@ -294,7 +298,7 @@ impl Wayland {
 
         let compositor = Compositor::detect().map_err(|error| fatal(&error))?;
         let versions = portal_versions().await;
-        let signature = compositor_signature(compositor, &versions);
+        let signature = compositor_signature(&compositor, &versions);
 
         // A token is only usable for the compositor and portal versions it was issued
         // for (`docs/03-architecture.md`: «при смене композитора или несовпадении
@@ -425,32 +429,67 @@ impl Wayland {
 
         // The clipboard is the one part of this backend that is neither a portal session nor an
         // EIS device: `ext-data-control-v1` is a privileged-client interface of the compositor
-        // itself (KWin), and it is the only route that works outside a capture activation. A
-        // compositor without it (GNOME) loses the clipboard and nothing else, so this is a
-        // capability, not a refusal.
-        let clipboard = match platform_wayland::Clipboard::connect() {
-            Some(clipboard) => Some(clipboard),
-            None => {
+        // itself (KWin), and it is the only route that works outside a capture activation. It
+        // is therefore preferred whenever the compositor advertises it; the portal route below
+        // is the fallback, and never both (a selection has one owner).
+        //
+        // The two routes carry different payloads: data-control may carry PNG, while the portal
+        // route is text only (`AGENTS.md`, «Product invariants»). `refine_ready` is therefore
+        // given two answers, never one combined flag.
+        let clipboard = platform_wayland::Clipboard::connect();
+        // `BackendInfo.has_portal_clipboard` is the portal's own `clipboard_enabled` answer from
+        // the session's `Start` response — recorded whether or not this node ends up using the
+        // portal route, because the field means exactly that and nothing else.
+        let portal_clipboard_enabled = injector.clipboard_enabled();
+        let portal_clipboard = match (&clipboard, injector.session()) {
+            // Data-control wins: the portal stream is not started at all.
+            (Some(_), _) => None,
+            (None, Some(portal_session)) => {
+                match platform_wayland::PortalClipboard::attach(
+                    portal_session,
+                    portal_clipboard_enabled,
+                )
+                .await
+                {
+                    Some(stream) => Some(stream),
+                    None => {
+                        tracing::info!(
+                            "no clipboard: this compositor has neither ext_data_control_manager_v1 \
+                             nor a usable org.freedesktop.portal.Clipboard; this session will not \
+                             do the clipboard"
+                        );
+                        None
+                    }
+                }
+            }
+            (None, None) => {
                 tracing::info!(
-                    "no clipboard: this compositor has no ext_data_control_manager_v1; this \
-                     session will not do the clipboard"
+                    "no clipboard: this compositor has no ext_data_control_manager_v1 and this \
+                     session has no portal session to extend"
                 );
                 None
             }
         };
+        if clipboard.is_none() && portal_clipboard.is_none() {
+            tracing::info!(
+                "no clipboard: this compositor has no ext_data_control_manager_v1; this \
+                 session will not do the clipboard"
+            );
+        }
 
         refusals.push(Refusal {
             code: "PHYSICAL_STATE_UNAVAILABLE",
             detail: "Outgoing input switching is disabled: Wayland InputCapture cannot report a complete physical pressed state; receiving input and audio remain available".to_owned(),
         });
-        let ready = refine_ready(
+        let mut ready = refine_ready(
             session,
             capture.is_some(),
             &injector,
             shortcuts.is_some(),
-            clipboard.is_some(),
+            ClipboardRoute::of(clipboard.is_some(), portal_clipboard.is_some()),
             &refusals,
         );
+        ready.set_portal_clipboard(portal_clipboard_enabled);
         let wayland = Wayland {
             ready: ready.clone(),
             capture,
@@ -472,6 +511,7 @@ impl Wayland {
             pressed_buttons: HashSet::new(),
             repeats: RepeatFilter::new(),
             clipboard,
+            portal_clipboard,
         };
         Ok((wayland, ready, refusals))
     }
@@ -547,14 +587,28 @@ impl Wayland {
 
     /// Whether this backend can own and read the local CLIPBOARD selection.
     ///
-    /// It can when the compositor implements `ext-data-control-v1` (KWin, and every compositor
-    /// that took the staging protocol): `platform_wayland::Clipboard` then holds a connection
-    /// that both reads the selection and takes it over. A compositor without it — Mutter
-    /// implements neither `ext-` nor `wlr-data-control` — leaves this `false`, `TEXT_CLIPBOARD`
-    /// is not advertised (`refine_ready` drops it) and core never hands this node a payload
-    /// (ADR-008: the capability is a promise, and a route that cannot honour it is not
-    /// announced as if it could).
+    /// Precedence, never both (a selection has exactly one owner):
+    ///
+    /// * `ext-data-control-v1` when the compositor advertises it (KWin, and every compositor
+    ///   that took the staging protocol) — the only route that works outside an activation;
+    /// * `org.freedesktop.portal.Clipboard` otherwise, on the `RemoteDesktop` session this
+    ///   backend already opened, and only when the portal's own `Start` response reported
+    ///   `clipboard_enabled`.
+    ///
+    /// A compositor with neither leaves this `false`, `TEXT_CLIPBOARD` is not advertised
+    /// (`refine_ready` drops it) and core never hands this node a payload (ADR-008: the
+    /// capability is a promise, and a route that cannot honour it is not announced as if it
+    /// could).
     pub fn clipboard_available(&self) -> bool {
+        self.clipboard.is_some() || self.portal_clipboard.is_some()
+    }
+
+    /// Whether this backend may carry a PNG clipboard image.
+    ///
+    /// `ext-data-control-v1` only: the product invariant (`AGENTS.md`, «Product invariants»)
+    /// allows PNG carriage on Windows/X11/KDE data-control alone. The portal route carries text
+    /// only, so a portal-only node answers `false` here and never announces `CLIPBOARD_IMAGE`.
+    pub fn image_clipboard_available(&self) -> bool {
         self.clipboard.is_some()
     }
 
@@ -562,15 +616,17 @@ impl Wayland {
     ///
     /// Never waits: the session polls this from its own tick, where the core-silence watchdog
     /// lives too. The echo rule (a payload this node applied must not be reported back as the
-    /// user's copy) is the adapter's own, because a data-control device is told about every
-    /// selection including the one this node set; see `platform_wayland::data_control`.
+    /// user's copy) is the adapter's own, because a selection is announced to its own owner
+    /// too; see `platform_wayland::data_control` and `platform_wayland::portal_clipboard`.
     pub async fn clipboard_change(
         &mut self,
     ) -> Result<Option<ClipboardChange>, clipboard::ClipboardError> {
-        let Some(clipboard) = self.clipboard.as_mut() else {
-            return Ok(None);
+        let change = match (self.clipboard.as_mut(), self.portal_clipboard.as_mut()) {
+            (Some(clipboard), _) => clipboard.poll_change()?,
+            (None, Some(portal)) => portal.poll_change()?,
+            (None, None) => return Ok(None),
         };
-        Ok(clipboard.poll_change()?.map(|change| ClipboardChange {
+        Ok(change.map(|change| ClipboardChange {
             content: change.content,
             markers: change.markers,
         }))
@@ -578,22 +634,44 @@ impl Wayland {
 
     /// Owns the local selection with `content`; `None` gives it up.
     ///
-    /// Refused with `CLIPBOARD_DISABLED` when there is no data-control connection: core is
-    /// entitled to an answer rather than silence.
+    /// Refused with `CLIPBOARD_DISABLED` when neither route is live: core is entitled to an
+    /// answer rather than silence. An image payload is refused with `CLIPBOARD_UNSUPPORTED` on
+    /// the portal route, which carries text only (`AGENTS.md`, «Product invariants»); the
+    /// adapter refuses it as well, so this is the agent's own first line of defence rather than
+    /// the only one.
     pub fn begin_set_clipboard(
         &mut self,
         content: Option<clipboard::ClipboardContent>,
     ) -> Result<super::ClipboardApplyJob, String> {
-        let clipboard = self.clipboard.as_ref().ok_or_else(|| {
-            "CLIPBOARD_DISABLED: this compositor has no ext_data_control_manager_v1".to_owned()
-        })?;
-        let operation = clipboard.begin_set_content(content);
-        Ok(Box::pin(async move {
-            operation.await.map_err(|error| {
-                format!("CLIPBOARD_APPLY_FAILED: selection was not confirmed: {error}")
-            })?;
-            Ok(super::ClipboardApplyReceipt::Wayland)
-        }))
+        // The two routes return different opaque futures, so each arm builds the job itself.
+        fn job(
+            operation: impl Future<Output = Result<(), String>> + Send + 'static,
+        ) -> super::ClipboardApplyJob {
+            Box::pin(async move {
+                operation.await.map_err(|error| {
+                    format!("CLIPBOARD_APPLY_FAILED: selection was not confirmed: {error}")
+                })?;
+                Ok(super::ClipboardApplyReceipt::Wayland)
+            })
+        }
+        match (self.clipboard.as_ref(), self.portal_clipboard.as_ref()) {
+            (Some(clipboard), _) => Ok(job(clipboard.begin_set_content(content))),
+            (None, Some(portal)) => {
+                // A text-only route never accepts an image, and never reinterprets its bytes
+                // as text: the payload is refused here, before any job exists. The adapter
+                // refuses it too (`platform_wayland::portal_clipboard`); this is the agent's
+                // own first line of defence, not the only one.
+                let text = super::text_clipboard_content(content)?;
+                Ok(job(portal.begin_set_content(
+                    text.map(clipboard::ClipboardContent::Text),
+                )))
+            }
+            (None, None) => Err(
+                "CLIPBOARD_DISABLED: this compositor has neither ext_data_control_manager_v1 \
+                 nor a usable org.freedesktop.portal.Clipboard"
+                    .to_owned(),
+            ),
+        }
     }
 
     /// Starts (or re-arms) capture for the requested kind.
@@ -1369,6 +1447,49 @@ fn initialize_relative_cursor<E>(
     Ok(())
 }
 
+/// The clipboard route this backend ended up with.
+///
+/// The type exists so the two routes can never be collapsed into one flag again: whether PNG
+/// may be carried is a property of the *route*, decided here and nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardRoute {
+    /// Neither `ext-data-control-v1` nor a usable `org.freedesktop.portal.Clipboard`.
+    None,
+    /// `ext-data-control-v1` (KWin and every compositor that took the staging protocol): the
+    /// only Wayland route that may carry PNG.
+    DataControl,
+    /// `org.freedesktop.portal.Clipboard`, the text-only fallback on a compositor with no
+    /// data-control (GNOME).
+    Portal,
+}
+
+impl ClipboardRoute {
+    /// The route for the adapters that actually connected.
+    ///
+    /// Data-control wins, and never both: a selection has exactly one owner.
+    fn of(data_control: bool, portal: bool) -> Self {
+        match (data_control, portal) {
+            (true, _) => Self::DataControl,
+            (false, true) => Self::Portal,
+            (false, false) => Self::None,
+        }
+    }
+
+    /// Whether this route can own and read the local CLIPBOARD selection.
+    fn has_text(self) -> bool {
+        self != Self::None
+    }
+
+    /// Whether this route may carry a PNG image.
+    ///
+    /// `AGENTS.md` («Product invariants»): PNG is Windows/X11/KDE data-control only, so the
+    /// portal route answers `false` here — it is text-only and refuses an image payload
+    /// outright in `platform_wayland::portal_clipboard`.
+    fn has_image(self) -> bool {
+        self == Self::DataControl
+    }
+}
+
 /// The capability list after the portals have answered.
 ///
 /// The probe can only reason about the session; these rules are the ones the documents
@@ -1381,17 +1502,20 @@ fn initialize_relative_cursor<E>(
 /// * `RECEIVER_TAKEOVER` never: «Портальный получатель не видит физический ввод …
 ///   Автоматический takeover поэтому не объявляется».
 /// * `CAPTURE` only while a capture session is armed.
-/// * `TEXT_CLIPBOARD` only while the clipboard adapter holds a live data-control connection —
-///   «capability объявляется только после `clipboard_enabled`» in ADR-008's words, and
-///   `platform_wayland::Clipboard` is what that connection is. A compositor without
-///   `ext-data-control-v1` therefore advertises no clipboard, and core never offers this node
-///   a payload it would have to refuse.
+/// * `TEXT_CLIPBOARD` only while a clipboard adapter holds a live connection — the
+///   `ext-data-control-v1` one, or the portal one when the compositor has no data-control —
+///   «capability объявляется только после `clipboard_enabled`» in ADR-008's words. A
+///   compositor with neither route advertises no clipboard, and core never offers this node a
+///   payload it would have to refuse.
+/// * `CLIPBOARD_IMAGE` **only** for the `ext-data-control-v1` route, which is what
+///   [`ClipboardRoute::has_image`] decides. The two routes are different capabilities, not one
+///   flag.
 fn refine_ready(
     session: &SessionInfo,
     has_capture: bool,
     injector: &WaylandInjector,
     has_hotkey: bool,
-    has_clipboard: bool,
+    route: ClipboardRoute,
     refusals: &[Refusal],
 ) -> Ready {
     let mut ready = Ready::from_session(session, String::new());
@@ -1402,13 +1526,15 @@ fn refine_ready(
         has_capture,
         absolute,
         has_hotkey,
-        has_clipboard,
+        route.has_text(),
+        route.has_image(),
     );
     // `Ready::from_session` carries what the *probe* could know, and the probe is honest about
     // the clipboard: it says `false` at probe time because only the adapter knows. So the
     // capability is also *added* here, not merely kept.
-    ready.set_text_clipboard(has_clipboard);
-    ready.set_image_clipboard(has_clipboard);
+    ready.set_text_clipboard(route.has_text());
+    // The image bit is the data-control route's alone; the portal route never carries PNG.
+    ready.set_image_clipboard(route.has_image());
 
     ready.backend.has_absolute_injection = absolute;
     ready.backend.has_emergency_hotkey = has_hotkey;
@@ -1429,12 +1555,18 @@ fn refine_ready(
 ///
 /// Split out of [`refine_ready`] so the rules above are testable without a compositor: the
 /// portal answers arrive as plain `bool`s here.
+///
+/// The two clipboard answers are separate on purpose. `has_clipboard` is «some route can own
+/// and read the selection»; `has_image_clipboard` is «that route is `ext-data-control-v1`»,
+/// because only that route may carry PNG (`AGENTS.md`, «Product invariants»). A portal-only
+/// node therefore advertises `TEXT_CLIPBOARD` and never `CLIPBOARD_IMAGE`.
 fn refine_capabilities(
     capabilities: Vec<String>,
     has_capture: bool,
     absolute: bool,
     has_hotkey: bool,
     has_clipboard: bool,
+    has_image_clipboard: bool,
 ) -> Vec<String> {
     let mut capabilities = capabilities;
     capabilities.retain(|name| match name.as_str() {
@@ -1442,13 +1574,14 @@ fn refine_capabilities(
         "ABSOLUTE_POINTER" => absolute,
         "EMERGENCY_HOTKEY" => has_hotkey,
         "RECEIVER_TAKEOVER" => false,
-        "TEXT_CLIPBOARD" | "CLIPBOARD_IMAGE" => has_clipboard,
+        "TEXT_CLIPBOARD" => has_clipboard,
+        "CLIPBOARD_IMAGE" => has_image_clipboard,
         _ => true,
     });
     if has_clipboard && !capabilities.iter().any(|name| name == "TEXT_CLIPBOARD") {
         capabilities.push("TEXT_CLIPBOARD".to_owned());
     }
-    if has_clipboard && !capabilities.iter().any(|name| name == "CLIPBOARD_IMAGE") {
+    if has_image_clipboard && !capabilities.iter().any(|name| name == "CLIPBOARD_IMAGE") {
         capabilities.push("CLIPBOARD_IMAGE".to_owned());
     }
     capabilities
@@ -1620,8 +1753,10 @@ mod capability_tests {
     /// unconditional `retain(|name| name != "TEXT_CLIPBOARD")` made impossible.
     #[test]
     fn the_clipboard_capability_follows_the_adapter() {
+        // `ext-data-control-v1`: both answers are the adapter's, and PNG is allowed there.
         let live = refine_capabilities(
             names(&["CAPTURE", "INJECT", "EMERGENCY_HOTKEY"]),
+            true,
             true,
             true,
             true,
@@ -1637,10 +1772,128 @@ mod capability_tests {
             true,
             true,
             false,
+            false,
         );
         assert!(!absent.iter().any(|name| name == "TEXT_CLIPBOARD"));
         assert!(!absent.iter().any(|name| name == "CLIPBOARD_IMAGE"));
         assert!(absent.iter().any(|name| name == "CAPTURE"));
+    }
+
+    /// The portal route is text only (`AGENTS.md`, «Product invariants»): a portal-only node
+    /// announces `TEXT_CLIPBOARD` and never `CLIPBOARD_IMAGE`, whichever way the probe
+    /// answered and even when a peer asks for an image.
+    #[test]
+    fn the_portal_route_never_advertises_an_image_capability() {
+        for probe_answers in [
+            names(&["CAPTURE", "INJECT"]),
+            names(&["CAPTURE", "INJECT", "TEXT_CLIPBOARD"]),
+            names(&["CAPTURE", "INJECT", "TEXT_CLIPBOARD", "CLIPBOARD_IMAGE"]),
+            names(&["CAPTURE", "INJECT", "CLIPBOARD_IMAGE"]),
+        ] {
+            let portal_only = refine_capabilities(
+                probe_answers,
+                true,
+                true,
+                true,
+                // Text via the portal; PNG is not this route's to carry.
+                true,
+                false,
+            );
+            assert!(
+                portal_only.iter().any(|name| name == "TEXT_CLIPBOARD"),
+                "the portal route still carries text: {portal_only:?}"
+            );
+            assert!(
+                !portal_only.iter().any(|name| name == "CLIPBOARD_IMAGE"),
+                "the portal route must never announce CLIPBOARD_IMAGE: {portal_only:?}"
+            );
+        }
+
+        // The data-control route is not downgraded: it still announces both.
+        let data_control =
+            refine_capabilities(names(&["CAPTURE", "INJECT"]), true, true, true, true, true);
+        assert!(data_control.iter().any(|name| name == "TEXT_CLIPBOARD"));
+        assert!(data_control.iter().any(|name| name == "CLIPBOARD_IMAGE"));
+    }
+
+    /// The route decides the image capability, and nothing else does: this is the invariant in
+    /// one place. `connect` can only pass [`ClipboardRoute::of`], so the two booleans it was
+    /// once given can never again be collapsed into a single `has_clipboard`.
+    #[test]
+    fn the_route_alone_decides_whether_an_image_may_be_carried() {
+        // Data-control wins, and never both: a selection has exactly one owner.
+        assert_eq!(ClipboardRoute::of(true, false), ClipboardRoute::DataControl);
+        assert_eq!(ClipboardRoute::of(true, true), ClipboardRoute::DataControl);
+        assert_eq!(ClipboardRoute::of(false, true), ClipboardRoute::Portal);
+        assert_eq!(ClipboardRoute::of(false, false), ClipboardRoute::None);
+
+        // Only data-control may carry PNG; the portal route carries text and nothing else.
+        for (route, text, image) in [
+            (ClipboardRoute::None, false, false),
+            (ClipboardRoute::Portal, true, false),
+            (ClipboardRoute::DataControl, true, true),
+        ] {
+            assert_eq!(route.has_text(), text, "{route:?} text");
+            assert_eq!(route.has_image(), image, "{route:?} image");
+            // The capability list follows the route, with no other input.
+            let refined = refine_capabilities(
+                names(&["CAPTURE", "TEXT_CLIPBOARD", "CLIPBOARD_IMAGE"]),
+                true,
+                true,
+                true,
+                route.has_text(),
+                route.has_image(),
+            );
+            assert_eq!(
+                refined.iter().any(|name| name == "TEXT_CLIPBOARD"),
+                text,
+                "{route:?}: {refined:?}"
+            );
+            assert_eq!(
+                refined.iter().any(|name| name == "CLIPBOARD_IMAGE"),
+                image,
+                "{route:?}: {refined:?}"
+            );
+        }
+
+        // The portal route's image answer cannot be flipped by a probe that claimed one.
+        for probe in [
+            names(&[]),
+            names(&["CLIPBOARD_IMAGE"]),
+            names(&["TEXT_CLIPBOARD", "CLIPBOARD_IMAGE"]),
+        ] {
+            let refined = refine_capabilities(
+                probe,
+                true,
+                true,
+                true,
+                ClipboardRoute::Portal.has_text(),
+                ClipboardRoute::Portal.has_image(),
+            );
+            assert!(
+                !refined.iter().any(|name| name == "CLIPBOARD_IMAGE"),
+                "a probe claim cannot grant the portal route an image: {refined:?}"
+            );
+        }
+    }
+
+    /// An image capability can never be smuggled in behind a live text clipboard: the two
+    /// answers are independent, so a route that cannot carry PNG stays silent about it.
+    #[test]
+    fn an_image_capability_is_never_inferred_from_a_text_clipboard() {
+        for (text, image) in [(false, false), (true, false), (false, true), (true, true)] {
+            let refined = refine_capabilities(names(&[]), true, true, true, text, image);
+            assert_eq!(
+                refined.iter().any(|name| name == "TEXT_CLIPBOARD"),
+                text,
+                "TEXT_CLIPBOARD follows its own answer"
+            );
+            assert_eq!(
+                refined.iter().any(|name| name == "CLIPBOARD_IMAGE"),
+                image,
+                "CLIPBOARD_IMAGE follows its own answer, never the text one"
+            );
+        }
     }
 
     #[test]
@@ -1655,6 +1908,7 @@ mod capability_tests {
                 "DISPLAYS_CHANGED",
             ]),
             // No armed capture session, relative-only injection, no hotkey binding.
+            false,
             false,
             false,
             false,
@@ -1680,6 +1934,7 @@ mod capability_tests {
         // A clipboard that is live is never listed twice.
         let doubled = refine_capabilities(
             names(&["TEXT_CLIPBOARD", "CLIPBOARD_IMAGE"]),
+            true,
             true,
             true,
             true,
@@ -1714,6 +1969,8 @@ mod release_tests {
             let mut buttons = HashSet::from([MouseButton::Left]);
             let outcome = platform_wayland::InjectOutcome {
                 applied_count: queued,
+                released_keys: 0,
+                released_buttons: 0,
                 os_error: Some(WaylandError::Io(std::io::Error::from(
                     std::io::ErrorKind::BrokenPipe,
                 ))),
@@ -1726,6 +1983,8 @@ mod release_tests {
 
             let outcome = platform_wayland::InjectOutcome {
                 applied_count: 0,
+                released_keys: 0,
+                released_buttons: 0,
                 os_error: Some(WaylandError::EiDisconnected),
                 actual: None,
             };
@@ -1745,6 +2004,8 @@ mod release_tests {
             let mut buttons = HashSet::from([MouseButton::Left]);
             let outcome = platform_wayland::InjectOutcome {
                 applied_count: queued,
+                released_keys: 0,
+                released_buttons: 0,
                 os_error: None,
                 actual: None,
             };
@@ -1755,6 +2016,8 @@ mod release_tests {
 
             let outcome = platform_wayland::InjectOutcome {
                 applied_count: 0,
+                released_keys: 0,
+                released_buttons: 0,
                 os_error: None,
                 actual: None,
             };
