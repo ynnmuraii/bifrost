@@ -6612,7 +6612,6 @@ mod link_generation_tests {
             ctl,
             local,
             local_hello,
-            false,
             "test".into(),
             trust,
             config.topology.clone(),

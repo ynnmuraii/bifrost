@@ -1407,6 +1407,15 @@ mod tests {
     use super::*;
     use std::future::Future;
 
+    /// The real `bifrost` executable these tests start as a worker.
+    ///
+    /// The fallback is not a fixed depth: cargo does not put a test executable at one —
+    /// it is `target/debug/deps/<name>-<hash>` under the classic layout and
+    /// `target/debug/build/<pkg>/<hash>/out/<name>-<hash>` under cargo 1.100, where two
+    /// levels up is a build directory with no `bifrost` in it. So the profile directory
+    /// is the nearest ancestor named `debug` or `release`, which is where
+    /// `cargo build --workspace` puts `bifrost` under either layout; the classic
+    /// two-levels-up path stays as the last resort.
     fn binary() -> PathBuf {
         if let Some(path) = std::env::var_os("BIFROST_BIN") {
             return path.into();
@@ -1414,17 +1423,25 @@ mod tests {
         if let Some(path) = option_env!("CARGO_BIN_EXE_bifrost") {
             return path.into();
         }
-        let exe = std::env::current_exe().expect("test executable");
-        let debug = exe
-            .parent()
-            .expect("deps directory")
-            .parent()
-            .expect("target profile");
-        let path = debug.join(if cfg!(windows) {
+        let name = if cfg!(windows) {
             "bifrost.exe"
         } else {
             "bifrost"
-        });
+        };
+        let exe = std::env::current_exe().expect("test executable");
+        let path = exe
+            .ancestors()
+            .find_map(|directory| {
+                let profile = directory.file_name()?.to_str()?;
+                matches!(profile, "debug" | "release").then(|| directory.join(name))
+            })
+            .unwrap_or_else(|| {
+                exe.parent()
+                    .expect("deps directory")
+                    .parent()
+                    .expect("target profile")
+                    .join(name)
+            });
         assert!(
             path.is_file(),
             "build the real bifrost binary first or set BIFROST_BIN"

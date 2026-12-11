@@ -153,12 +153,16 @@ class Observer:
 def analyze(source_path, receiver_path, measured_start_ns, measured_end_ns, *,
             source_seed=(960.0, 540.0), target_start=(960.0, 540.0),
             pointer_tolerance=0.001, max_samples=20000, stall_threshold_ms=50.0,
-            final_source_before_ns=None):
+            final_source_before_ns=None, raw_class_latencies=False):
     """Analyze after stopping/draining agents; never return a fabricated clean pass.
 
     Latency samples require source publication and successful completion inside the
     measured interval. Final delivery uses the latest observed source capture,
     including drain. Receiver startup/entry warps (batch 0) are not source events.
+
+    `raw_class_latencies` adds the per-class sample vectors (milliseconds, sorted) so a
+    caller can compute a counterfactual quantile for a stream that carries only one
+    class. They are durations only: no event contents or identifiers are retained.
     """
     result = {'status': 'unavailable', 'reason': None,
               'measurement': 'same_kernel_captured_publish_to_inject_result',
@@ -174,6 +178,12 @@ def analyze(source_path, receiver_path, measured_start_ns, measured_end_ns, *,
               'max_active_gap_ms': None, 'final_position_delivered': None}
     result['pub_to_apply'] = Samples(max(1, max_samples)).report()
     result['pub_to_apply_discrete'] = Samples(max(1, max_samples)).report()
+    result['pub_to_apply_motion'] = Samples(max(1, max_samples)).report()
+    result['pub_to_apply_by_batch_class'] = {
+        'motion_only': Samples(max(1, max_samples)).report(),
+        'discrete_mixed': Samples(max(1, max_samples)).report(),
+    }
+    result['tail_over_50ms_by_batch_class'] = {'motion_only': 0, 'discrete_mixed': 0}
     if measured_end_ns <= measured_start_ns or max_samples <= 0 or stall_threshold_ms <= 0:
         result.update(status='aborted', reason='invalid measured interval or limits')
         return result
@@ -238,6 +248,8 @@ def analyze(source_path, receiver_path, measured_start_ns, measured_end_ns, *,
         result['source_pointer_count'] = sum(x['kind'] == 'pointer' for x in measured)
         sample = Samples(max_samples)
         discrete_sample = Samples(max_samples)
+        motion_sample = Samples(max_samples)
+        class_samples = {'motion_only': Samples(max_samples), 'discrete_mixed': Samples(max_samples)}
         pending = {}
         preparing = collections.deque()
         prepared = set()
@@ -291,13 +303,17 @@ def analyze(source_path, receiver_path, measured_start_ns, measured_end_ns, *,
                 key = (lid, batch)
                 if key in pending:
                     raise ValueError('duplicate pending Inject')
-                pending[key] = (ns, evs, valid)
+                # A batch whose events are all pointers is exactly the coalescible motion
+                # class; anything else carries a discrete event and is therefore frozen
+                # into the ordered FIFO by the sender.
+                batch_class = 'motion_only' if evs and all(k == 'pointer' for k, _ in evs) else 'discrete_mixed'
+                pending[key] = (ns, evs, valid, batch_class)
             elif direction == 1 and tag == 44:
                 batch = one(body, 2)
                 request = pending.pop((lid, batch), None)
                 if request is None:
                     raise ValueError('InjectResult without observed Inject')
-                sent, evs, valid = request
+                sent, evs, valid, batch_class = request
                 count = one(body, 3)
                 if count > len(evs) or ns < sent:
                     raise ValueError('invalid InjectResult count or clock')
@@ -363,6 +379,11 @@ def analyze(source_path, receiver_path, measured_start_ns, measured_end_ns, *,
                     if measured_start_ns <= match['ns'] <= ns <= measured_end_ns:
                         if not ambiguous:
                             sample.add(ns - match['ns'])
+                            class_samples[batch_class].add(ns - match['ns'])
+                            if ns - match['ns'] > stall_threshold_ms * 1e6:
+                                result['tail_over_50ms_by_batch_class'][batch_class] += 1
+                        if kind == 'pointer' and not ambiguous:
+                            motion_sample.add(ns - match['ns'])
                         if kind != 'pointer':
                             # Guaranteed FIFO edges have an ordinal identity even when
                             # identical pointer positions make the combined metric ambiguous.
@@ -387,6 +408,13 @@ def analyze(source_path, receiver_path, measured_start_ns, measured_end_ns, *,
             for ns, lid, value in applied_positions)
         result['pub_to_apply'] = sample.report()
         result['pub_to_apply_discrete'] = discrete_sample.report()
+        result['pub_to_apply_motion'] = motion_sample.report()
+        result['pub_to_apply_by_batch_class'] = {name: value.report()
+                                                 for name, value in class_samples.items()}
+        if raw_class_latencies:
+            result['raw_class_latencies_ms'] = {
+                name: sorted(value / 1e6 for value in holder.values)
+                for name, holder in class_samples.items()}
         failures = (result['wrong_click_count'] or result['wrong_order_count'] or result['lease_leak_count']
                     or result['nonmonotonic_batch_count'] or result['inject_error_count']
                     or result['missing_discrete_count'] or result['unmatched_receiver_event_count']

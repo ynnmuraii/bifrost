@@ -59,24 +59,47 @@ fn serial() -> MutexGuard<'static, ()> {
 /// The `bifrost` executable, which is every role: the daemon these tests start, its
 /// agent, and the one the window itself starts through `boot_with_program`.
 ///
-/// This test's own executable is `target/debug/deps/cores-<hash>` (`.exe` on Windows), so
-/// `target/debug` is two levels up — the same place `cargo build --workspace` puts it. (Only
-/// the package that owns a binary gets `CARGO_BIN_EXE_*`, and that is not this one.)
+/// It is resolved from the environment first and from the layout last, because the layout is
+/// not stable: cargo does not put this test's own executable at a fixed depth — it is
+/// `target/debug/deps/cores-<hash>` under the classic layout and
+/// `target/debug/build/bifrost-gui/<hash>/out/cores-<hash>` under cargo 1.100, where two
+/// levels up is a build directory with no `bifrost` in it.
+///
+/// 1. `CARGO_BIN_EXE_bifrost`, the exact path cargo built. Only the package that owns the
+///    binary gets it and that is not this one, so it is normally absent — kept because it is
+///    right whenever it is there.
+/// 2. `BIFROST_BIN`, the project's own convention (`apps/bifrost-core/src/audio/supervisor.rs`),
+///    which `.github/workflows/ci.yml` already sets for both of its test steps.
+/// 3. The profile directory above this executable — the nearest ancestor named `debug` or
+///    `release`, which is where `cargo build --workspace` puts `bifrost` under either layout.
 fn bifrost() -> PathBuf {
-    let exe = std::env::current_exe().expect("this test's own path");
-    let directory = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target/debug above target/debug/deps");
-    let path = directory.join(if cfg!(windows) {
+    let name = if cfg!(windows) {
         "bifrost.exe"
     } else {
         "bifrost"
-    });
+    };
+    let path = if let Some(path) = option_env!("CARGO_BIN_EXE_bifrost") {
+        PathBuf::from(path)
+    } else if let Some(path) = std::env::var_os("BIFROST_BIN") {
+        PathBuf::from(path)
+    } else {
+        let exe = std::env::current_exe().expect("this test's own path");
+        exe.ancestors()
+            .find_map(|directory| {
+                let profile = directory.file_name()?.to_str()?;
+                matches!(profile, "debug" | "release").then(|| directory.join(name))
+            })
+            .unwrap_or_else(|| {
+                exe.parent()
+                    .and_then(Path::parent)
+                    .expect("target/debug above target/debug/deps")
+                    .join(name)
+            })
+    };
     assert!(
         path.is_file(),
         "{} is missing: run `cargo build --workspace` first — it is what puts `bifrost` \
-         in target/debug, next to this test",
+         in target/debug, next to this test — or set BIFROST_BIN to the built executable",
         path.display()
     );
     path

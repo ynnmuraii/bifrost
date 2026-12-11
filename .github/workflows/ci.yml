@@ -386,3 +386,41 @@ jobs:
           # directory, which has no length limit.
           path: ${{ runner.os == 'Linux' && '/tmp/bifrost-roots' || format('{0}/bifrost-roots', runner.temp) }}
           if-no-files-found: ignore
+
+
+  # aarch64-unknown-linux-gnu is a build-only check on a native ARM64 runner:
+  # it proves the workspace compiles for arm64 Linux on every push, but it
+  # publishes nothing and keeps no asset contract — the release still ships
+  # exactly the x86_64 pair plus SHA256SUMS.txt(.sig). It runs a newer Ubuntu
+  # than the release job on purpose: nothing built here is distributed.
+  # `ring` needs a C toolchain and vendored Opus (`opusic-sys`, pulled by the
+  # default `audio` feature) needs CMake, hence the packages. The target is
+  # passed to the toolchain step instead of rust-toolchain.toml so local dev
+  # installs stay unchanged. A plain gate: no continue-on-error, no artifacts.
+  build-arm64:
+    name: aarch64-unknown-linux-gnu (build only)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same toolchain policy as the matrix above: rust-toolchain.toml names
+      # the channel; the target is added for this job only.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          shared-key: aarch64-unknown-linux-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential cmake binutils
+
+      - name: Build (aarch64-unknown-linux-gnu)
+        run: cargo build --locked -p bifrost --target aarch64-unknown-linux-gnu

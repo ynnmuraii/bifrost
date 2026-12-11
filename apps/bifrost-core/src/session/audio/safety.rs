@@ -289,17 +289,34 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
         )));
-        let program = std::env::var_os("BIFROST_BIN")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_exe()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join(format!("bifrost{}", std::env::consts::EXE_SUFFIX))
-            });
+        // The real `bifrost` executable, resolved the same way the supervisor's own
+        // harness resolves it: `CARGO_BIN_EXE_bifrost`, then `BIFROST_BIN`, then the
+        // profile directory. The last one is not a fixed depth — cargo 1.100 puts a test
+        // executable in `target/debug/build/<pkg>/<hash>/out/`, where two levels up is a
+        // build directory with no `bifrost` in it — so it is the nearest ancestor named
+        // `debug` or `release`, with the classic two-levels-up path as the last resort.
+        let name = format!("bifrost{}", std::env::consts::EXE_SUFFIX);
+        let program = match option_env!("CARGO_BIN_EXE_bifrost") {
+            Some(path) => std::path::PathBuf::from(path),
+            None => match std::env::var_os("BIFROST_BIN") {
+                Some(path) => std::path::PathBuf::from(path),
+                None => {
+                    let exe = std::env::current_exe().expect("test executable");
+                    exe.ancestors()
+                        .find_map(|directory| {
+                            let profile = directory.file_name()?.to_str()?;
+                            matches!(profile, "debug" | "release").then(|| directory.join(&name))
+                        })
+                        .unwrap_or_else(|| {
+                            exe.parent()
+                                .expect("deps directory")
+                                .parent()
+                                .expect("target profile")
+                                .join(&name)
+                        })
+                }
+            },
+        };
         assert!(
             program.is_file(),
             "build the real bifrost binary or set BIFROST_BIN"

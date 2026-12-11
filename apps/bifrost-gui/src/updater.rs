@@ -305,9 +305,6 @@ fn prepare_with(
     ) -> Result<Vec<u8>, String>,
     progress: &mut impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
-    if !cfg!(target_arch = "x86_64") {
-        return Err("Unsupported update architecture".into());
-    }
     let asset = release.asset(std::env::consts::OS)?;
     let sums = signed_checksums(release, public_key, |url, cap| manifest_fetch(url, cap))?;
     let sums = std::str::from_utf8(&sums).map_err(|e| e.to_string())?;
@@ -1086,6 +1083,41 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, "SHA256 mismatch; nothing was replaced");
+    }
+
+    #[test]
+    fn preparation_refuses_a_release_without_this_platforms_binary_asset() {
+        let mut release = release();
+        // Releases publish x86_64 archives only: on any other host the updater must
+        // hit the honest missing-asset refusal and fetch nothing.
+        release
+            .assets
+            .retain(|asset| !asset.name.starts_with("bifrost-"));
+        let suffix = if cfg!(windows) {
+            "windows-x86_64.exe"
+        } else {
+            "linux-x86_64.tar.gz"
+        };
+        let expected = format!(
+            "Missing asset: bifrost-{}-{suffix}",
+            release.version().unwrap()
+        );
+        let mut no_manifest = |_url: &str, _cap: u64| {
+            panic!("the manifest must not be fetched without a binary asset")
+        };
+        let mut no_archive =
+            |_url: &str, _cap: u64, _progress: &mut dyn FnMut(u64, Option<u64>)| {
+                panic!("the archive must not be fetched without a binary asset")
+            };
+        let error = prepare_with(
+            &release,
+            &[0u8; 32],
+            &mut no_manifest,
+            &mut no_archive,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(error, expected);
     }
 
     #[test]

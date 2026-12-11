@@ -1,8 +1,19 @@
 #!/bin/sh
 # Install only application files; never change Bifrost settings or trust.
 set -eu
-if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
-    echo 'Bifrost requires x86_64 Linux.' >&2
+arch=$(uname -m)
+if [ "$(uname -s)" != Linux ]; then
+    echo 'Bifrost runs on Linux only.' >&2
+    exit 1
+fi
+if [ "$arch" != x86_64 ]; then
+    cat >&2 <<EOF
+No prebuilt Bifrost binary is published for $arch; releases ship x86_64 only.
+Build from source instead (Rust 1.99 or newer, https://rustup.rs):
+  sudo apt-get install --yes --no-install-recommends build-essential cmake binutils
+  cargo build --locked --release -p bifrost
+  mkdir -p ~/.local/bin && install -m 0755 target/release/bifrost ~/.local/bin/bifrost
+EOF
     exit 1
 fi
 case "${1-}" in

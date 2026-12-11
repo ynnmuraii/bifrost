@@ -986,7 +986,6 @@ fn validate_test_audio_dry(
     Ok(())
 }
 
-/// The private directory the launch token lives in.
 /// Creates the per-user directories a writing command needs.
 ///
 /// Idempotent, and on Linux it also tightens the mode of an existing directory, which is

@@ -1,4 +1,5 @@
 target/
+legacy/
 node_modules/
 *.zip
 docs/

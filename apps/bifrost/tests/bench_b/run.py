@@ -63,15 +63,24 @@ def publish_pointer(node, x, y):
     return f"{x:.6f} {y:.6f}"
 
 
-def exercise(lab, seconds, fault=None):
-    """Wall-clock paced, unique-y synthetic samples; no source wait hides stalls."""
+def exercise(lab, seconds, fault=None, clicks=True, motion_every=1, release_between=False):
+    """Wall-clock paced, unique-y synthetic samples; no source wait hides stalls.
+
+    `clicks` gates the discrete button events. `motion_every` publishes a new held-pointer
+    sample only every Nth 10 ms tick, and `release_between` unlinks the control file once
+    the dry agent has acknowledged it, so the dry backend emits exactly one motion sample
+    per publication instead of re-reading the same file every poll. The defaults reproduce
+    the recorded 100 Hz motion + 4 clicks/s profile unchanged; the knobs exist only to vary
+    how much motion the reliable stream carries while the discrete rate stays at 4/s.
+    """
     tcp_before = tcp_counters()
     start = time.monotonic_ns()
     deadline = start + int(seconds * 1e9)
     next_tick = start
-    generated = clicks = 0
+    generated = click_count = ticks = 0
     fault_started = fault_cleared = returned = None
     mode_before = lab.source.capture_mode()
+    final_text = None
     while time.monotonic_ns() < deadline:
         now = time.monotonic_ns()
         elapsed = (now - start) / 1e9
@@ -89,11 +98,26 @@ def exercise(lab, seconds, fault=None):
                 else:
                     clear_netem()
                     fault_cleared = time.monotonic_ns()
-        final_text = publish_pointer(lab.source, 960.0, 200.0 + generated * 0.1)
-        generated += 1
-        if generated % 25 == 0:
+        if ticks % motion_every == 0:
+            final_text = publish_pointer(lab.source, 960.0, 200.0 + generated * 0.1)
+            generated += 1
+            # The last 200 ms keeps the control file in place, so the final point is
+            # published and delivered exactly as in the recorded profile; nothing in the
+            # drain ever creates a rescue sample.
+            if release_between and time.monotonic_ns() < deadline - 200_000_000:
+                observed_deadline = time.monotonic() + 0.05
+                while time.monotonic() < observed_deadline:
+                    try:
+                        if (lab.source.control_dir / "pointer-observed.txt").read_text() == final_text:
+                            break
+                    except FileNotFoundError:
+                        pass
+                    time.sleep(0.001)
+                (lab.source.control_dir / "held-pointer.txt").unlink(missing_ok=True)
+        if clicks and (ticks + 1) % 25 == 0:
             lab.source.click()
-            clicks += 1
+            click_count += 1
+        ticks += 1
         if fault_started is not None and returned is None:
             mode = lab.source.capture_mode()
             if mode and mode != "Remote":
@@ -135,7 +159,7 @@ def exercise(lab, seconds, fault=None):
         "delivery_drain_end_ns": time.monotonic_ns(),
         "generated_pointer_updates": generated,
         "final_update_observed_at_agent": observed_final,
-        "generated_clicks": clicks,
+        "generated_clicks": click_count,
         "source_remote_before": mode_before == "Remote",
         "source_remote_after": lab.source.capture_mode() == "Remote",
         "fault": fault,
@@ -185,6 +209,10 @@ def run_case(args, profile):
     label = profile["case"]
     if label == "matrix":
         label += f'-l{profile["loss_pct"]}-d{profile["delay_ms"]}-j{profile["jitter_ms"]}-s{profile["seed"]}'
+    if args.variant != "default":
+        label += f"-{args.variant}"
+    if args.cohort:
+        label += f"-{args.cohort}"
     output = Path(args.output)
     artifacts = output.parent / f"{side}-{label}"
     artifacts.mkdir(parents=True, exist_ok=False)
@@ -193,7 +221,7 @@ def run_case(args, profile):
         raise FileExistsError("bench root must be fresh")
     lab = Lab(args.binary, side, root=root, observer_preload=args.observer,
               proxy=profile["case"] == "stalled_reader")
-    row = {"side": side, **profile, "ttl_ms": 1000}
+    row = {"side": side, "variant": args.variant, "cohort": args.cohort, **profile, "ttl_ms": 1000}
     phase = "setup"
     window = None
     try:
@@ -206,7 +234,10 @@ def run_case(args, profile):
             netem(profile["loss_pct"], profile["delay_ms"], profile["jitter_ms"], profile["seed"])
         phase = "measure"
         duration = args.seconds if profile["case"] == "matrix" else 4.0
-        window = exercise(lab, duration, None if profile["case"] == "matrix" else profile["case"])
+        window = exercise(lab, duration, None if profile["case"] == "matrix" else profile["case"],
+                          clicks=args.variant != "motion_only",
+                          motion_every=10 if args.variant == "sparse_motion" else 1,
+                          release_between=args.variant == "sparse_motion")
         row.update({key: value for key, value in window.items() if not key.endswith("_ns")})
         (artifacts / "window.json").write_text(json.dumps(window), encoding="utf-8")
         if profile["case"] != "matrix":
@@ -264,6 +295,16 @@ def main():
     parser.add_argument("--losses", default="0,1,5")
     parser.add_argument("--delays", default="0:0,10:5,30:10")
     parser.add_argument("--cases", default="matrix,stalled_reader,blackout_500ms")
+    parser.add_argument("--variant", choices=("default", "motion_only", "sparse_motion"),
+                        default="default",
+                        help="default keeps the recorded 100 Hz motion + 4 clicks/s profile; "
+                             "motion_only drops the discrete clicks; sparse_motion keeps the "
+                             "4 clicks/s but publishes one motion sample per 100 ms and "
+                             "releases the control file in between, so the reliable stream "
+                             "carries a tenth of the motion at the same discrete rate")
+    parser.add_argument("--cohort", default="",
+                        help="suffix for artifact directories so a repeated diagnostic cohort "
+                             "cannot collide with the recorded profile's artifacts")
     parser.add_argument("--stop-on-error", action="store_true")
     args = parser.parse_args()
     if not Path("/.dockerenv").exists():
