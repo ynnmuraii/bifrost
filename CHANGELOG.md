@@ -2,6 +2,18 @@
 
 Each release is described in English and Russian. / Каждый выпуск описан на английском и русском.
 
+## 0.5.3 — 2026-12-11
+
+### English
+
+- New `bifrost doctor` subcommand: a read-only self-diagnosis of the build, the session and its backend, the files and directories, the core and its ports, and the system. It prints human output in Russian or English, or a machine-readable document with `--json`, and exits 0 when no check failed and 1 when one did. It never creates the directories it reports on.
+- The bound GUI/ctl socket path is now the documented single-`bifrost` path `$XDG_RUNTIME_DIR/bifrost/gui.sock`; the previous build bound a doubled `…/bifrost/bifrost/gui.sock`. The runtime directory now falls back to `/run/user/<uid>` when it is already a private directory of this user, then to a private `/tmp/bifrost-<uid>`. **A running core and its window/tray must be restarted together**, because an old core still binds the previous path and a new window will not find it.
+
+### Русский
+
+- Новая подкоманда `bifrost doctor`: диагностика только для чтения — сборка, сеанс и выбранный бэкенд, файлы и каталоги, ядро и порты, система. Печатает отчёт на русском или английском либо машинно-читаемый документ с `--json`; код возврата 0, если ни одна проверка не провалилась, и 1, если провалилась хотя бы одна. Каталоги, о которых отчитывается, не создаёт.
+- Путь сокета GUI/ctl теперь совпадает с документированным и содержит один уровень `bifrost`: `$XDG_RUNTIME_DIR/bifrost/gui.sock`; прежняя сборка поднимала удвоенный `…/bifrost/bifrost/gui.sock`. Каталог времени выполнения теперь определяется так: `$XDG_RUNTIME_DIR`, иначе `/run/user/<uid>` — только если это уже личный каталог этого пользователя, иначе приватный `/tmp/bifrost-<uid>`. **Работающую службу и её окно/трей нужно перезапустить одновременно**: старая служба держит прежний путь, и новое окно его не найдёт.
+
 ## 0.5.2 — 2026-11-21
 
 ### English
