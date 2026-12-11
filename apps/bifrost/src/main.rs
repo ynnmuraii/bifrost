@@ -7,7 +7,7 @@
 //! | *(none)* or `gui [GLOBAL]`      | the window (`bifrost_gui::run_gui`)                   |
 //! | `agent …`                       | the input agent (`bifrost_agent::run_agent`), internal|
 //! | `tray [GLOBAL]`                 | the lightweight system tray (`bifrost_tray::run_tray`) |
-//! | anything else                   | the core CLI (`bifrost_core::run_core`): `run`, `status`, `switch`, `claim`, `peers`, `pair`, `revoke`, `layout …`, `--help` … |
+//! | `anything else`                 | the core CLI (`bifrost_core::run_core`): `run`, `status`, `switch`, `claim`, `peers`, `pair`, `revoke`, `layout …`, `doctor`, `--help` … |
 //!
 //! The agent stays a *process of its own*: the core starts `current_exe() agent …`, which is
 //! what keeps crash isolation, the watchdog and the agent's no-network rule (held by
@@ -81,6 +81,10 @@ fn main() -> ExitCode {
 ///
 /// Explicit slots stay untouched, except legacy default paths forwarded by a
 /// pre-0.4.0 updater. `--root`, help/version and the agent/audio roles remain inert.
+///
+/// `doctor` is deliberately **not** inert: it reads the configuration, the trust store and
+/// the identity, so it must see the directories that are effective for this run — the ones
+/// a still-running 0.3.x process forces this one to keep using.
 fn adopt_default_directories(args: &mut [String]) {
     let quiet = args
         .first()

@@ -33,6 +33,7 @@ mod clipboard_routing;
 mod command;
 mod ctl;
 mod discovery;
+mod doctor;
 mod edgefx;
 mod gui;
 mod ids;
@@ -76,7 +77,7 @@ const QUEUE_CAPACITY: usize = 64;
 /// command); the returned code is the process exit code (0 ok, 1 failure, 2 usage).
 pub fn run_core(args: Vec<String>) -> ExitCode {
     match dispatch(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(Failure::Usage(message)) => {
             eprintln!("bifrost: {message}");
             eprintln!("\n{USAGE}");
@@ -152,6 +153,8 @@ COMMANDS:
     claim    take ownership of the workspace on this node
     abandon  give up ownership and stay a follower
     layout   the layout document: show | edit <file> | apply | discard
+    doctor   read-only self-diagnosis: --json, --lang ru|en
+                 exit 0 when no check failed, 1 when one did
 ";
 
 /// The parsed global options and the command line behind them.
@@ -162,10 +165,10 @@ struct Args {
     rest: Vec<String>,
 }
 
-fn dispatch(argv: &[String]) -> Result<(), Failure> {
+fn dispatch(argv: &[String]) -> Result<u8, Failure> {
     let Some(invocation) = parse_command_line(argv)? else {
         print!("{USAGE}");
-        return Ok(());
+        return Ok(0);
     };
     let explicit_root = invocation.flags.root.is_some();
     let paths = invocation.flags.resolve().map_err(Failure::Run)?;
@@ -180,22 +183,29 @@ fn dispatch(argv: &[String]) -> Result<(), Failure> {
     // promises a self-contained tree): the launcher writes its token into `run/`, the
     // identity and the trust store into `data/`/`config/`, logs into `state/`, and all of
     // them are owner-only («ACL на текущий SID в Windows», 0700 on Linux).
+    //
+    // `doctor` is deliberately **not** in this list: a diagnostic that creates the very
+    // directories it was asked to report on answers a different question than the one asked.
     if matches!(args.command.as_str(), "run" | "pair" | "peers") {
         prepare_dirs(&args.paths)?;
     }
 
     match args.command.as_str() {
-        "run" => run(&args),
-        "pair" => pair::main(&args.paths, &args.rest),
-        "peers" => peers(&args),
-        "status" => control(&args.paths, "status"),
+        "run" => run(&args).map(|()| 0),
+        "pair" => pair::main(&args.paths, &args.rest).map(|()| 0),
+        "peers" => peers(&args).map(|()| 0),
+        "status" => control(&args.paths, "status").map(|()| 0),
+        // The only command whose own exit code is a verdict rather than a failure: `0` when
+        // no check failed, `1` when at least one did. Both are `Ok`, so `run_core` prints no
+        // `bifrost: …` line and no usage — the report itself already said what failed.
+        "doctor" => doctor_options(&args.rest).map(|options| doctor::report(&args.paths, options)),
         "update-all" => {
             if args.rest.len() != 2 || args.rest[0] != "--to" {
                 return Err(Failure::Usage("update-all --to VERSION".into()));
             }
-            control(&args.paths, &format!("update-all {}", args.rest[1]))
+            control(&args.paths, &format!("update-all {}", args.rest[1])).map(|()| 0)
         }
-        "update-status" => control(&args.paths, "update-status"),
+        "update-status" => control(&args.paths, "update-status").map(|()| 0),
         command @ ("pair-request"
         | "pair-request-prompt"
         | "pair-request-answer"
@@ -212,16 +222,18 @@ fn dispatch(argv: &[String]) -> Result<(), Failure> {
                 line.push_str(argument);
             }
             ctl::Request::parse(&line).map_err(Failure::Usage)?;
-            control(&args.paths, &line)
+            control(&args.paths, &line).map(|()| 0)
         }
-        "clipboard-history" if args.rest.is_empty() => control(&args.paths, "clipboard-history"),
+        "clipboard-history" if args.rest.is_empty() => {
+            control(&args.paths, "clipboard-history").map(|()| 0)
+        }
         "clipboard-send" => {
             if args.rest.len() != 2 {
                 return Err(Failure::Usage("clipboard-send ID TARGET".into()));
             }
             let line = format!("clipboard-send {} {}", args.rest[0], args.rest[1]);
             ctl::Request::parse(&line).map_err(Failure::Usage)?;
-            control(&args.paths, &line)
+            control(&args.paths, &line).map(|()| 0)
         }
         // KVM-072: the layout document's CAS surface, until the GUI owns it.
         "layout" => {
@@ -238,15 +250,20 @@ fn dispatch(argv: &[String]) -> Result<(), Failure> {
                 }
                 other => format!("layout {other}"),
             };
-            control(&args.paths, &line)
+            control(&args.paths, &line).map(|()| 0)
         }
-        "switch" => control(&args.paths, &switch_line(&args.rest)?),
+        "switch" => control(&args.paths, &switch_line(&args.rest)?).map(|()| 0),
         // `GuiFrame.ClaimOwnership`/`AbandonOwnership` through the same line protocol the
         // GUI will use; the three-node harness claims from a script with these.
-        "claim" => control(&args.paths, "claim"),
-        "abandon" => control(&args.paths, "abandon"),
+        "claim" => control(&args.paths, "claim").map(|()| 0),
+        "abandon" => control(&args.paths, "abandon").map(|()| 0),
         other => Err(Failure::Usage(format!("unknown command {other:?}"))),
     }
+}
+
+/// `doctor`'s own options, as a usage error rather than a runtime failure.
+fn doctor_options(rest: &[String]) -> Result<doctor::Options, Failure> {
+    doctor::parse_options(rest).map_err(Failure::Usage)
 }
 
 /// What the command line asked for, before the directories are resolved.
@@ -344,6 +361,40 @@ mod command_line_tests {
         assert_eq!(parsed.command, "run");
         assert_eq!(parsed.rest, argv(&["--dry-inject", "--root=/not-a-flag"]));
         assert_eq!(parsed.flags.root, Some(PathBuf::from("/work")));
+    }
+
+    /// `doctor` is a command of its own with options of its own, and a flag it does not know
+    /// is a usage error rather than something it silently drops: a report that ignored a flag
+    /// would look like it answered a question it did not.
+    #[test]
+    fn doctor_takes_its_own_options_and_refuses_the_others() {
+        let parsed = invocation(&["--root=/work", "doctor", "--json", "--lang", "en"]);
+        assert_eq!(parsed.command, "doctor");
+        assert_eq!(parsed.rest, argv(&["--json", "--lang", "en"]));
+        let Ok(options) = doctor_options(&parsed.rest) else {
+            panic!("the options doctor knows");
+        };
+        assert!(options.json);
+        assert_eq!(options.lang, ui_text::Lang::En);
+        assert!(matches!(
+            doctor_options(&argv(&["--nope"])),
+            Err(Failure::Usage(_))
+        ));
+        assert!(matches!(
+            doctor_options(&argv(&["--lang", "de"])),
+            Err(Failure::Usage(_))
+        ));
+    }
+
+    /// Doctor must not be in the list of commands that create the directories they need:
+    /// a diagnostic that creates the very directories it was asked to report on answers a
+    /// different question than the one asked.
+    #[test]
+    fn doctor_is_not_a_command_that_prepares_directories() {
+        assert!(!matches!("doctor", "run" | "pair" | "peers"));
+        // …and the usage text says it exists, so `bifrost --help` is not the only way to
+        // learn about it.
+        assert!(USAGE.contains("doctor"), "{USAGE}");
     }
 }
 

@@ -1100,6 +1100,227 @@ pub enum Key {
     ResizeDisplay,
     ApplyDisplaySize,
     ShiftDragDisplay,
+    /// «Диагностика Bifrost» — the `bifrost doctor` report heading.
+    DoctorTitle,
+    /// «Проверок: {} · …» — the report footer, six counts.
+    DoctorSummary,
+    /// «Сборка»
+    DoctorGroupBuild,
+    /// «Сеанс и бэкенд»
+    DoctorGroupSession,
+    /// «Файлы и каталоги»
+    DoctorGroupPaths,
+    /// «Ядро и порты»
+    DoctorGroupCore,
+    /// «Система»
+    DoctorGroupSystem,
+    /// «ОК»
+    DoctorStatusPass,
+    /// «ВНИМ»
+    DoctorStatusWarn,
+    /// «ОШИБ»
+    DoctorStatusFail,
+    /// «ПРОП»
+    DoctorStatusSkipped,
+    /// «НЕИЗВ»
+    DoctorStatusUnknown,
+    /// «Версия и протокол»
+    DoctorBuildVersion,
+    /// «Bifrost {}, протокол {}.{}, …»
+    DoctorBuildVersionDetail,
+    /// «Ключ подписи релизов»
+    DoctorReleaseKey,
+    /// «Ed25519, SPKI {} байт; …»
+    DoctorReleaseKeyOk,
+    /// «встроенный ключ подписи релизов непригоден: {}»
+    DoctorReleaseKeyBad,
+    /// «Сеанс и выбранный бэкенд»
+    DoctorSessionBackend,
+    /// «сеанс {}, бэкенд {}»
+    DoctorSessionBackendOk,
+    /// «сеанс не поддерживается: {}»
+    DoctorSessionBackendUnsupported,
+    /// «Расширения X11»
+    DoctorSessionX11,
+    /// «XTEST, XInput2 и RANDR на месте»
+    DoctorSessionX11Ok,
+    /// «не хватает расширений: {}»
+    DoctorSessionX11Missing,
+    /// «X-сервер недоступен: расширения не проверялись»
+    DoctorSessionX11Skipped,
+    /// «Порталы рабочего стола»
+    DoctorSessionPortals,
+    /// «InputCapture {}, RemoteDesktop {}, Clipboard {}, GlobalShortcuts {}; реализация: {}»
+    DoctorSessionPortalsDetail,
+    /// «шина сеанса недоступна: версии порталов не прочитаны»
+    DoctorSessionPortalsSkipped,
+    /// «Возможности сеанса»
+    DoctorSessionCapabilities,
+    /// «заявлено: {}; недоступно: {}»
+    DoctorSessionCapabilitiesDetail,
+    /// «{}: доступен только владельцу, запись есть»
+    DoctorDirPresentOwnerOnly,
+    /// «{}: отсутствует; первый запуск `bifrost run` создаёт его»
+    DoctorDirMissing,
+    /// «{}: существует, но это не каталог»
+    DoctorDirNotADirectory,
+    /// «{}: владелец не может писать (режим {})»
+    DoctorDirNotWritable,
+    /// «{}: доступен другим пользователям (режим {})»
+    DoctorDirWiderThanOwner,
+    /// «{}: не удалось прочитать: {}»
+    DoctorUnreadable,
+    /// «Приватный ключ узла»
+    DoctorIdentityKey,
+    /// «файл есть, доступен только владельцу, {} байт»
+    DoctorIdentityKeyOk,
+    /// «файла нет: узел ещё не создавал личность»
+    DoctorIdentityKeyMissing,
+    /// «файл доступен не только владельцу: ядро откажется стартовать»
+    DoctorIdentityKeyInsecure,
+    /// «Хранилище доверия»
+    DoctorTrustStore,
+    /// «записей {}: активных {}, отозванных {}»
+    DoctorTrustStoreOk,
+    /// «файла нет: ни один компьютер не сопряжён»
+    DoctorTrustStoreMissing,
+    /// «основной файл не прочитался, загружена резервная копия; записей {}: активных {}, отозванных {}»
+    DoctorTrustStoreRecovered,
+    /// «файл и резервная копия не читаются: {}»
+    DoctorTrustStoreCorrupt,
+    /// «Файл конфигурации»
+    DoctorConfig,
+    /// «config_version {}, документ валиден; резервная копия: {}»
+    DoctorConfigOk,
+    /// «файла нет: первый запуск `bifrost run` создаёт его»
+    DoctorConfigMissing,
+    /// «документ не прошёл проверку: {}»
+    DoctorConfigInvalid,
+    /// «не TOML, неизвестный ключ или неверный тип»
+    DoctorConfigErrorParse,
+    /// «ошибка ввода-вывода: {}»
+    DoctorConfigErrorIo,
+    /// «config_version отсутствует»
+    DoctorConfigErrorMissingVersion,
+    /// «config_version {} не поддерживается»
+    DoctorConfigErrorUnsupportedVersion,
+    /// «{}: ожидается {}»
+    DoctorConfigErrorInvalid,
+    /// «файл держит другой писатель»
+    DoctorConfigErrorLocked,
+    /// «документ не читается»
+    DoctorConfigErrorOther,
+    /// «Запущенное ядро»
+    DoctorCoreRunning,
+    /// «ядро отвечает по локальному каналу управления»
+    DoctorCoreRunningYes,
+    /// «ядро не запущено»
+    DoctorCoreRunningNo,
+    /// «не удалось опросить канал управления: {}»
+    DoctorCoreRunningUnknown,
+    /// «нет пригодного runtime-каталога, спрашивать некого»
+    DoctorCoreNoRuntimeDirectory,
+    /// «не удалось построить локальный канал управления»
+    DoctorCoreNoEndpoint,
+    /// «не удалось запустить локальный runtime»
+    DoctorCoreNoRuntime,
+    /// «канал управления ответил не на тот запрос»
+    DoctorCoreUnexpectedReply,
+    /// «канал управления не ответил вовремя»
+    DoctorCoreTimeout,
+    /// «Порты из конфигурации»
+    DoctorPorts,
+    /// «ввод {} / буфер {}; документированные значения — {} / {}»
+    DoctorPortsOk,
+    /// «порт ввода и порт буфера совпадают: {}; второй слушатель не поднимется»
+    DoctorPortsCollide,
+    /// «Слушатель ввода»
+    DoctorInputListener,
+    /// «порт ввода {} свободен»
+    DoctorInputListenerOk,
+    /// «порт {} занять нельзя: {}»
+    DoctorInputListenerBusy,
+    /// «Слушатель общего буфера»
+    DoctorClipboardListener,
+    /// «порт буфера {} свободен»
+    DoctorClipboardListenerOk,
+    /// «порт {} занять нельзя: {}»
+    DoctorClipboardListenerBusy,
+    /// «UDP-порт обнаружения»
+    DoctorDiscovery,
+    /// «UDP {} свободен»
+    DoctorDiscoveryOk,
+    /// «UDP {} занять нельзя: {}»
+    DoctorDiscoveryBusy,
+    /// «Часы»
+    DoctorClock,
+    /// «монотонные часы читаются; системное время {}»
+    DoctorClockOk,
+    /// «монотонные часы недоступны: дедлайны ввода не могут быть выданы»
+    DoctorClockNoMonotonic,
+    /// «системное время {} раньше даты первого релиза: записи с отметками времени будут неверными»
+    DoctorClockWallBeforeRelease,
+    /// «Аудио (только конфигурация)»
+    DoctorAudio,
+    /// «включено: {}, роль: {}, медиа-порт: {}; устройства и возможности doctor не опрашивает»
+    DoctorAudioDetail,
+    /// «неприменимо на этой ОС»
+    DoctorNotApplicable,
+    /// «не обычный файл»
+    DoctorNotARegularFile,
+    /// «нет пригодного runtime-каталога: цепочка XDG_RUNTIME_DIR → /run/user/<uid> → /tmp/bifrost-<uid> не дала результата»
+    DoctorRuntimeMissing,
+    /// «Портальные токены»
+    DoctorPortalRestore,
+    /// «файл есть, доступен только владельцу, {} байт; содержимое не читается»
+    DoctorPortalRestoreOk,
+    /// «файла нет: портальные разрешения ещё не выдавались»
+    DoctorPortalRestoreMissing,
+    /// «файл доступен не только владельцу»
+    DoctorPortalRestoreInsecure,
+    /// «Значок в трее»
+    DoctorTray,
+    /// «значок на экране: трей запущен и сообщил готовность»
+    DoctorTrayReady,
+    /// «значка нет: трей не запущен или хост трея его не принял; наличие StatusNotifierWatcher отсюда не видно»
+    DoctorTrayNotReady,
+    /// «проверка не выполнялась: {}»
+    DoctorSkippedBecause,
+    /// «Каталог конфигурации»
+    DoctorDirConfig,
+    /// «Каталог данных»
+    DoctorDirData,
+    /// «Каталог состояния»
+    DoctorDirState,
+    /// «Каталог журналов»
+    DoctorDirLogs,
+    /// «Runtime-каталог»
+    DoctorDirRuntime,
+    /// «есть»
+    DoctorYes,
+    /// «нет»
+    DoctorNo,
+    /// «основной файл не прочитался, документ взят из резервной копии»
+    DoctorConfigRecovered,
+    /// «сеанс не X11: расширения X11 не требуются»
+    DoctorSessionX11NotNeeded,
+    /// «сеанс не Wayland: порталы не требуются»
+    DoctorSessionPortalsNotNeeded,
+    /// «ядро запущено: проба портов запрещена, пока оно держит слушатели»
+    DoctorSkipCoreRunning,
+    /// «конфигурация не прочитана»
+    DoctorSkipNoConfig,
+    /// «обнаружение выключено в конфигурации»
+    DoctorSkipDiscoveryOff,
+    /// «общий буфер выключен в конфигурации: слушателя нет»
+    DoctorSkipClipboardOff,
+    /// «сеанс не поддерживается: возможностей нет»
+    DoctorSkipSessionUnsupported,
+    /// «маркер трея не прочитан: каталог экземпляра отсутствует, а создавать его doctor не должен»
+    DoctorTrayUnprobed,
+    /// «Терминал: bifrost doctor, флаги --json и --lang ru|en» — the exact command a user can
+    /// copy into a terminal to get the same diagnosis the window cannot run yet.
+    DoctorCommandHint,
 }
 
 /// The text of `key` in `lang`.
@@ -1777,6 +1998,116 @@ const fn ru(key: Key) -> &'static str {
         Key::ResizeDisplay => "Изменить размер дисплея",
         Key::ApplyDisplaySize => "Применить размер",
         Key::ShiftDragDisplay => "Shift + перетаскивание — переместить только этот дисплей",
+        Key::DoctorTitle => "Диагностика Bifrost",
+        Key::DoctorSummary => "Проверок: {} · ОК {} · ВНИМ {} · ОШИБ {} · ПРОП {} · НЕИЗВ {}",
+        Key::DoctorGroupBuild => "Сборка",
+        Key::DoctorGroupSession => "Сеанс и бэкенд",
+        Key::DoctorGroupPaths => "Файлы и каталоги",
+        Key::DoctorGroupCore => "Ядро и порты",
+        Key::DoctorGroupSystem => "Система",
+        Key::DoctorStatusPass => "ОК",
+        Key::DoctorStatusWarn => "ВНИМ",
+        Key::DoctorStatusFail => "ОШИБ",
+        Key::DoctorStatusSkipped => "ПРОП",
+        Key::DoctorStatusUnknown => "НЕИЗВ",
+        Key::DoctorBuildVersion => "Версия и протокол",
+        Key::DoctorBuildVersionDetail => "Bifrost {}, протокол {}.{}, N_max = {}, кадр ввода {} Б, кадр буфера {} Б, кадр IPC {} Б, кадр сопряжения {} Б",
+        Key::DoctorReleaseKey => "Ключ подписи релизов",
+        Key::DoctorReleaseKeyOk => "Ed25519, SPKI {} байт; обновления проверяются этим ключом до загрузки",
+        Key::DoctorReleaseKeyBad => "встроенный ключ подписи релизов непригоден: {}",
+        Key::DoctorSessionBackend => "Сеанс и выбранный бэкенд",
+        Key::DoctorSessionBackendOk => "сеанс {}, бэкенд {}",
+        Key::DoctorSessionBackendUnsupported => "сеанс не поддерживается: {}",
+        Key::DoctorSessionX11 => "Расширения X11",
+        Key::DoctorSessionX11Ok => "XTEST, XInput2 и RANDR на месте",
+        Key::DoctorSessionX11Missing => "не хватает расширений: {}",
+        Key::DoctorSessionX11Skipped => "X-сервер недоступен: расширения не проверялись",
+        Key::DoctorSessionPortals => "Порталы рабочего стола",
+        Key::DoctorSessionPortalsDetail => "InputCapture {}, RemoteDesktop {}, Clipboard {}, GlobalShortcuts {}; реализация: {}",
+        Key::DoctorSessionPortalsSkipped => "шина сеанса недоступна: версии порталов не прочитаны",
+        Key::DoctorSessionCapabilities => "Возможности сеанса",
+        Key::DoctorSessionCapabilitiesDetail => "заявлено: {}; недоступно: {}",
+        Key::DoctorDirPresentOwnerOnly => "{}: доступен только владельцу, запись есть",
+        Key::DoctorDirMissing => "{}: отсутствует; первый запуск `bifrost run` создаёт его",
+        Key::DoctorDirNotADirectory => "{}: существует, но это не каталог",
+        Key::DoctorDirNotWritable => "{}: владелец не может писать (режим {})",
+        Key::DoctorDirWiderThanOwner => "{}: доступен другим пользователям (режим {})",
+        Key::DoctorUnreadable => "{}: не удалось прочитать: {}",
+        Key::DoctorIdentityKey => "Приватный ключ узла",
+        Key::DoctorIdentityKeyOk => "файл есть, доступен только владельцу, {} байт",
+        Key::DoctorIdentityKeyMissing => "файла нет: узел ещё не создавал личность",
+        Key::DoctorIdentityKeyInsecure => "файл доступен не только владельцу: ядро откажется стартовать",
+        Key::DoctorTrustStore => "Хранилище доверия",
+        Key::DoctorTrustStoreOk => "записей {}: активных {}, отозванных {}",
+        Key::DoctorTrustStoreMissing => "файла нет: ни один компьютер не сопряжён",
+        Key::DoctorTrustStoreRecovered => "основной файл не прочитался, загружена резервная копия; записей {}: активных {}, отозванных {}",
+        Key::DoctorTrustStoreCorrupt => "файл и резервная копия не читаются: {}",
+        Key::DoctorConfig => "Файл конфигурации",
+        Key::DoctorConfigOk => "config_version {}, документ валиден; резервная копия: {}",
+        Key::DoctorConfigMissing => "файла нет: первый запуск `bifrost run` создаёт его",
+        Key::DoctorConfigInvalid => "документ не прошёл проверку: {}",
+        Key::DoctorConfigErrorParse => "не TOML, неизвестный ключ или неверный тип",
+        Key::DoctorConfigErrorIo => "ошибка ввода-вывода: {}",
+        Key::DoctorConfigErrorMissingVersion => "config_version отсутствует",
+        Key::DoctorConfigErrorUnsupportedVersion => "config_version {} не поддерживается",
+        Key::DoctorConfigErrorInvalid => "{}: ожидается {}",
+        Key::DoctorConfigErrorLocked => "файл держит другой писатель",
+        Key::DoctorConfigErrorOther => "документ не читается",
+        Key::DoctorCoreRunning => "Запущенное ядро",
+        Key::DoctorCoreRunningYes => "ядро отвечает по локальному каналу управления",
+        Key::DoctorCoreRunningNo => "ядро не запущено",
+        Key::DoctorCoreRunningUnknown => "не удалось опросить канал управления: {}",
+        Key::DoctorCoreNoRuntimeDirectory => "нет пригодного runtime-каталога, спрашивать некого",
+        Key::DoctorCoreNoEndpoint => "не удалось построить локальный канал управления",
+        Key::DoctorCoreNoRuntime => "не удалось запустить локальный runtime",
+        Key::DoctorCoreUnexpectedReply => "канал управления ответил не на тот запрос",
+        Key::DoctorCoreTimeout => "канал управления не ответил вовремя",
+        Key::DoctorPorts => "Порты из конфигурации",
+        Key::DoctorPortsOk => "ввод {} / буфер {}; документированные значения — {} / {}",
+        Key::DoctorPortsCollide => "порт ввода и порт буфера совпадают: {}; второй слушатель не поднимется",
+        Key::DoctorInputListener => "Слушатель ввода",
+        Key::DoctorInputListenerOk => "порт ввода {} свободен",
+        Key::DoctorInputListenerBusy => "порт {} занять нельзя: {}",
+        Key::DoctorClipboardListener => "Слушатель общего буфера",
+        Key::DoctorClipboardListenerOk => "порт буфера {} свободен",
+        Key::DoctorClipboardListenerBusy => "порт {} занять нельзя: {}",
+        Key::DoctorDiscovery => "UDP-порт обнаружения",
+        Key::DoctorDiscoveryOk => "UDP {} свободен",
+        Key::DoctorDiscoveryBusy => "UDP {} занять нельзя: {}",
+        Key::DoctorClock => "Часы",
+        Key::DoctorClockOk => "монотонные часы читаются; системное время {}",
+        Key::DoctorClockNoMonotonic => "монотонные часы недоступны: дедлайны ввода не могут быть выданы",
+        Key::DoctorClockWallBeforeRelease => "системное время {} раньше даты первого релиза: записи с отметками времени будут неверными",
+        Key::DoctorAudio => "Аудио (только конфигурация)",
+        Key::DoctorAudioDetail => "включено: {}, роль: {}, медиа-порт: {}; устройства и возможности doctor не опрашивает",
+        Key::DoctorNotApplicable => "неприменимо на этой ОС",
+        Key::DoctorNotARegularFile => "не обычный файл",
+        Key::DoctorRuntimeMissing => "нет пригодного runtime-каталога: цепочка XDG_RUNTIME_DIR → /run/user/<uid> → /tmp/bifrost-<uid> не дала результата",
+        Key::DoctorPortalRestore => "Портальные токены",
+        Key::DoctorPortalRestoreOk => "файл есть, доступен только владельцу, {} байт; содержимое не читается",
+        Key::DoctorPortalRestoreMissing => "файла нет: портальные разрешения ещё не выдавались",
+        Key::DoctorPortalRestoreInsecure => "файл доступен не только владельцу",
+        Key::DoctorTray => "Значок в трее",
+        Key::DoctorTrayReady => "значок на экране: трей запущен и сообщил готовность",
+        Key::DoctorTrayNotReady => "значка нет: трей не запущен или хост трея его не принял; наличие StatusNotifierWatcher отсюда не видно",
+        Key::DoctorSkippedBecause => "проверка не выполнялась: {}",
+        Key::DoctorDirConfig => "Каталог конфигурации",
+        Key::DoctorDirData => "Каталог данных",
+        Key::DoctorDirState => "Каталог состояния",
+        Key::DoctorDirLogs => "Каталог журналов",
+        Key::DoctorDirRuntime => "Runtime-каталог",
+        Key::DoctorYes => "есть",
+        Key::DoctorNo => "нет",
+        Key::DoctorConfigRecovered => "основной файл не прочитался, документ взят из резервной копии",
+        Key::DoctorSessionX11NotNeeded => "сеанс не X11: расширения X11 не требуются",
+        Key::DoctorSessionPortalsNotNeeded => "сеанс не Wayland: порталы не требуются",
+        Key::DoctorSkipCoreRunning => "ядро запущено: проба портов запрещена, пока оно держит слушатели",
+        Key::DoctorSkipNoConfig => "конфигурация не прочитана",
+        Key::DoctorSkipDiscoveryOff => "обнаружение выключено в конфигурации",
+        Key::DoctorSkipClipboardOff => "общий буфер выключен в конфигурации: слушателя нет",
+        Key::DoctorSkipSessionUnsupported => "сеанс не поддерживается: возможностей нет",
+        Key::DoctorTrayUnprobed => "маркер трея не прочитан: каталог экземпляра отсутствует, а создавать его doctor не должен",
+        Key::DoctorCommandHint => "Терминал: bifrost doctor, флаги --json и --lang ru|en",
     }
 }
 
@@ -2449,6 +2780,116 @@ const fn en(key: Key) -> &'static str {
         Key::ResizeDisplay => "Resize display",
         Key::ApplyDisplaySize => "Apply size",
         Key::ShiftDragDisplay => "Shift + drag to move this display only",
+        Key::DoctorTitle => "Bifrost diagnostics",
+        Key::DoctorSummary => "Checks: {} · pass {} · warn {} · fail {} · skipped {} · unknown {}",
+        Key::DoctorGroupBuild => "Build",
+        Key::DoctorGroupSession => "Session and backend",
+        Key::DoctorGroupPaths => "Files and directories",
+        Key::DoctorGroupCore => "Core and ports",
+        Key::DoctorGroupSystem => "System",
+        Key::DoctorStatusPass => "PASS",
+        Key::DoctorStatusWarn => "WARN",
+        Key::DoctorStatusFail => "FAIL",
+        Key::DoctorStatusSkipped => "SKIP",
+        Key::DoctorStatusUnknown => "UNKN",
+        Key::DoctorBuildVersion => "Version and protocol",
+        Key::DoctorBuildVersionDetail => "Bifrost {}, protocol {}.{}, N_max = {}, input frame {} B, clipboard frame {} B, IPC frame {} B, pairing frame {} B",
+        Key::DoctorReleaseKey => "Release signing key",
+        Key::DoctorReleaseKeyOk => "Ed25519, SPKI {} bytes; updates are verified with this key before download",
+        Key::DoctorReleaseKeyBad => "the embedded release signing key is unusable: {}",
+        Key::DoctorSessionBackend => "Session and chosen backend",
+        Key::DoctorSessionBackendOk => "session {}, backend {}",
+        Key::DoctorSessionBackendUnsupported => "session is unsupported: {}",
+        Key::DoctorSessionX11 => "X11 extensions",
+        Key::DoctorSessionX11Ok => "XTEST, XInput2 and RANDR are present",
+        Key::DoctorSessionX11Missing => "missing extensions: {}",
+        Key::DoctorSessionX11Skipped => "no X server reachable: extensions were not probed",
+        Key::DoctorSessionPortals => "Desktop portals",
+        Key::DoctorSessionPortalsDetail => "InputCapture {}, RemoteDesktop {}, Clipboard {}, GlobalShortcuts {}; implementation: {}",
+        Key::DoctorSessionPortalsSkipped => "session bus unreachable: portal versions were not read",
+        Key::DoctorSessionCapabilities => "Session capabilities",
+        Key::DoctorSessionCapabilitiesDetail => "advertised: {}; unavailable: {}",
+        Key::DoctorDirPresentOwnerOnly => "{}: owner-only, writable",
+        Key::DoctorDirMissing => "{}: missing; the first `bifrost run` creates it",
+        Key::DoctorDirNotADirectory => "{}: exists but is not a directory",
+        Key::DoctorDirNotWritable => "{}: the owner cannot write (mode {})",
+        Key::DoctorDirWiderThanOwner => "{}: reachable by other users (mode {})",
+        Key::DoctorUnreadable => "{}: cannot be read: {}",
+        Key::DoctorIdentityKey => "Node private key",
+        Key::DoctorIdentityKeyOk => "file present, owner-only, {} bytes",
+        Key::DoctorIdentityKeyMissing => "no file: this node has not created an identity yet",
+        Key::DoctorIdentityKeyInsecure => "the file is readable beyond its owner: core refuses to start",
+        Key::DoctorTrustStore => "Trust store",
+        Key::DoctorTrustStoreOk => "records {}: active {}, revoked {}",
+        Key::DoctorTrustStoreMissing => "no file: no computer is paired",
+        Key::DoctorTrustStoreRecovered => "the primary file did not parse, the backup was loaded; records {}: active {}, revoked {}",
+        Key::DoctorTrustStoreCorrupt => "the file and its backup are unreadable: {}",
+        Key::DoctorConfig => "Configuration file",
+        Key::DoctorConfigOk => "config_version {}, document is valid; backup: {}",
+        Key::DoctorConfigMissing => "no file: the first `bifrost run` creates it",
+        Key::DoctorConfigInvalid => "the document failed validation: {}",
+        Key::DoctorConfigErrorParse => "not TOML, an unknown key or a wrong type",
+        Key::DoctorConfigErrorIo => "I/O error: {}",
+        Key::DoctorConfigErrorMissingVersion => "config_version is missing",
+        Key::DoctorConfigErrorUnsupportedVersion => "config_version {} is not supported",
+        Key::DoctorConfigErrorInvalid => "{}: expected {}",
+        Key::DoctorConfigErrorLocked => "another writer holds the file",
+        Key::DoctorConfigErrorOther => "the document cannot be read",
+        Key::DoctorCoreRunning => "Running core",
+        Key::DoctorCoreRunningYes => "a core answers on the local control channel",
+        Key::DoctorCoreRunningNo => "no core is running",
+        Key::DoctorCoreRunningUnknown => "the control channel could not be polled: {}",
+        Key::DoctorCoreNoRuntimeDirectory => "no usable runtime directory, so there is nobody to ask",
+        Key::DoctorCoreNoEndpoint => "the local control channel could not be built",
+        Key::DoctorCoreNoRuntime => "the local runtime could not be started",
+        Key::DoctorCoreUnexpectedReply => "the control channel answered a different request",
+        Key::DoctorCoreTimeout => "the control channel did not answer in time",
+        Key::DoctorPorts => "Configured ports",
+        Key::DoctorPortsOk => "input {} / clipboard {}; the documented values are {} / {}",
+        Key::DoctorPortsCollide => "the input and clipboard ports are the same: {}; the second listener will not start",
+        Key::DoctorInputListener => "Input listener",
+        Key::DoctorInputListenerOk => "input port {} is free",
+        Key::DoctorInputListenerBusy => "port {} cannot be bound: {}",
+        Key::DoctorClipboardListener => "Shared clipboard listener",
+        Key::DoctorClipboardListenerOk => "clipboard port {} is free",
+        Key::DoctorClipboardListenerBusy => "port {} cannot be bound: {}",
+        Key::DoctorDiscovery => "Discovery UDP port",
+        Key::DoctorDiscoveryOk => "UDP {} is free",
+        Key::DoctorDiscoveryBusy => "UDP {} cannot be bound: {}",
+        Key::DoctorClock => "Clock",
+        Key::DoctorClockOk => "the monotonic clock reads; system time {}",
+        Key::DoctorClockNoMonotonic => "the monotonic clock is unavailable: input deadlines cannot be issued",
+        Key::DoctorClockWallBeforeRelease => "system time {} is before the first release date: timestamped records will be wrong",
+        Key::DoctorAudio => "Audio (configuration only)",
+        Key::DoctorAudioDetail => "enabled: {}, role: {}, media port: {}; doctor never probes devices or capabilities",
+        Key::DoctorNotApplicable => "not applicable on this OS",
+        Key::DoctorNotARegularFile => "not a regular file",
+        Key::DoctorRuntimeMissing => "no usable runtime directory: the XDG_RUNTIME_DIR → /run/user/<uid> → /tmp/bifrost-<uid> chain produced nothing",
+        Key::DoctorPortalRestore => "Portal tokens",
+        Key::DoctorPortalRestoreOk => "file present, owner-only, {} bytes; its content is never read",
+        Key::DoctorPortalRestoreMissing => "no file: no portal grant has been stored yet",
+        Key::DoctorPortalRestoreInsecure => "the file is readable beyond its owner",
+        Key::DoctorTray => "Tray icon",
+        Key::DoctorTrayReady => "the icon is on screen: a tray is running and reported ready",
+        Key::DoctorTrayNotReady => "no icon: no tray is running or its host did not accept it; StatusNotifierWatcher availability is not observable from here",
+        Key::DoctorSkippedBecause => "the check did not run: {}",
+        Key::DoctorDirConfig => "Configuration directory",
+        Key::DoctorDirData => "Data directory",
+        Key::DoctorDirState => "State directory",
+        Key::DoctorDirLogs => "Logs directory",
+        Key::DoctorDirRuntime => "Runtime directory",
+        Key::DoctorYes => "yes",
+        Key::DoctorNo => "no",
+        Key::DoctorConfigRecovered => "the primary file did not parse, the document came from the backup",
+        Key::DoctorSessionX11NotNeeded => "the session is not X11: no X11 extension is required",
+        Key::DoctorSessionPortalsNotNeeded => "the session is not Wayland: no portal is required",
+        Key::DoctorSkipCoreRunning => "a core is running: probing ports is forbidden while it owns the listeners",
+        Key::DoctorSkipNoConfig => "the configuration could not be read",
+        Key::DoctorSkipDiscoveryOff => "discovery is off in the configuration",
+        Key::DoctorSkipClipboardOff => "the shared clipboard is off in the configuration: there is no listener",
+        Key::DoctorSkipSessionUnsupported => "the session is unsupported: there are no capabilities",
+        Key::DoctorTrayUnprobed => "the tray marker was not read: the instance directory is absent and doctor must not create it",
+        Key::DoctorCommandHint => "Terminal: bifrost doctor, the --json and --lang ru|en flags",
     }
 }
 
@@ -3272,6 +3713,116 @@ mod tests {
         Key::K01MONITORMAP,
         Key::Start,
         Key::OnceMore,
+        Key::DoctorTitle,
+        Key::DoctorSummary,
+        Key::DoctorGroupBuild,
+        Key::DoctorGroupSession,
+        Key::DoctorGroupPaths,
+        Key::DoctorGroupCore,
+        Key::DoctorGroupSystem,
+        Key::DoctorStatusPass,
+        Key::DoctorStatusWarn,
+        Key::DoctorStatusFail,
+        Key::DoctorStatusSkipped,
+        Key::DoctorStatusUnknown,
+        Key::DoctorBuildVersion,
+        Key::DoctorBuildVersionDetail,
+        Key::DoctorReleaseKey,
+        Key::DoctorReleaseKeyOk,
+        Key::DoctorReleaseKeyBad,
+        Key::DoctorSessionBackend,
+        Key::DoctorSessionBackendOk,
+        Key::DoctorSessionBackendUnsupported,
+        Key::DoctorSessionX11,
+        Key::DoctorSessionX11Ok,
+        Key::DoctorSessionX11Missing,
+        Key::DoctorSessionX11Skipped,
+        Key::DoctorSessionPortals,
+        Key::DoctorSessionPortalsDetail,
+        Key::DoctorSessionPortalsSkipped,
+        Key::DoctorSessionCapabilities,
+        Key::DoctorSessionCapabilitiesDetail,
+        Key::DoctorDirPresentOwnerOnly,
+        Key::DoctorDirMissing,
+        Key::DoctorDirNotADirectory,
+        Key::DoctorDirNotWritable,
+        Key::DoctorDirWiderThanOwner,
+        Key::DoctorUnreadable,
+        Key::DoctorIdentityKey,
+        Key::DoctorIdentityKeyOk,
+        Key::DoctorIdentityKeyMissing,
+        Key::DoctorIdentityKeyInsecure,
+        Key::DoctorTrustStore,
+        Key::DoctorTrustStoreOk,
+        Key::DoctorTrustStoreMissing,
+        Key::DoctorTrustStoreRecovered,
+        Key::DoctorTrustStoreCorrupt,
+        Key::DoctorConfig,
+        Key::DoctorConfigOk,
+        Key::DoctorConfigMissing,
+        Key::DoctorConfigInvalid,
+        Key::DoctorConfigErrorParse,
+        Key::DoctorConfigErrorIo,
+        Key::DoctorConfigErrorMissingVersion,
+        Key::DoctorConfigErrorUnsupportedVersion,
+        Key::DoctorConfigErrorInvalid,
+        Key::DoctorConfigErrorLocked,
+        Key::DoctorConfigErrorOther,
+        Key::DoctorCoreRunning,
+        Key::DoctorCoreRunningYes,
+        Key::DoctorCoreRunningNo,
+        Key::DoctorCoreRunningUnknown,
+        Key::DoctorCoreNoRuntimeDirectory,
+        Key::DoctorCoreNoEndpoint,
+        Key::DoctorCoreNoRuntime,
+        Key::DoctorCoreUnexpectedReply,
+        Key::DoctorCoreTimeout,
+        Key::DoctorPorts,
+        Key::DoctorPortsOk,
+        Key::DoctorPortsCollide,
+        Key::DoctorInputListener,
+        Key::DoctorInputListenerOk,
+        Key::DoctorInputListenerBusy,
+        Key::DoctorClipboardListener,
+        Key::DoctorClipboardListenerOk,
+        Key::DoctorClipboardListenerBusy,
+        Key::DoctorDiscovery,
+        Key::DoctorDiscoveryOk,
+        Key::DoctorDiscoveryBusy,
+        Key::DoctorClock,
+        Key::DoctorClockOk,
+        Key::DoctorClockNoMonotonic,
+        Key::DoctorClockWallBeforeRelease,
+        Key::DoctorAudio,
+        Key::DoctorAudioDetail,
+        Key::DoctorNotApplicable,
+        Key::DoctorNotARegularFile,
+        Key::DoctorRuntimeMissing,
+        Key::DoctorPortalRestore,
+        Key::DoctorPortalRestoreOk,
+        Key::DoctorPortalRestoreMissing,
+        Key::DoctorPortalRestoreInsecure,
+        Key::DoctorTray,
+        Key::DoctorTrayReady,
+        Key::DoctorTrayNotReady,
+        Key::DoctorSkippedBecause,
+        Key::DoctorDirConfig,
+        Key::DoctorDirData,
+        Key::DoctorDirState,
+        Key::DoctorDirLogs,
+        Key::DoctorDirRuntime,
+        Key::DoctorYes,
+        Key::DoctorNo,
+        Key::DoctorConfigRecovered,
+        Key::DoctorSessionX11NotNeeded,
+        Key::DoctorSessionPortalsNotNeeded,
+        Key::DoctorSkipCoreRunning,
+        Key::DoctorSkipNoConfig,
+        Key::DoctorSkipDiscoveryOff,
+        Key::DoctorSkipClipboardOff,
+        Key::DoctorSkipSessionUnsupported,
+        Key::DoctorTrayUnprobed,
+        Key::DoctorCommandHint,
     ];
 
     #[test]

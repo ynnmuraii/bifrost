@@ -1148,6 +1148,7 @@ fn diag_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
                 Key::TheServiceWritesTheReportWithoutKeysAndWithoutTheClipboard,
             ),
         );
+        widgets::hint(ui, pal, text(lang, Key::DoctorCommandHint));
     });
     row(ui, pal, text(lang, Key::Directory), false, |ui| {
         let dir = vm.config.state_dir.display().to_string();

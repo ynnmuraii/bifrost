@@ -46,6 +46,11 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 transport = { path = "../../crates/transport" }
+# The `doctor` report is a user-visible string surface, so its RU/EN text goes through the
+# one exhaustive catalogue (`AGENTS.md`: «Use `ui-text` for new visible strings»). `ui-text`
+# pulls only serde, toml and the Windows UI-language call — no network, no platform code
+# beyond the system language tag — so it adds no runtime capability to core.
+ui-text = { path = "../../crates/ui-text" }
 
 [dev-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
