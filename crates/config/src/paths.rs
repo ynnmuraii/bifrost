@@ -1,9 +1,10 @@
 //! Per-OS file locations.
 //!
 //! This module is the **single source** of the documented path and file names
-//! (`docs/03-architecture.md`, «Файлы и пути»): `ipc` imports [`APP_DIR`] and
-//! [`GUI_SOCKET_FILE`] from here instead of repeating the literals, and `identity` imports
-//! [`IDENTITY_DPAPI_FILE`], [`IDENTITY_KEY_FILE`] and [`TRUST_FILE`]. The alternative — an
+//! (`docs/03-architecture.md`, «Файлы и пути»): `ipc` imports [`APP_DIR`],
+//! [`GUI_SOCKET_FILE`] and [`socket_dir`] from here instead of repeating the literals or
+//! re-deriving the directory, and `identity` imports [`IDENTITY_DPAPI_FILE`],
+//! [`IDENTITY_KEY_FILE`] and [`TRUST_FILE`]. The alternative — an
 //! identity-owned `KEY_FILE_NAME` — was rejected because `identity` pulls in `rustls`/`ring`
 //! and `config` must keep cross-checking against `x86_64-unknown-linux-gnu` (ring needs a
 //! C toolchain there), so the dependency direction is `ipc`/`identity` → `config`, never the
@@ -17,7 +18,7 @@
 //! | Доверенные узлы | `%APPDATA%\bifrost\trust.toml` | `$XDG_CONFIG_HOME/bifrost/trust.toml` |
 //! | Приватный ключ | `%APPDATA%\bifrost\identity.dpapi` | `Secret Service`; иначе `$XDG_DATA_HOME/bifrost/identity.key` (0600) |
 //! | Логи | `%LOCALAPPDATA%\bifrost\logs\` | `$XDG_STATE_HOME/bifrost/logs/` |
-//! | IPC GUI | `\\.\pipe\bifrost-<SID>` | `$XDG_RUNTIME_DIR/bifrost/gui.sock` |
+//! | IPC GUI | `\\.\pipe\bifrost-<SID>` | `<runtime base>/bifrost/gui.sock` (base: `$XDG_RUNTIME_DIR`, else `/run/user/<uid>`, else a private `/tmp/bifrost-<uid>`) |
 //! | Портальные токены | — | `$XDG_STATE_HOME/bifrost/portal-restore.toml` (0600, каталог 0700) |
 //!
 //! The environment is read directly instead of using the `directories` crate:
@@ -29,6 +30,23 @@
 //! `layout.pending.toml` (divergent post-partition edits) has no row of its own;
 //! it is placed next to `config.toml`, which is where the rest of the persisted
 //! document state lives.
+//!
+//! # The runtime directory on Unix
+//!
+//! `runtime_dir()` is `<runtime base>/bifrost`, and the base comes from exactly one
+//! resolver, `runtime_base_from`:
+//!
+//! 1. `$XDG_RUNTIME_DIR` when it is set and non-empty — used as the environment names it;
+//! 2. else `/run/user/<uid>` when it already exists as a real directory (not a symlink)
+//!    owned by the effective uid and not group- or world-writable;
+//! 3. else the private `/tmp/bifrost-<uid>`, created `0700` and re-verified on every call
+//!    (owner, mode, no symlink);
+//! 4. else `None` — every consumer keeps refusing explicitly and nothing guesses a fourth
+//!    location.
+//!
+//! The shape is the one `apps/bifrost-desktop/src/instance.rs::directory_in` already used
+//! for the single-instance directory; `ipc::transport::listen` still re-verifies the socket
+//! directory itself (real directory, owner == euid, 0700) on every bind.
 
 use core::fmt;
 use std::path::{Path, PathBuf};
@@ -103,8 +121,8 @@ impl Paths {
         &self.state_dir
     }
 
-    /// `$XDG_RUNTIME_DIR/bifrost`; `None` on Windows, which uses a named
-    /// pipe instead.
+    /// `<runtime base>/bifrost`; `None` on Windows, which uses a named pipe
+    /// instead, and on Unix when no step of the documented chain holds.
     pub fn runtime_dir(&self) -> Option<&Path> {
         self.runtime_dir.as_deref()
     }
@@ -151,10 +169,33 @@ impl Paths {
 
     /// The GUI IPC endpoint: a `gui.sock` path on Unix, `None` on Windows where
     /// the endpoint is the named pipe `\\.\pipe\bifrost-<SID>`.
+    ///
+    /// Built through [`socket_dir`], so it is the same path `ipc::transport` binds.
     pub fn gui_ipc(&self) -> Option<PathBuf> {
         self.runtime_dir
             .as_ref()
-            .map(|dir| dir.join(GUI_SOCKET_FILE))
+            .map(|dir| socket_dir(dir).join(GUI_SOCKET_FILE))
+    }
+}
+
+/// The directory the local sockets of one runtime directory are bound in.
+///
+/// The documented layout is `<runtime base>/bifrost`: `$XDG_RUNTIME_DIR/bifrost/gui.sock`.
+/// `resolve_runtime_dir` already appends [`APP_DIR`], so a directory that **ends** in
+/// [`APP_DIR`] is that directory and nothing is appended to it again — that is the
+/// doubled `…/bifrost/bifrost/gui.sock` this rule removes. An explicit `--runtime-dir` or
+/// `--root` `run/` base does not end in [`APP_DIR`] and gets it exactly once, which is what
+/// those flags meant before.
+///
+/// One rule for every consumer: [`Paths::gui_ipc`], `ipc::transport::gui_socket_path`, the
+/// control channel and the agent launch endpoint all go through it, so they cannot drift
+/// apart on the path.
+#[must_use]
+pub fn socket_dir(runtime_dir: &Path) -> PathBuf {
+    if runtime_dir.file_name() == Some(std::ffi::OsStr::new(APP_DIR)) {
+        runtime_dir.to_path_buf()
+    } else {
+        runtime_dir.join(APP_DIR)
     }
 }
 
@@ -207,15 +248,133 @@ pub(crate) fn resolve() -> Result<Paths, ConfigError> {
     let config_dir = xdg("XDG_CONFIG_HOME", home.join(".config")).join(APP_DIR);
     let data_dir = xdg("XDG_DATA_HOME", home.join(".local").join("share")).join(APP_DIR);
     let state_dir = xdg("XDG_STATE_HOME", home.join(".local").join("state")).join(APP_DIR);
-    // $XDG_RUNTIME_DIR has no documented fallback: without it the GUI socket has
-    // no path, and `gui_ipc` reports `None` instead of guessing /tmp.
-    let runtime_dir = optional_var("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join(APP_DIR));
+    // The documented socket directory is `<runtime base>/bifrost`; the base itself comes
+    // from the one resolver, so every consumer of `runtime_dir()` agrees on it.
+    let runtime_dir = resolve_runtime_dir();
     Ok(Paths {
         config_dir,
         data_dir,
         state_dir,
         runtime_dir,
     })
+}
+
+/// The inputs of [`runtime_base_from`], injected so a test can drive every step of the
+/// chain without touching the real `/run/user` or `/tmp`.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeCandidates<'a> {
+    /// `$XDG_RUNTIME_DIR` exactly as the environment names it.
+    pub xdg_runtime_dir: Option<&'a Path>,
+    /// The parent of the per-user `/run/user/<uid>` directory.
+    pub run_user_root: &'a Path,
+    /// The parent of the private `/tmp/bifrost-<uid>` fallback.
+    pub tmp_root: &'a Path,
+    /// The effective uid every candidate must be owned by.
+    pub uid: u32,
+}
+
+/// Whether `path` is an absolute, real directory (never a symlink) this uid owns and
+/// whose mode has none of `mask` set.
+#[cfg(not(windows))]
+fn trusted_existing_dir(path: &Path, uid: u32, mask: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    path.is_absolute()
+        && std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            metadata.is_dir() && metadata.uid() == uid && metadata.permissions().mode() & mask == 0
+        })
+}
+
+/// The private `/tmp/bifrost-<uid>` fallback: created `0700` and **re-verified on every
+/// call**, so a name another user prepared first — or swapped afterwards — is refused
+/// instead of adopted.
+///
+/// `symlink_metadata` does not follow a final symlink, so a symlink in place of the
+/// directory is rejected the way `O_NOFOLLOW` rejects one for a file; the owner and the
+/// mode are checked on the same metadata, so a group- or world-writable directory is
+/// never used either.
+#[cfg(not(windows))]
+fn private_tmp_base(tmp_root: &Path, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let path = tmp_root.join(format!("{APP_DIR}-{uid}"));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
+        return None;
+    }
+    Some(path)
+}
+
+/// The runtime base directory for one user, resolved through the documented chain.
+///
+/// 1. `$XDG_RUNTIME_DIR` when it is set and non-empty — used exactly as the environment
+///    names it, as it always was;
+/// 2. otherwise `/run/user/<uid>`, only when it already exists as a real directory this
+///    uid owns and that is not group- or world-writable;
+/// 3. otherwise the private `/tmp/bifrost-<uid>` of `private_tmp_base`, created `0700`
+///    and re-verified on every call;
+/// 4. otherwise `None` — every consumer keeps refusing explicitly and nothing guesses a
+///    fourth location.
+///
+/// The same shape as `apps/bifrost-desktop/src/instance.rs::directory_in`, which is the
+/// reference this was lifted from; the socket directory itself is `<base>/bifrost` and is
+/// still re-verified by `ipc::transport::listen` on every bind.
+#[cfg(not(windows))]
+#[must_use]
+pub fn runtime_base_from(candidates: &RuntimeCandidates<'_>) -> Option<PathBuf> {
+    if let Some(xdg) = candidates
+        .xdg_runtime_dir
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        return Some(xdg.to_path_buf());
+    }
+    let run_user = candidates.run_user_root.join(candidates.uid.to_string());
+    if trusted_existing_dir(&run_user, candidates.uid, 0o022) {
+        return Some(run_user);
+    }
+    private_tmp_base(candidates.tmp_root, candidates.uid)
+}
+
+/// The effective uid of this process.
+///
+/// `/proc/self` is not used on purpose: `SO_PEERCRED` reports the *effective* uid, and a
+/// runtime directory owned by the real uid of a setuid process would be refused by the
+/// transport's own check.
+#[cfg(not(windows))]
+#[must_use]
+#[allow(unsafe_code)]
+pub fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, touches no memory and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The runtime base directory of this process, from the environment.
+#[cfg(not(windows))]
+#[must_use]
+pub fn runtime_base_dir() -> Option<PathBuf> {
+    let xdg_runtime_dir = optional_var("XDG_RUNTIME_DIR").map(PathBuf::from);
+    runtime_base_from(&RuntimeCandidates {
+        xdg_runtime_dir: xdg_runtime_dir.as_deref(),
+        run_user_root: Path::new("/run/user"),
+        tmp_root: Path::new("/tmp"),
+        uid: effective_uid(),
+    })
+}
+
+/// `<runtime base>/bifrost`: the directory every local socket of this user lives in.
+///
+/// Goes through [`socket_dir`], so a base that already ends in [`APP_DIR`] (a
+/// `$XDG_RUNTIME_DIR` somebody pointed at `…/bifrost`) does not gain a second level.
+#[cfg(not(windows))]
+#[must_use]
+pub fn resolve_runtime_dir() -> Option<PathBuf> {
+    runtime_base_dir().map(|base| socket_dir(&base))
 }
 
 #[cfg(not(windows))]

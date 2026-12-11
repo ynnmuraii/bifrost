@@ -208,7 +208,9 @@ impl Side {
 
 /// Where the local IPC endpoint of the core is, or why it cannot be resolved.
 ///
-/// `ipc::transport::gui_endpoint` fails on Linux with `XDG_RUNTIME_DIR` unset, which the
+/// `ipc::transport::gui_endpoint` fails on Linux only when no step of the documented
+/// runtime-directory chain holds (`XDG_RUNTIME_DIR` unset, `/run/user/<uid>` not a private
+/// directory of this user, `/tmp/bifrost-<uid>` not creatable and verifiable), which the
 /// window has to show instead of a raw path nobody can act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEndpoint {

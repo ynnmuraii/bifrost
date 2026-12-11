@@ -1306,8 +1306,12 @@ mod clipboard_producer_tests {
 
 /// The per-launch endpoint core owns before the agent exists.
 ///
-/// Windows uses the documented `\\.\pipe\bifrost-agent-<pid>-<n>` name; Unix
-/// uses a socket in the runtime directory (`agent-<pid>-<n>.sock`).
+/// Windows uses the documented `\\.\pipe\bifrost-agent-<pid>-<n>` name; Unix uses a socket
+/// next to the GUI socket in the **already resolved** runtime directory
+/// (`<runtime dir>/agent-<pid>-<n>.sock`, which is
+/// `$XDG_RUNTIME_DIR/bifrost/agent-<pid>-<n>.sock` for the documented base) — the same
+/// `gui_socket_path` the GUI and control channels go through, so one resolver decides the
+/// directory for all three.
 #[cfg(windows)]
 fn launch_endpoint(_runtime_dir: &Path, launch: u64) -> Result<Endpoint, String> {
     Ok(Endpoint::pipe(format!(
@@ -1460,11 +1464,19 @@ mod launch_tests {
             let pid = std::process::id();
             assert!(first.ends_with(&format!("agent-{pid}-1.sock")), "{first}");
             assert!(second.ends_with(&format!("agent-{pid}-2.sock")), "{second}");
-            // The socket lives in the 0700 runtime directory, next to the GUI socket.
+            // The socket lives next to the GUI socket, in the one directory the resolver
+            // decided: an explicit base gets exactly one `bifrost` level, and one that
+            // already ends in it gets none more.
+            let sockets = config::paths::socket_dir(&runtime);
             assert!(
-                std::path::Path::new(&first).starts_with(&runtime),
+                std::path::Path::new(&first).starts_with(&sockets),
                 "{first} is not inside {}",
-                runtime.display()
+                sockets.display()
+            );
+            assert!(
+                !sockets.to_string_lossy().contains("bifrost/bifrost"),
+                "{} carries two application levels",
+                sockets.display()
             );
         }
     }
@@ -1635,6 +1647,8 @@ mod launch_tests {
         let private = temp_dir("private");
         #[cfg(target_os = "linux")]
         let stale_paths = {
+            // `gui_socket_path` no longer appends the application directory again, so the
+            // socket directory is the runtime directory itself.
             let sockets = transport::gui_socket_path(&runtime)
                 .parent()
                 .expect("parent")

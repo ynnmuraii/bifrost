@@ -106,6 +106,50 @@ fn cleanup(root: &Path) {
     }
 }
 
+/// A start with no `XDG_RUNTIME_DIR` must still resolve everything.
+///
+/// `profile_command` removes `XDG_RUNTIME_DIR`. Before the runtime resolver existed that
+/// left `Paths::runtime_dir()` `None`, and the per-user private directory silently fell
+/// back to the state directory; now the documented chain answers instead — `/run/user/<uid>`
+/// when it is a private directory of this uid, else a private `/tmp/bifrost-<uid>` — and the
+/// resolver is the only source. What this pins at the binary level is the consumer-visible
+/// half: the child must not report a path-resolution refusal, and the profile migration must
+/// still happen. Each step of the chain, every refusal and the `0700` re-verification are
+/// covered by the injected unit tests in `crates/ipc/tests/unix_transport.rs`; a spawned
+/// binary cannot be pointed at a chosen `/run/user` or `/tmp`.
+#[cfg(not(windows))]
+#[test]
+fn a_start_without_xdg_runtime_dir_resolves_instead_of_refusing() {
+    let root = temp_profile("no-xdg-runtime");
+    let roots = Roots::under(&root);
+    write(&roots.legacy(&roots.config).join("config.toml"), "node\n");
+    write(&roots.legacy(&roots.data).join("identity.key"), "key\n");
+
+    let output = profile_command(&root)
+        .arg("status")
+        .stderr(Stdio::piped())
+        .output()
+        .expect("bifrost starts");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !stderr.contains("no usable runtime directory"),
+        "the documented chain must answer instead of refusing: {stderr}"
+    );
+    assert!(
+        !stderr.contains("XDG_RUNTIME_DIR is not set"),
+        "the old hard refusal must be gone: {stderr}"
+    );
+    assert!(
+        roots.app(&roots.config).join("config.toml").is_file(),
+        "the profile migration ran"
+    );
+    assert!(roots.app(&roots.data).join("identity.key").is_file());
+    assert!(!roots.legacy(&roots.config).exists());
+
+    cleanup(&root);
+}
+
 #[test]
 fn a_start_moves_the_legacy_profile_directory_once() {
     let root = temp_profile("moves");

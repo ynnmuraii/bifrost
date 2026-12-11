@@ -290,3 +290,243 @@ fn noop_waker() -> std::task::Waker {
     // for a waker that never wakes.
     unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
 }
+
+// ---------------------------------------------------------------------------------------
+// The one runtime-directory resolver (`config::paths::runtime_base_from`), driven through
+// injected candidates so every step of the chain is exercised without touching the real
+// `/run/user` or `/tmp`. The Unix socket path is what it decides, so the checks live here
+// next to the transport that binds it.
+// ---------------------------------------------------------------------------------------
+
+/// A private scratch root for the resolver tests, removed when the test ends.
+///
+/// `run-user` and `tmp` stand in for the real `/run/user` and `/tmp`; both exist, exactly as
+/// the production parents do, so the resolver's non-recursive `0700` create is exercised as
+/// it really runs.
+struct ResolverRoot {
+    root: PathBuf,
+    run_user_root: PathBuf,
+    tmp_root: PathBuf,
+}
+
+impl ResolverRoot {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "bifrost-ipc-resolver-{}-{tag}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let run_user_root = root.join("run-user");
+        let tmp_root = root.join("tmp");
+        fs::create_dir_all(&run_user_root).expect("run/user root");
+        fs::create_dir_all(&tmp_root).expect("tmp root");
+        ResolverRoot {
+            root,
+            run_user_root,
+            tmp_root,
+        }
+    }
+
+    fn run_user(&self, uid: u32) -> PathBuf {
+        self.run_user_root.join(uid.to_string())
+    }
+
+    fn private_tmp(&self, uid: u32) -> PathBuf {
+        self.tmp_root.join(format!("bifrost-{uid}"))
+    }
+
+    fn candidates<'a>(
+        &'a self,
+        xdg: Option<&'a Path>,
+        uid: u32,
+    ) -> config::paths::RuntimeCandidates<'a> {
+        config::paths::RuntimeCandidates {
+            xdg_runtime_dir: xdg,
+            run_user_root: &self.run_user_root,
+            tmp_root: &self.tmp_root,
+            uid,
+        }
+    }
+}
+
+impl Drop for ResolverRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// `$XDG_RUNTIME_DIR` wins whenever it is set, and it is used exactly as named.
+#[test]
+fn xdg_runtime_dir_is_used_verbatim_when_set() {
+    let scratch = ResolverRoot::new("xdg");
+    let uid = ipc::peer::current_uid().expect("uid");
+    let xdg = scratch.root.join("xdg-runtime");
+    fs::create_dir_all(&xdg).expect("xdg directory");
+
+    let base = config::paths::runtime_base_from(&scratch.candidates(Some(xdg.as_path()), uid))
+        .expect("XDG_RUNTIME_DIR is used");
+    assert_eq!(
+        base, xdg,
+        "the environment value is not rewritten or prefixed"
+    );
+    assert!(
+        !scratch.private_tmp(uid).exists(),
+        "step 1 must not create the private fallback"
+    );
+
+    // An empty value is not a directory name; the chain moves on.
+    let empty = PathBuf::new();
+    let base = config::paths::runtime_base_from(&scratch.candidates(Some(empty.as_path()), uid))
+        .expect("the chain resolves");
+    assert_eq!(
+        base,
+        scratch.private_tmp(uid),
+        "an empty XDG_RUNTIME_DIR must not be used as a directory"
+    );
+}
+
+/// `/run/user/<uid>` is used only when it is a real, private directory of this uid.
+#[test]
+fn run_user_is_used_only_when_it_is_a_private_directory_of_this_uid() {
+    let scratch = ResolverRoot::new("run-user");
+    let uid = ipc::peer::current_uid().expect("uid");
+    let run_user = scratch.run_user(uid);
+    fs::create_dir_all(&run_user).expect("run/user directory");
+    fs::set_permissions(&run_user, fs::Permissions::from_mode(0o700)).expect("mode");
+
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid))
+        .expect("a private /run/user/<uid> is used");
+    assert_eq!(base, run_user);
+
+    // Group- or world-**writable**: refused, and the chain falls through to the private
+    // `/tmp` base. Readable/executable-only modes (`0755`) stay trusted, because the
+    // documented rule for `/run/user/<uid>` is "not group/world-writable", not "0700".
+    for wide in [0o770, 0o707, 0o722, 0o776] {
+        fs::set_permissions(&run_user, fs::Permissions::from_mode(wide)).expect("mode");
+        let base = config::paths::runtime_base_from(&scratch.candidates(None, uid))
+            .expect("the chain still resolves");
+        assert_ne!(
+            base, run_user,
+            "mode {wide:o} is group- or world-writable and must not be trusted"
+        );
+        assert_eq!(
+            base,
+            scratch.private_tmp(uid),
+            "the private /tmp fallback is the next step"
+        );
+    }
+
+    // `0755` carries no write bit for anybody else, so it is still a usable base.
+    fs::set_permissions(&run_user, fs::Permissions::from_mode(0o755)).expect("mode");
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid))
+        .expect("the chain resolves");
+    assert_eq!(base, run_user, "a non-writable /run/user/<uid> is trusted");
+
+    // A symlink in place of the directory: never followed.
+    fs::remove_dir_all(&run_user).expect("remove");
+    let target = scratch.root.join("run-user-target");
+    fs::create_dir_all(&target).expect("target");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("mode");
+    std::os::unix::fs::symlink(&target, &run_user).expect("symlink");
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid))
+        .expect("the chain still resolves");
+    assert_ne!(base, run_user, "a symlink must never be adopted");
+    assert_ne!(base, target, "and its target must not be adopted either");
+}
+
+/// The private `/tmp/bifrost-<uid>` is created `0700` and re-verified on every use.
+#[test]
+fn the_private_tmp_fallback_is_created_owner_only_and_reverified() {
+    let scratch = ResolverRoot::new("tmp");
+    let uid = ipc::peer::current_uid().expect("uid");
+    let private = scratch.private_tmp(uid);
+
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid))
+        .expect("the chain resolves");
+    assert_eq!(base, private, "the documented private fallback is used");
+    assert_eq!(mode(&private), 0o700, "the fallback is created 0700");
+
+    // Re-verified on every call: a directory somebody widened afterwards is refused.
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).expect("mode");
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid));
+    assert_ne!(
+        base.as_deref(),
+        Some(private.as_path()),
+        "a widened fallback directory must not be used again"
+    );
+
+    // A symlink in place of the private directory is refused too.
+    fs::remove_dir_all(&private).expect("remove");
+    let target = scratch.root.join("tmp-target");
+    fs::create_dir_all(&target).expect("target");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("mode");
+    std::os::unix::fs::symlink(&target, &private).expect("symlink");
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid));
+    assert_ne!(base.as_deref(), Some(private.as_path()));
+    assert_ne!(base.as_deref(), Some(target.as_path()));
+}
+
+/// A directory owned by another uid is never trusted, at any step of the chain.
+#[test]
+fn a_directory_owned_by_another_uid_is_never_trusted() {
+    let scratch = ResolverRoot::new("foreign");
+    let uid = ipc::peer::current_uid().expect("uid");
+    if uid != 0 {
+        return; // Changing ownership requires root; the Linux Docker gate runs as root.
+    }
+    let run_user = scratch.run_user(uid);
+    fs::create_dir_all(&run_user).expect("run/user directory");
+    fs::set_permissions(&run_user, fs::Permissions::from_mode(0o700)).expect("mode");
+    std::os::unix::fs::chown(&run_user, Some(1), None).expect("chown");
+
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid))
+        .expect("the chain still resolves");
+    assert_ne!(base, run_user, "a foreign owner is refused");
+
+    let private = scratch.private_tmp(uid);
+    fs::create_dir_all(&private).expect("private directory");
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).expect("mode");
+    std::os::unix::fs::chown(&private, Some(1), None).expect("chown");
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid));
+    assert_ne!(
+        base.as_deref(),
+        Some(private.as_path()),
+        "a foreign-owned private fallback is refused"
+    );
+}
+
+/// The bound path has exactly one `bifrost` level, and `listen` re-verifies the directory
+/// it is given.
+#[tokio::test]
+async fn the_bound_path_is_the_documented_single_level_one() {
+    let scratch = ResolverRoot::new("path");
+    let uid = ipc::peer::current_uid().expect("uid");
+    let base = config::paths::runtime_base_from(&scratch.candidates(None, uid)).expect("base");
+    let runtime_dir = base.join(config::paths::APP_DIR);
+
+    let socket = transport::gui_socket_path(&runtime_dir);
+    assert_eq!(
+        socket,
+        runtime_dir.join(config::paths::GUI_SOCKET_FILE),
+        "the application directory must not be appended twice"
+    );
+    assert_eq!(
+        socket.file_name().and_then(|name| name.to_str()),
+        Some("gui.sock")
+    );
+    assert!(
+        !socket.to_string_lossy().contains("bifrost/bifrost"),
+        "{} still carries two levels",
+        socket.display()
+    );
+
+    // `listen` creates the directory 0700 and refuses anything that is not a real
+    // directory of this uid. It binds a `tokio::net::UnixListener`, so it needs a reactor.
+    let endpoint = Endpoint::socket(&socket);
+    let listener = transport::listen(&endpoint).expect("binding the documented path");
+    assert_eq!(mode(&runtime_dir), 0o700);
+    assert_eq!(mode(&socket), 0o600);
+    drop(listener);
+    assert!(!socket.exists(), "dropping the listener removes the socket");
+}

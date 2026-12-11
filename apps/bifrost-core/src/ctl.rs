@@ -52,8 +52,9 @@ pub use ipc::transport::ClientStream;
 
 /// Where the control endpoint lives for a runtime directory.
 ///
-/// It mirrors the GUI endpoint's rules rather than its name: `$XDG_RUNTIME_DIR/`
-/// `bifrost/ctl.sock` next to `gui.sock` on Unix, and
+/// It mirrors the GUI endpoint's rules rather than its name: `<runtime dir>/ctl.sock`
+/// next to `gui.sock` on Unix — where the runtime directory already ends in
+/// `bifrost`, so the documented path is `$XDG_RUNTIME_DIR/bifrost/ctl.sock` — and
 /// `\\.\pipe\bifrost-ctl-<SID>` next to the GUI pipe on Windows.
 #[cfg(unix)]
 pub fn endpoint(runtime_dir: &std::path::Path) -> Result<Endpoint, String> {

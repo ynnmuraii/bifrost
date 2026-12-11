@@ -63,7 +63,22 @@ fn explicit_roots_drive_every_derived_path() {
         paths.portal_restore_file(),
         state_dir.join("portal-restore.toml")
     );
+    // The runtime directory already ends in `bifrost`, so `socket_dir` appends nothing:
+    // one level, the documented `$XDG_RUNTIME_DIR/bifrost/gui.sock`.
     assert_eq!(paths.gui_ipc(), Some(runtime_dir.join("gui.sock")));
+
+    // An explicit `--runtime-dir` base does *not* end in `bifrost`, so it gets exactly one
+    // level — the shape `--root`/`--runtime-dir` have always had.
+    let explicit = Paths::new(
+        &config_dir,
+        &data_dir,
+        &state_dir,
+        Some(root.join("runtime")),
+    );
+    assert_eq!(
+        explicit.gui_ipc(),
+        Some(root.join("runtime").join("bifrost").join("gui.sock"))
+    );
 
     if cfg!(windows) {
         // A DPAPI blob in the roaming directory; there is no Linux-style key file.
@@ -86,11 +101,44 @@ fn explicit_roots_drive_every_derived_path() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The documented socket path has exactly one `bifrost` level, never two.
+///
+/// This is the bug the single resolver removed: `gui_socket_path` used to append
+/// `APP_DIR` to a runtime directory that already ended in it, so the bound path was
+/// `$XDG_RUNTIME_DIR/bifrost/bifrost/gui.sock` while `Paths::gui_ipc` reported the
+/// documented one.
+#[test]
+fn the_socket_directory_is_never_doubled() {
+    let base = Path::new("/run/user/1000");
+    let resolved = base.join(config::paths::APP_DIR);
+    assert_eq!(
+        config::paths::socket_dir(&resolved),
+        resolved,
+        "a directory that already ends in `bifrost` must not gain a second one"
+    );
+    assert_eq!(
+        config::paths::socket_dir(base),
+        resolved,
+        "an explicit base gets exactly one level"
+    );
+    // The documented path is the single-`bifrost` one, built from the same components so the
+    // assertion does not depend on the host's separator.
+    assert_eq!(
+        config::paths::socket_dir(base).join(config::paths::GUI_SOCKET_FILE),
+        base.join(config::paths::APP_DIR)
+            .join(config::paths::GUI_SOCKET_FILE)
+    );
+    // `socket_dir` is idempotent on its own output.
+    assert_eq!(config::paths::socket_dir(&resolved), resolved);
+}
+
 #[test]
 fn default_paths_resolve_without_creating_anything() {
-    // Resolving is pure: it reads environment variables and builds paths. The
-    // assertions below deliberately use only path structure, so the test also
-    // holds on a machine where the directories do not exist.
+    // Windows resolution is pure: it reads environment variables and builds paths, and the
+    // assertions below deliberately use only path structure, so the test also holds on a
+    // machine where the directories do not exist. On Unix the *profile* roots stay pure; the
+    // one documented exception is the runtime resolver, which may create the private
+    // `/tmp/bifrost-<uid>` fallback (`0700`, re-verified on every use).
     let paths = config::default_paths().expect("APPDATA/HOME must be resolvable on this host");
 
     assert!(paths.config_dir().ends_with(config::paths::APP_DIR));
@@ -103,6 +151,23 @@ fn default_paths_resolve_without_creating_anything() {
         assert!(paths.identity_file().ends_with("identity.dpapi"));
     } else {
         assert!(paths.identity_file().ends_with("identity.key"));
+        // Unix never leaves `runtime_dir` doubled and never invents a path: it is either
+        // `<base>/bifrost` from the documented chain, or absent.
+        match paths.runtime_dir() {
+            Some(runtime) => {
+                assert_eq!(
+                    runtime.file_name(),
+                    Some(std::ffi::OsStr::new(config::paths::APP_DIR)),
+                    "{} must end in exactly one application level",
+                    runtime.display()
+                );
+                assert_eq!(
+                    paths.gui_ipc(),
+                    Some(runtime.join(config::paths::GUI_SOCKET_FILE))
+                );
+            }
+            None => assert_eq!(paths.gui_ipc(), None),
+        }
     }
 }
 

@@ -42,21 +42,21 @@ impl Endpoint {
         Endpoint { path: path.into() }
     }
 
-    /// `$XDG_RUNTIME_DIR/bifrost/gui.sock`.
+    /// `<runtime base>/bifrost/gui.sock`, from the one resolver.
     ///
-    /// Core should prefer the value from `config::Paths::gui_ipc()`, which
-    /// resolves the same path from the same environment variable; this
-    /// constructor exists for callers that have no configuration at hand.
+    /// Core should prefer `config::Paths::gui_ipc()`, which resolves the same path from
+    /// the same [`config::paths::runtime_base_dir`]; this constructor exists for callers
+    /// that have no configuration at hand. It refuses when no step of the documented
+    /// chain holds — nothing here guesses a fourth location.
     pub fn gui() -> Result<Self, IpcError> {
-        let runtime = std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                IpcError::config(
-                    "XDG_RUNTIME_DIR is not set; the GUI socket has no documented path without it",
-                )
-            })?;
-        Ok(Endpoint::socket(gui_socket_path(Path::new(&runtime))))
+        let runtime = config::paths::resolve_runtime_dir().ok_or_else(|| {
+            IpcError::config(
+                "no usable runtime directory: XDG_RUNTIME_DIR is unset, /run/user/<uid> is not \
+                 a private directory of this user, and /tmp/bifrost-<uid> could not be created \
+                 and verified",
+            )
+        })?;
+        Ok(Endpoint::socket(gui_socket_path(&runtime)))
     }
 
     /// The socket path.
@@ -70,14 +70,17 @@ impl Endpoint {
     }
 }
 
-/// `runtime_dir/bifrost/gui.sock`.
+/// `<socket dir>/gui.sock`, where the socket directory comes from
+/// [`config::paths::socket_dir`].
 ///
-/// The two names come from [`config::paths`], the single source of the documented file
-/// names; this function only adds the `$XDG_RUNTIME_DIR` prefix.
+/// Both names come from [`config::paths`], the single source of the documented file names,
+/// and the application directory is **never appended again** to a directory that already
+/// ends in it: the bound path is the documented single-`bifrost`
+/// `$XDG_RUNTIME_DIR/bifrost/gui.sock`, and it agrees with [`config::Paths::gui_ipc`] and
+/// [`Endpoint::gui`]. An explicit `--runtime-dir` / `--root` `run/` base keeps the one
+/// `bifrost` level it has always had.
 pub fn gui_socket_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir
-        .join(config::paths::APP_DIR)
-        .join(config::paths::GUI_SOCKET_FILE)
+    config::paths::socket_dir(runtime_dir).join(config::paths::GUI_SOCKET_FILE)
 }
 
 /// The listening side of the GUI channel.

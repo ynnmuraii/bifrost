@@ -41,7 +41,9 @@ pub struct CliPaths {
     pub data_dir: Option<PathBuf>,
     /// `--state-dir DIR`.
     pub state_dir: Option<PathBuf>,
-    /// `--runtime-dir DIR`, which has no default on every platform.
+    /// `--runtime-dir DIR`. An explicit value wins as it always did; left unset, Unix takes
+    /// the documented chain of `crate::paths::runtime_base_dir` and Windows has no runtime
+    /// directory at all.
     pub runtime_dir: Option<PathBuf>,
 }
 

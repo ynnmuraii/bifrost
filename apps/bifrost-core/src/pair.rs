@@ -182,7 +182,7 @@ pub fn main(paths: &Paths, rest: &[String]) -> Result<(), Failure> {
 /// `None` means "no core is listening": the caller then serves the window itself. `Some(())`
 /// means the window was served here, through the core, and the command is finished.
 async fn window_on_running_core(paths: &Paths) -> Result<Option<Result<(), Failure>>, Failure> {
-    let endpoint = crate::ctl::endpoint(crate::private_root(paths))
+    let endpoint = crate::ctl::endpoint(crate::private_root(paths).map_err(Failure::Run)?)
         .map_err(|error| Failure::Run(format!("control endpoint: {error}")))?;
     // `ping` is the documented liveness probe of the control channel and touches nothing
     // else; a refused connection means no core holds this configuration directory.
@@ -448,7 +448,8 @@ mod tests {
                 ));
                 std::fs::create_dir_all(&root).unwrap();
                 let paths = Paths::new(&root, &root, &root, Some(root.clone()));
-                let endpoint = crate::ctl::endpoint(crate::private_root(&paths)).unwrap();
+                let endpoint =
+                    crate::ctl::endpoint(crate::private_root(&paths).unwrap()).unwrap();
                 let mut server = crate::ctl::Server::bind(&endpoint).unwrap();
                 let peer = tokio::spawn(async move {
                     for (expected, reply) in [

@@ -1573,10 +1573,11 @@ impl Actor {
         let (handle, mut events) = AudioSupervisor::start(AudioSupervisorConfig {
             program,
             logs_dir: self.paths.logs_dir(),
-            private_dir: self
-                .paths
-                .runtime_dir()
-                .unwrap_or(self.paths.state_dir())
+            // One resolver for every per-launch artifact: the same private directory the
+            // control channel and the agent launch endpoint use, so the audio child's socket
+            // and token sit next to them (`<runtime base>/bifrost/audio`).
+            private_dir: crate::private_root(&self.paths)
+                .map_err(|_| ipc::audio::codes::AUDIO_UNAVAILABLE)?
                 .join("audio"),
             backend: if self.test_dry {
                 worker::BackendKind::Dry

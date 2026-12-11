@@ -165,11 +165,20 @@ tar -xzf bifrost-0.5.2-linux-x86_64.tar.gz
 ./install.sh
 ```
 
-No `sudo`: this installs `~/.local/bin/bifrost`, an application-menu entry and icons. Open **Bifrost** from your applications menu, or run `~/.local/bin/bifrost`. To remove the installed application, run `./install.sh --uninstall` from the extracted archive; your `~/.config/bifrost` settings and pairing are never removed.
+No `sudo`: this installs `~/.local/bin/bifrost`, an application-menu entry and icons. Open **Bifrost** from your applications menu, or run `~/.local/bin/bifrost`. To remove the installed application, run `./install.sh --uninstall` from the extracted archive; your `~/.config/bifrost` settings and pairing are never removed. Releases publish x86_64 binaries only; on another architecture `./install.sh` refuses with build-from-source instructions instead of installing an incompatible binary.
 
 **Settings → Start at login** creates a per-user autostart entry with `gui --login`, so login starts the core; a manual application-menu launch preserves a stopped core. For an entry created by an older version, turn this setting off and on once.
 
 Runtime: X11 works too; Wayland input sharing needs `xdg-desktop-portal` with RemoteDesktop/InputCapture and a compatible backend (KDE Plasma ≥6.1 or GNOME ≥45). The GitHub Linux build targets **glibc 2.35 or newer** (Ubuntu 22.04 baseline); older distributions should build from source. Allow **TCP 47901/47902 + UDP 47902 (discovery)** on your LAN firewall. UDP 47902 is separate from TCP 47902 clipboard; discovery does not require enabling clipboard. Shared audio usually needs no extra UDP rule on stateful LAN firewalls after the pinned TCP link; TCP 47901 must be reachable in at least one direction. If path validation fails, allow **UDP 47903 from the Source's LAN address on the Listener** (or `audio.media_port`). Bifrost adds no firewall rules; AP/client isolation and VPN policy still apply.
+
+**Local IPC directory on Linux.** The window, the tray and the core talk over Unix sockets in a per-user directory, mode 0700, with the socket at 0600 and a same-user check on every connection. The documented socket path is `<runtime base>/bifrost/gui.sock` — one `bifrost` level, never two — and the runtime base is resolved in this order:
+
+1. `$XDG_RUNTIME_DIR` when it is set and non-empty, used exactly as named;
+2. otherwise `/run/user/<uid>`, only when it already exists as a real directory (not a symlink) owned by the effective uid and not group- or world-writable;
+3. otherwise a private `/tmp/bifrost-<uid>`, created `0700` and re-verified on every use;
+4. otherwise Bifrost refuses to start local IPC and says so, instead of guessing another location.
+
+An explicit `--runtime-dir` or `--root DIR` keeps its meaning: the override wins, and `run/` under `--root` gets exactly one `bifrost` level. **Because the socket path changed, a running core and its window/tray must be restarted together** — an old core still binds the previous path and a new window will not find it. Windows is unaffected: it uses a named pipe and has no runtime directory.
 
 ## Pairing & clipboard
 

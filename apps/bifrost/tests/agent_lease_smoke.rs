@@ -111,13 +111,18 @@ fn expired_dry_lease_rejects_late_input_and_allows_fresh_entry() {
             let old = vec![1; 16];
             link.send(Msg::PrepareInject(ipc::PrepareInject {
                 lease_id: old.clone(),
+                issued_at_us: ::ipc::clock::host_monotonic_us().unwrap(),
             }))
             .await
             .unwrap();
             receive_until(&mut link, |msg| matches!(msg, Msg::Ready(_))).await;
+            // `ipc.proto`: `ArmDeadline.deadline_us` is an ABSOLUTE same-host monotonic
+            // deadline, «never reset on delivery» — the old relative `remaining_ms` is gone.
+            // The intent was «expire after 1 ms», so the absolute value is the shared host
+            // monotonic reading plus 1 ms.
             link.send(Msg::ArmDeadline(ipc::ArmDeadline {
                 lease_id: old.clone(),
-                remaining_ms: 1,
+                deadline_us: ::ipc::clock::host_monotonic_us().unwrap() + 1_000,
             }))
             .await
             .unwrap();
@@ -145,13 +150,25 @@ fn expired_dry_lease_rejects_late_input_and_allows_fresh_entry() {
             let fresh = vec![2; 16];
             link.send(Msg::PrepareInject(ipc::PrepareInject {
                 lease_id: fresh.clone(),
+                issued_at_us: ::ipc::clock::host_monotonic_us().unwrap(),
             }))
             .await
             .unwrap();
             receive_until(&mut link, |msg| matches!(msg, Msg::Ready(_))).await;
+            // Conformance to the real protocol, not a scenario choice: core always arms the
+            // deadline before the first `Inject` (`focus-router` pushes `ArmDeadline` before
+            // the lease becomes Active, and `on_input_batch` refuses a lease that is not
+            // Active), and `input_batch_seq` is the transport envelope sequence, which starts
+            // at 1. The shape matches `Harness::receiver` in `apps/bifrost-agent/src/session.rs`.
+            link.send(Msg::ArmDeadline(ipc::ArmDeadline {
+                lease_id: fresh.clone(),
+                deadline_us: ::ipc::clock::host_monotonic_us().unwrap() + 900_000,
+            }))
+            .await
+            .unwrap();
             link.send(Msg::Inject(ipc::Inject {
                 lease_id: fresh.clone(),
-                input_batch_seq: 0,
+                input_batch_seq: 1,
                 events: vec![pointer()],
             }))
             .await
@@ -162,7 +179,7 @@ fn expired_dry_lease_rejects_late_input_and_allows_fresh_entry() {
                 unreachable!()
             };
             assert_eq!(result.lease_id, fresh);
-            assert_eq!(result.input_batch_seq, 0);
+            assert_eq!(result.input_batch_seq, 1);
             assert_eq!(result.applied_count, 1);
             link.send(Msg::Shutdown(ipc::AgentShutdown {}))
                 .await

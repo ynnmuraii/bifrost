@@ -263,15 +263,18 @@ async fn build_inner(label: &str, live_manager: bool, owner: bool) -> SessionFix
     };
 
     let (_clipboard_tx, clipboard_events) = mpsc::channel(1);
-    let ctl_endpoint = crate::ctl::endpoint(crate::private_root(&paths)).expect("ctl endpoint");
+    let private_root = crate::private_root(&paths)
+        .expect("private root")
+        .to_path_buf();
+    let ctl_endpoint = crate::ctl::endpoint(&private_root).expect("ctl endpoint");
     let ctl_server = crate::ctl::Server::bind(&ctl_endpoint).expect("the control endpoint binds");
     let gui_endpoint = ipc::transport::gui_endpoint(&paths).expect("GUI endpoint");
     let gui_server = crate::gui::Server::bind(&gui_endpoint).expect("the GUI endpoint binds");
 
     let supervisor = crate::agent::Supervisor::new(
         PathBuf::from("bifrost-dry"),
-        crate::private_root(&paths).to_path_buf(),
-        crate::private_root(&paths).to_path_buf(),
+        private_root.clone(),
+        private_root,
         paths.logs_dir(),
         true,
         0,

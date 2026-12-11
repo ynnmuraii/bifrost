@@ -659,8 +659,8 @@ async fn run_async(
         (None, events)
     };
 
-    let endpoint =
-        ctl::endpoint(private_root(paths)).map_err(|error| format!("control endpoint: {error}"))?;
+    let endpoint = ctl::endpoint(private_root(paths)?)
+        .map_err(|error| format!("control endpoint: {error}"))?;
     let server = ctl::Server::bind(&endpoint)
         .map_err(|error| format!("cannot own {}: {error}", endpoint.describe()))?;
 
@@ -676,8 +676,8 @@ async fn run_async(
     );
     let mut supervisor = Supervisor::new(
         options.agent.clone(),
-        private_root(paths).to_path_buf(),
-        private_root(paths).to_path_buf(),
+        private_root(paths)?.to_path_buf(),
+        private_root(paths)?.to_path_buf(),
         paths.logs_dir(),
         options.dry_inject,
         options.dry_input_events,
@@ -957,8 +957,27 @@ fn prepare_dirs(paths: &Paths) -> Result<(), Failure> {
     Ok(())
 }
 
-fn private_root(paths: &Paths) -> &std::path::Path {
-    paths.runtime_dir().unwrap_or_else(|| paths.state_dir())
+/// The private directory the launch token and the per-launch endpoint live in.
+///
+/// Windows has no runtime directory, so the state directory is used there — exactly what
+/// `ipc::transport::endpoint_root` mirrors. On Unix this **refuses** when the resolver in
+/// [`config::paths`] produced nothing: the documented chain (`XDG_RUNTIME_DIR`,
+/// `/run/user/<uid>`, a private `/tmp/bifrost-<uid>`) is the only source, and nothing here
+/// falls back to a fourth location.
+fn private_root(paths: &Paths) -> Result<&std::path::Path, String> {
+    #[cfg(unix)]
+    {
+        paths.runtime_dir().ok_or_else(|| {
+            "no usable runtime directory: XDG_RUNTIME_DIR is unset, /run/user/<uid> is not a \
+             private directory of this user, and /tmp/bifrost-<uid> could not be created and \
+             verified"
+                .to_owned()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(paths.runtime_dir().unwrap_or_else(|| paths.state_dir()))
+    }
 }
 
 /// The local probe, reduced to what the core needs.
@@ -1213,8 +1232,8 @@ fn peers(args: &Args) -> Result<(), Failure> {
 /// does its own file-level work. A core that is there but does not answer in time is an
 /// error for the caller — silently editing files under a stuck core would be worse.
 fn control_if_running(paths: &Paths, line: &str) -> Result<bool, Failure> {
-    let endpoint =
-        ctl::endpoint(private_root(paths)).map_err(|error| format!("control endpoint: {error}"))?;
+    let endpoint = ctl::endpoint(private_root(paths)?)
+        .map_err(|error| format!("control endpoint: {error}"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1294,8 +1313,8 @@ mod switch_cli_tests {
 /// `status`/`switch`: one request to a running core.
 fn control(paths: &Paths, line: &str) -> Result<(), Failure> {
     init_logging(paths);
-    let endpoint =
-        ctl::endpoint(private_root(paths)).map_err(|error| format!("control endpoint: {error}"))?;
+    let endpoint = ctl::endpoint(private_root(paths)?)
+        .map_err(|error| format!("control endpoint: {error}"))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

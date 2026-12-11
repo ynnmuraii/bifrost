@@ -130,20 +130,25 @@ fn canonical_existing_prefix(path: &std::path::Path) -> std::path::PathBuf {
 ///
 /// `docs/03-architecture.md`, «Транспорт и аутентификация»: `\\.\pipe\bifrost-<SID>`
 /// with the DACL of the current user and `PIPE_REJECT_REMOTE_CLIENTS` on Windows, and
-/// `$XDG_RUNTIME_DIR/bifrost/gui.sock` (directory 0700, socket 0600) on Linux. This is
-/// the *only* place that name is built: `bifrost-core` binds it, `bifrost-gui` connects to it, and a
-/// test that starts a core with `--root` asks for the same endpoint the core did.
+/// `<runtime base>/bifrost/gui.sock` (directory 0700, socket 0600) on Linux, where the
+/// runtime base is [`config::paths::runtime_base_dir`]. This is the *only* place that name
+/// is built: `bifrost-core` binds it, `bifrost-gui` connects to it, and a test that starts
+/// a core with `--root` asks for the same endpoint the core did.
 ///
 /// # Errors
 ///
-/// On Linux, `XDG_RUNTIME_DIR` unset: the documented path needs it and nothing guesses
-/// `/tmp` (`config::Paths::runtime_dir` is `None` then). On Windows, failing to read the
-/// current user's SID.
+/// On Linux, [`config::Paths::runtime_dir`] is `None`: no step of the documented chain
+/// held (`XDG_RUNTIME_DIR` unset, `/run/user/<uid>` not a private directory of this user,
+/// `/tmp/bifrost-<uid>` not creatable and verifiable) — or the caller built a [`config::Paths`]
+/// that names no runtime directory at all. Nothing guesses a fourth location. On Windows,
+/// failing to read the current user's SID.
 #[cfg(unix)]
 pub fn gui_endpoint(paths: &config::Paths) -> Result<Endpoint, IpcError> {
     let runtime = paths.runtime_dir().ok_or_else(|| {
         IpcError::config(
-            "XDG_RUNTIME_DIR is not set; the GUI socket has no documented path without it",
+            "no usable runtime directory: XDG_RUNTIME_DIR is unset, /run/user/<uid> is not a \
+             private directory of this user, and /tmp/bifrost-<uid> could not be created and \
+             verified",
         )
     })?;
     Ok(Endpoint::socket(gui_socket_path(runtime)))
@@ -163,13 +168,15 @@ pub fn gui_endpoint(paths: &config::Paths) -> Result<Endpoint, IpcError> {
 /// `ctl` name, plus the same `--root` tag.
 ///
 /// The control channel belongs to a core, not to the desktop, so it never shares the GUI
-/// name: `$XDG_RUNTIME_DIR/bifrost/ctl.sock` next to `gui.sock` on Linux, and
+/// name: `<runtime base>/bifrost/ctl.sock` next to `gui.sock` on Linux, and
 /// `\\.\pipe\bifrost-ctl-<SID>` next to the GUI pipe on Windows.
 #[cfg(unix)]
 pub fn ctl_endpoint(paths: &config::Paths) -> Result<Endpoint, IpcError> {
     let runtime = paths.runtime_dir().ok_or_else(|| {
         IpcError::config(
-            "XDG_RUNTIME_DIR is not set; the control socket has no documented path without it",
+            "no usable runtime directory: XDG_RUNTIME_DIR is unset, /run/user/<uid> is not a \
+             private directory of this user, and /tmp/bifrost-<uid> could not be created and \
+             verified",
         )
     })?;
     Ok(Endpoint::socket(
