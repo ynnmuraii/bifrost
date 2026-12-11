@@ -1,0 +1,135 @@
+name: Bifrost packaging
+
+# Builds the distribution packages and verifies them the way the release job verifies
+# `install.sh`: install -> `--version` -> uninstall in an isolated root, with the user's HOME
+# untouched. Nothing here publishes anything: the release asset set stays exactly five files
+# plus SHA256SUMS.txt and its detached signature.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/**'
+      - 'apps/bifrost-gui/src/updater.rs'
+      - 'apps/bifrost-gui/src/updater_runtime.rs'
+      - 'apps/bifrost-gui/src/headless_update.rs'
+      - 'apps/bifrost-core/src/session/update.rs'
+      - 'apps/bifrost/Cargo.toml'
+      - '.github/workflows/packaging.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+
+jobs:
+  packages:
+    name: deb and updater contract
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          # `cmake` builds the vendored Opus of the default `audio` feature (opusic-sys);
+          # `dpkg-dev` provides dpkg-deb; `rpm` is used by the rpm step when present.
+          sudo apt-get install --yes --no-install-recommends build-essential cmake binutils dpkg-dev rpm
+      - name: Build
+        run: cargo build --locked --release -p bifrost
+
+      # The packages must not guess a home directory: settings and pairing live in the user's
+      # own ~/.config/bifrost and no maintainer script may read or write them. Comment lines
+      # may name the directory to explain why it is left alone; no executable line may.
+      #
+      # Comments are stripped first, then the `%description` prose. The prose range ends at the
+      # next `%`-directive, not at a literal `%$` line: an rpm spec has no `%$` line, so an
+      # unterminated range would delete everything from `%description` to EOF — `%install`,
+      # `%post`, `%postun` and `%files` included — and the gate would scan none of the
+      # scriptlets it exists to check. The trailing `{ /^%[a-zA-Z]/!d }` keeps the directive
+      # that closes the range, so every scriptlet below it is scanned.
+      - name: Maintainer scripts never touch a home directory
+        run: |
+          set -euo pipefail
+          for script in packaging/debian/postinst packaging/debian/postrm packaging/rpm/bifrost.spec; do
+            if sed -e 's/[[:space:]]*#.*$//' -e '/^%description/,/^%[a-zA-Z]/{ /^%[a-zA-Z]/!d }' "$script" \
+                | grep -nE '(^|[^A-Za-z_])\$HOME|~/\.config|/home/'; then
+              echo "$script must not reference a home directory outside a comment" >&2
+              exit 1
+            fi
+          done
+          echo 'no maintainer script references a home directory outside a comment'
+
+      - name: Build the deb
+        run: sh packaging/debian/build.sh target/release/bifrost "$RUNNER_TEMP/dist"
+
+      - name: Install, verify, uninstall in an isolated root
+        run: |
+          set -euo pipefail
+          deb=$(ls "$RUNNER_TEMP"/dist/bifrost_*_amd64.deb)
+          root="$RUNNER_TEMP/pkgroot"
+          home="$RUNNER_TEMP/home"
+          rm -rf "$root" "$home"
+          mkdir -p "$root/var/lib/dpkg/info" "$home"
+          : > "$root/var/lib/dpkg/status"
+
+          dpkg-deb -c "$deb" | grep -q 'usr/bin/bifrost.package-managed'
+          dpkg-deb -I "$deb" | grep -q '^ Version:'
+
+          dpkg --root="$root" --force-script-chrootless --force-depends -i "$deb"
+          test -f "$root/usr/bin/bifrost"
+          test -f "$root/usr/bin/bifrost.package-managed"
+          "$root/usr/bin/bifrost" --version
+          # The installed binary is owned by the package: the updater must refuse before it
+          # creates anything next to it.
+          if HOME="$home" "$root/usr/bin/bifrost" update --to 9.9.9 2> "$RUNNER_TEMP/refusal"; then
+            echo 'a package-managed install must refuse to update itself' >&2
+            exit 1
+          fi
+          # `headless_update.rs` prints `bifrost update: {error}`, so the whole stderr line is
+          # `bifrost update: package-managed:deb` — an anchored `^package-managed` can never
+          # match it. The code is read from the contract file rather than hard-coded, and the
+          # line is anchored at both ends: the prefix is the program's own, the code is the
+          # contract's, and the optional manager name is the only thing that may follow. No
+          # other failure (network, policy, argument parsing) can produce that line, so the
+          # match cannot pass by accident.
+          code=$(sed -n 's/^code=//p' packaging/package-managed.contract)
+          test -n "$code"
+          # The code is interpolated into a regex, so it must not carry regex metacharacters.
+          printf '%s' "$code" | grep -qE '^[A-Za-z0-9._-]+$'
+          grep -qE "^bifrost update: ${code}(:[A-Za-z0-9._-]+)?$" "$RUNNER_TEMP/refusal"
+          test ! -e "$root/usr/bin/bifrost.update.lock"
+          test ! -e "$root/usr/bin/bifrost.new"
+          test ! -e "$root/usr/bin/bifrost.old"
+
+          # Without the marker the very same binary takes the lock, so the marker alone is
+          # what decides — not the directory's permissions.
+          rm -f "$root/usr/bin/bifrost.package-managed"
+          HOME="$home" "$root/usr/bin/bifrost" update --to 9.9.9 2>/dev/null || true
+          test -e "$root/usr/bin/bifrost.update.lock"
+          rm -f "$root/usr/bin/bifrost.update.lock"
+
+          dpkg --root="$root" --force-script-chrootless --force-depends -r bifrost
+          test -z "$(find "$root/usr" -name 'bifrost*' -print -quit)"
+          test -z "$(find "$home" -type f -print -quit)"
+          echo 'install -> --version -> refusal -> uninstall verified; HOME untouched'
+
+      - name: AppImage AppDir layout
+        run: |
+          set -euo pipefail
+          sh packaging/appimage/build.sh target/release/bifrost "$RUNNER_TEMP/appdir"
+          test -x "$RUNNER_TEMP/appdir/AppRun"
+          test -f "$RUNNER_TEMP/appdir/usr/bin/bifrost.package-managed"
+          "$RUNNER_TEMP/appdir/AppRun" --version
+          # appimagetool is not installed here: only the AppDir layout is verified.
+
+      - name: AUR PKGBUILD syntax
+        run: |
+          set -euo pipefail
+          bash -n packaging/aur/PKGBUILD
+          bash -n packaging/aur/PKGBUILD.source
+          echo 'both PKGBUILD variants parse; makepkg itself is Arch-only and is not run here'

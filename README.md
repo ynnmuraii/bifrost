@@ -56,7 +56,7 @@ Outgoing capture is refused while physical keys/buttons are held or their state 
 **[Get the 0.5.2 release](https://github.com/ynnmuraii/bifrost/releases/latest)** for both computers. Choose the same version on each.
 
 - **Windows 11 · x86_64:** download `bifrost-0.5.2-windows-x86_64.exe`, keep it in a permanent folder, and run it. No administrator account or installer is needed. The executable is not Authenticode-signed; check the download before bypassing SmartScreen.
-- **Linux · x86_64:** extract `bifrost-0.5.2-linux-x86_64.tar.gz`, run `./install.sh` without `sudo`, then open Bifrost from the applications menu. The release requires glibc 2.35 or newer.
+- **Linux · x86_64:** extract `bifrost-0.5.2-linux-x86_64.tar.gz`, run `./install.sh` without `sudo`, then open Bifrost from the applications menu. The release requires glibc 2.35 or newer. Other architectures have no published build; `./install.sh` refuses and points to building from source.
 
 On a firewall prompt, allow **private networks only**. Bifrost does not add firewall rules. [Installation, firewall and upgrade details](#technical-details) include ports, signed-checksum verification and older-version migration.
 
@@ -141,6 +141,8 @@ Closing the window does not stop the core or an active session. Use the app's ex
 Get **0.5.2** from [Releases](https://github.com/ynnmuraii/bifrost/releases/latest). The release includes `SHA256SUMS.txt` and its detached Ed25519 signature, `SHA256SUMS.txt.sig`.
 
 Versions from **0.1.4** can update from **Settings** or the startup update notice. The app checks for newer stable releases shortly after startup; turn this off in **Settings → Check on startup**, or check manually next to the version. Updates keep a binary backup and ask before restarting all roles; your configuration and pairing are preserved. System-wide, non-writable installations must be updated manually.
+
+**Package-manager installs never self-update.** A package that owns the installed binary places a marker file next to it (`/usr/bin/bifrost.package-managed`, named after the binary so a shared directory such as `/usr/bin` cannot make another package's file look managed). With that marker present, both the window's updater and the headless updater refuse **before** taking the install lock, before any download and before any file is staged next to the binary — update with the package manager instead. The same refusal reaches a computer that asked for an update-all: that row becomes terminal at once, so the rest of the batch still finishes. Packages add no firewall rules, need no sudo for a per-user install, and never create, change or remove `~/.config/bifrost`.
 
 **0.1.6 and newer refuse unsigned updates:** the updater verifies the checksum file's Ed25519 signature with its embedded public key before checking the download's SHA-256. For manual OpenSSL verification using a trusted copy of the public key, see [the packaged guide](packaging/README_RU.txt).
 

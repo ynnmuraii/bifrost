@@ -846,6 +846,8 @@ pub enum Key {
     DownloadingUpdate,
     UpdateNoPermission,
     UpdateError,
+    /// «Установкой управляет пакетный менеджер ({}): обновите пакетом»
+    UpdatePackageManaged,
     UpdateStopFailed,
     /// «Перезапустить»
     Restart,
@@ -1856,6 +1858,7 @@ const fn ru(key: Key) -> &'static str {
         Key::DownloadingUpdate => "Загрузка обновления…",
         Key::UpdateNoPermission => "Нет прав на запись в {}: обновите вручную",
         Key::UpdateError => "Не удалось проверить или установить обновление",
+        Key::UpdatePackageManaged => "Установкой управляет пакетный менеджер ({}): обновите пакетом",
         Key::UpdateStopFailed => "Служба или трей не завершились и не освободили IPC за 10 секунд; перезапустите Bifrost вручную",
         Key::Restart => "Перезапустить",
         Key::Stop => "Остановить",
@@ -2636,6 +2639,7 @@ const fn en(key: Key) -> &'static str {
         Key::DownloadingUpdate => "Downloading update…",
         Key::UpdateNoPermission => "No write permission in {}: update manually",
         Key::UpdateError => "Could not check for or install the update",
+        Key::UpdatePackageManaged => "This install is owned by a package manager ({}): update it with the package manager",
         Key::UpdateStopFailed => "Core or tray did not exit and release IPC within 10 seconds; restart Bifrost manually",
         Key::Restart => "Restart",
         Key::Stop => "Stop",
@@ -3592,6 +3596,7 @@ mod tests {
         Key::DownloadingUpdate,
         Key::UpdateNoPermission,
         Key::UpdateError,
+        Key::UpdatePackageManaged,
         Key::UpdateStopFailed,
         Key::Restart,
         Key::Stop,

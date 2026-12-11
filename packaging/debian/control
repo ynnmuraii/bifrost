@@ -1,0 +1,22 @@
+Package: bifrost
+Version: 0.5.2
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: Bifrost maintainers <bifrost@localhost>
+Homepage: https://github.com/ynnmuraii/bifrost
+Depends: libc6 (>= 2.35)
+Recommends: xdg-desktop-portal
+Installed-Size: 160000
+Description: share one keyboard, mouse and clipboard across a trusted LAN
+ Bifrost is a software KVM: it shares keyboard, mouse and an opt-in clipboard
+ between computers on a trusted local network, with no cloud account and no
+ relay. No screen is streamed.
+ .
+ This package installs the binary, a desktop entry and icons under /usr.
+ Settings and pairing live in the user's own ~/.config/bifrost and are never
+ created, changed or removed by this package.
+ .
+ The installed binary is owned by this package and carries a marker file next
+ to it, so Bifrost's own in-app updater refuses to replace it and the package
+ manager must be used instead.

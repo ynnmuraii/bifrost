@@ -1,0 +1,72 @@
+# Maintainer: Bifrost maintainers <bifrost@localhost>
+# Source variant: builds the workspace from the tagged source tree.
+#
+# CMake is required: the default `audio` feature builds vendored Opus through `opusic-sys`,
+# whose only build dependency is CMake (system libopus is not needed). Without audio, build
+# with `--no-default-features` and drop CMake from makedepends.
+pkgname=bifrost
+pkgver=0.5.2
+pkgrel=1
+pkgdesc="Share one keyboard, mouse and clipboard across a trusted LAN"
+arch=('x86_64')
+url="https://github.com/ynnmuraii/bifrost"
+license=('MIT')
+# Rust 1.99 or newer is the workspace MSRV.
+makedepends=('cargo' 'cmake' 'gcc' 'binutils' 'pkgconf')
+depends=('glibc>=2.35')
+optdepends=(
+    'xdg-desktop-portal: Wayland input sharing through the desktop portals'
+    'pipewire: local Source silence for shared audio'
+)
+source=("$pkgname-$pkgver.tar.gz::https://github.com/ynnmuraii/bifrost/archive/refs/tags/v$pkgver.tar.gz")
+# PLACEHOLDER — the tagged source archive does not exist until the tag is pushed, so this
+# cannot be known here and must never be guessed.
+# To obtain the real value: download
+# https://github.com/ynnmuraii/bifrost/archive/refs/tags/v<pkgver>.tar.gz and run
+# `sha256sum bifrost-<pkgver>.tar.gz` (or `makepkg -g` with the source downloaded), then put
+# that hex sum here.
+#
+# Until then the build fails loudly twice over: makepkg refuses the download because the sum
+# cannot match, and `prepare()` below refuses to build even with `--skipinteg`.
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+options=('!strip' '!lto')
+
+prepare() {
+    # A placeholder sum must never produce a package, not even when the caller bypassed
+    # makepkg's own integrity check with `--skipinteg`.
+    local sum
+    for sum in "${sha256sums[@]}"; do
+        if [ "$sum" = '0000000000000000000000000000000000000000000000000000000000000000' ]; then
+            echo 'sha256sums is still the placeholder: set it to the SHA-256 of the tagged source archive (sha256sum bifrost-<pkgver>.tar.gz, or makepkg -g)' >&2
+            return 1
+        fi
+    done
+}
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    # X11, GL, Wayland and PipeWire are loaded at runtime; no -dev headers are needed.
+    cargo build --locked --release -p bifrost
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm755 target/release/bifrost "$pkgdir/usr/bin/bifrost"
+    # The marker is what tells Bifrost's in-app updater that this executable belongs to the
+    # package. It is named after the binary, so /usr/bin cannot make another package's file
+    # look package-managed.
+    printf 'aur\n' > "$pkgdir/usr/bin/bifrost.package-managed"
+    chmod 0644 "$pkgdir/usr/bin/bifrost.package-managed"
+    install -Dm644 packaging/bifrost.desktop "$pkgdir/usr/share/applications/bifrost.desktop"
+    install -Dm644 packaging/bifrost.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/bifrost.svg"
+    for size in 16 20 24 32 40 48 64 256; do
+        install -Dm644 "apps/bifrost/assets/icon-${size}.png" \
+            "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/bifrost.png"
+    done
+    install -Dm644 packaging/README_RU.txt "$pkgdir/usr/share/doc/$pkgname/README_RU.txt"
+    install -Dm644 licenses/THIRD_PARTY_NOTICES.md "$pkgdir/usr/share/doc/$pkgname/THIRD_PARTY_NOTICES.md"
+    install -Dm644 crates/config/examples-data/config.example.toml \
+        "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

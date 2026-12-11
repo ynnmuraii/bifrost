@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bifrost
+Comment=Share your keyboard and mouse between computers
+Exec=AppRun
+Icon=bifrost
+Terminal=false
+Categories=Utility;RemoteAccess;
+StartupWMClass=bifrost
+X-AppImage-Version=0.5.2

@@ -1,0 +1,17 @@
+# The updater contract for a package-manager-owned install.
+#
+# A package that owns the installed binary places a marker file next to it; the updater then
+# refuses to replace the binary at all — before it takes the install lock, before it reaches
+# the network and before it stages a file. The refusal `detail` starts with the prefix code
+# below, so a window on another computer can localize the reason without a new IPC status.
+#
+# This file is the single source of both literals: the updater in `bifrost-gui` and the
+# update-all ordering in `bifrost-core` each assert their constants against it, so the two
+# implementations cannot drift apart.
+#
+# marker = suffix appended to the installed executable's file name, in its own directory:
+#          /usr/bin/bifrost  ->  /usr/bin/bifrost.package-managed
+#          (named after the binary so a shared directory such as /usr/bin cannot collide)
+# code   = prefix of every package-managed refusal detail
+marker=.package-managed
+code=package-managed

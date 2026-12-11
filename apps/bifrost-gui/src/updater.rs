@@ -354,8 +354,117 @@ pub fn paths(target: &Path) -> (PathBuf, PathBuf) {
 pub fn clean_old(target: &Path) {
     let _ = fs::remove_file(paths(target).1);
 }
+
+/// Suffix of the marker file a package manager installs next to the binary it owns.
+///
+/// An explicit marker, never a heuristic: an unwritable directory proves nothing (a protected
+/// folder is not a package, and a Nix store path is unwritable without being a package), and
+/// only the package knows that it owns this file. The marker is named after the binary rather
+/// than a fixed directory-wide name, because `/usr/bin` is shared with every other package.
+pub const PACKAGE_MANAGED_MARKER: &str = ".package-managed";
+/// The stable prefix code every package-managed refusal carries in its `detail`.
+///
+/// The window localizes by this code instead of by the English remainder, and a new IPC
+/// status value is never needed for it.
+pub const PACKAGE_MANAGED_CODE: &str = "package-managed";
+
+/// The two literals, as `packaging/package-managed.contract` states them.
+///
+/// The packages install the marker by that file name and the core recognizes refusals by that
+/// code; a test pins both against the file so the three can never drift apart silently.
+#[must_use]
+pub fn contract() -> (&'static str, &'static str) {
+    let mut marker = None;
+    let mut code = None;
+    for line in include_str!("../../../packaging/package-managed.contract").lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("marker=") {
+            marker = Some(value);
+        } else if let Some(value) = line.strip_prefix("code=") {
+            code = Some(value);
+        }
+    }
+    (
+        marker.expect("the contract file names the marker"),
+        code.expect("the contract file names the refusal code"),
+    )
+}
+
+/// The marker a package manager would have placed next to `target`.
+pub fn package_marker(target: &Path) -> PathBuf {
+    let mut name = target.file_name().map_or_else(
+        || std::ffi::OsString::from("bifrost"),
+        std::ffi::OsString::from,
+    );
+    name.push(PACKAGE_MANAGED_MARKER);
+    match target.parent() {
+        Some(dir) => dir.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// The refusal `detail` when `target` is owned by a package manager, or `None`.
+///
+/// The first line of the marker may name the manager (`deb`, `rpm`, `aur`, `nix`, `appimage`);
+/// it is bounded and sanitized here because a refusal `detail` travels to other computers.
+pub fn package_managed_refusal(target: &Path) -> Option<String> {
+    let marker = package_marker(target);
+    if fs::symlink_metadata(&marker).is_err() {
+        return None;
+    }
+    let mut name = String::new();
+    if let Ok(file) = fs::File::open(&marker) {
+        let _ = file.take(256).read_to_string(&mut name);
+    }
+    let manager: String = name
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    Some(if manager.is_empty() {
+        PACKAGE_MANAGED_CODE.to_owned()
+    } else {
+        format!("{PACKAGE_MANAGED_CODE}:{manager}")
+    })
+}
+
+/// The manager named by a package-managed refusal `detail`, when the prefix code is present.
+///
+/// An empty string means the code is there without a manager name; `None` means the `detail`
+/// is not a package-managed refusal at all.
+pub fn package_managed_manager(detail: &str) -> Option<&str> {
+    let rest = detail.strip_prefix(PACKAGE_MANAGED_CODE)?;
+    Some(rest.strip_prefix(':').unwrap_or("").trim())
+}
+
+/// The installed executable this process updates, resolved the way every write resolves it.
+///
+/// Canonicalized on purpose: a symlinked install (`/usr/bin/bifrost` → `/usr/lib/bifrost/bifrost`)
+/// updates and is checked next to its real file, never next to the link.
+pub fn installed_exe() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| e.to_string())
+}
+
+/// The only way either role takes the install lock.
+///
+/// A package-managed install is refused before a single file is created next to the binary:
+/// no `.update.lock`, no staged `.new`, no `.old`, and no download. Callers hold the returned
+/// lock through [`prepare`], [`replace`] and the restart hand-off.
+pub fn begin_install(target: &Path) -> Result<fs::File, String> {
+    if let Some(detail) = package_managed_refusal(target) {
+        return Err(detail);
+    }
+    install_lock(target)
+}
+
 /// One updater owns this executable from preparation through restart. OS locks release on crash.
-pub fn install_lock(target: &Path) -> Result<fs::File, String> {
+fn install_lock(target: &Path) -> Result<fs::File, String> {
     let path = PathBuf::from(format!("{}.update.lock", target.display()));
     let file = OpenOptions::new()
         .read(true)
@@ -439,6 +548,130 @@ mod tests {
         drop(second);
         fs::remove_file(format!("{}.update.lock", target.display())).unwrap();
     }
+
+    fn marker_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bifrost-package-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn contract_file_and_implementation_name_the_same_marker_and_code() {
+        let (marker, code) = contract();
+        assert_eq!(PACKAGE_MANAGED_MARKER, marker);
+        assert_eq!(PACKAGE_MANAGED_CODE, code);
+    }
+
+    #[test]
+    fn a_marker_refuses_the_install_before_the_lock_file_exists() {
+        let dir = marker_dir("refusal");
+        let target = dir.join("bifrost");
+        fs::write(&target, b"the packaged binary").unwrap();
+        assert!(
+            package_managed_refusal(&target).is_none(),
+            "no marker, no refusal"
+        );
+        fs::write(package_marker(&target), b"deb\n").unwrap();
+
+        let detail = package_managed_refusal(&target).expect("the marker refuses");
+        assert_eq!(detail, "package-managed:deb");
+        assert_eq!(package_managed_manager(&detail), Some("deb"));
+
+        let error = begin_install(&target).expect_err("a packaged binary is never replaced");
+        assert_eq!(error, detail);
+        // The whole point: the refusal happens before anything is created next to the binary.
+        assert!(!PathBuf::from(format!("{}.update.lock", target.display())).exists());
+        assert!(!paths(&target).0.exists());
+        assert!(!paths(&target).1.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"the packaged binary");
+
+        // Without the marker the same call takes the lock, so the marker alone decides.
+        fs::remove_file(package_marker(&target)).unwrap();
+        let lock = begin_install(&target).expect("an unmanaged binary updates");
+        drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_marker_without_a_usable_name_still_carries_the_code() {
+        let dir = marker_dir("bare");
+        let target = dir.join("bifrost");
+        fs::write(&target, b"binary").unwrap();
+        // A first line that is not a manager name (blank, or non-ASCII like this Cyrillic
+        // word) still refuses; only the code travels.
+        fs::write(
+            package_marker(&target),
+            "  \n\u{43d}\u{435} \u{43c}\u{435}\u{43d}\u{435}\u{434}\u{436}\u{435}\u{440}\n",
+        )
+        .unwrap();
+        // A Cyrillic or empty first line is not a manager name; the code still travels.
+        assert_eq!(
+            package_managed_refusal(&target).as_deref(),
+            Some(PACKAGE_MANAGED_CODE)
+        );
+        assert_eq!(
+            package_managed_manager(PACKAGE_MANAGED_CODE),
+            Some(""),
+            "the code alone is still a package-managed refusal"
+        );
+        assert_eq!(
+            package_managed_manager("Another updater is active"),
+            None,
+            "an unrelated refusal is never read as package-managed"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_marker_is_named_after_the_binary_not_the_directory() {
+        let dir = marker_dir("shared");
+        let target = dir.join("bifrost");
+        assert_eq!(
+            package_marker(&target),
+            dir.join("bifrost.package-managed"),
+            "a shared directory such as /usr/bin cannot make another package's binary managed"
+        );
+        assert_eq!(
+            package_managed_refusal(&dir.join("other")),
+            None,
+            "another executable in the same directory stays updatable"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_install_is_checked_next_to_its_real_file() {
+        let dir = marker_dir("symlink");
+        let real_dir = dir.join("lib");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("bifrost");
+        fs::write(&real, b"the packaged binary").unwrap();
+        let link = dir.join("bifrost");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&real, &link).unwrap();
+
+        // The package marks the real file; a directory-wide marker would have to guess.
+        fs::write(package_marker(&real), b"rpm").unwrap();
+        assert!(
+            package_managed_refusal(&link).is_none(),
+            "the link is not managed"
+        );
+        assert_eq!(
+            package_managed_refusal(&real).as_deref(),
+            Some("package-managed:rpm")
+        );
+        assert_eq!(
+            fs::canonicalize(&link).unwrap(),
+            real,
+            "every write resolves the link first, so the check must too"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn embedded_release_key_matches_packaged_spki() {
         use spki::der::DecodePem;

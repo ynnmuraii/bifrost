@@ -1,0 +1,23 @@
+#!/bin/sh
+# postrm — removes only what this package installed; never a user's settings or trust.
+#
+# ~/.config/bifrost (settings, pairing, identity) is the user's data. A package script has no
+# $HOME and must not guess one, so it is left untouched in every case below.
+#
+# The package-managed marker is a payload file, so dpkg has already removed it; nothing here
+# deletes files.
+set -e
+
+case "$1" in
+    remove | purge)
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
+        fi
+        ;;
+    upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+esac
+
+exit 0

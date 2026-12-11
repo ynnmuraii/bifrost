@@ -186,6 +186,18 @@ impl Runtime {
                 };
                 let release = release.clone();
                 let lang = bridge.view().look.language;
+                // Refuse a package-managed install before anything is created next to the
+                // binary: no lock, no staged file, no download and no progress state. The
+                // window localizes the prefix code (`ui/update.rs`); the code itself is kept.
+                if let Some(detail) = updater::installed_exe()
+                    .ok()
+                    .and_then(|exe| updater::package_managed_refusal(&exe))
+                {
+                    let view = bridge.view_mut();
+                    view.update_confirm = false;
+                    view.update = State::Error(detail);
+                    return;
+                }
                 let sender = self.sender.clone();
                 let ctx = ctx.clone();
                 self.busy = true;
@@ -196,10 +208,10 @@ impl Runtime {
                 };
                 std::thread::spawn(move || {
                     let result = (|| {
-                        let exe = std::env::current_exe()
-                            .and_then(std::fs::canonicalize)
-                            .map_err(|e| e.to_string())?;
-                        let lock = updater::install_lock(&exe)?;
+                        let exe = updater::installed_exe()?;
+                        // The only way to the lock: a package-managed install is refused here,
+                        // before `prepare` reaches the network and before `replace` stages a file.
+                        let lock = updater::begin_install(&exe)?;
                         let bytes = updater::prepare(&release, &mut |received, total| {
                             let _ = sender.send(Event::Progress(received, total));
                             ctx.request_repaint();

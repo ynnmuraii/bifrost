@@ -116,7 +116,19 @@ pub(super) fn settings(
         }
         State::Error(error) => {
             widgets::hint(ui, pal, text(lang, Key::UpdateError));
-            widgets::hint(ui, pal, error);
+            // A package-managed refusal that names its manager is shown in the window's
+            // language instead of as the raw `package-managed:deb` code. A bare code names
+            // no manager, so the generic line above is the whole message and nothing is
+            // rendered as «()»; every other failure keeps its own text.
+            match crate::updater::package_managed_manager(error) {
+                Some(manager) if !manager.is_empty() => {
+                    widgets::hint(ui, pal, &fill(lang, Key::UpdatePackageManaged, &[&manager]));
+                }
+                Some(_) => {}
+                None => {
+                    widgets::hint(ui, pal, error);
+                }
+            }
             ui.hyperlink_to(text(lang, Key::UpdateDetails), RELEASES);
         }
     }

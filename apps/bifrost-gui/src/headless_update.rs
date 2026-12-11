@@ -81,10 +81,11 @@ pub fn run(args: Vec<String>) -> ExitCode {
             })
         };
         let install = (|| {
-            let exe = std::env::current_exe()
-                .and_then(std::fs::canonicalize)
-                .map_err(|e| e.to_string())?;
-            let _lock = updater::install_lock(&exe)?;
+            let exe = updater::installed_exe()?;
+            // Refuse a package-managed install before the lock, before `check()` reaches the
+            // network and before `replace` stages a file next to the binary. The refusal
+            // `detail` keeps its prefix code so the requesting window can localize it.
+            let _lock = updater::begin_install(&exe)?;
             notify("downloading", "Checking official latest release")?;
             let release = updater::check()?;
             policy(&release, &target, protocol::app_version())?;

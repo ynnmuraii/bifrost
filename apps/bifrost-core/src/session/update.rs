@@ -122,6 +122,84 @@ pub(super) struct Updates {
     batch: Option<(String, Instant)>,
     worker: Option<(String, Option<NodeId>, std::process::Child, Instant)>,
 }
+
+/// The prefix code a package-managed refusal carries in its `detail`.
+///
+/// The literal is asserted against `packaging/package-managed.contract` (the same file the
+/// updater reads), so the producer in `bifrost-gui` and this consumer cannot drift apart. The
+/// reason travels as a prefix code in the free-form `detail` — never as a new IPC status — so
+/// the wire contract stays append-only and an older window still shows a truthful refusal.
+pub(crate) const PACKAGE_MANAGED_CODE: &str = "package-managed";
+
+/// The marker file name a package installs next to the binary it owns, read from the contract.
+fn contract() -> (String, String) {
+    let mut marker = None;
+    let mut code = None;
+    for line in include_str!("../../../../packaging/package-managed.contract").lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("marker=") {
+            marker = Some(value.to_owned());
+        } else if let Some(value) = line.strip_prefix("code=") {
+            code = Some(value.to_owned());
+        }
+    }
+    (
+        marker.expect("the contract file names the marker"),
+        code.expect("the contract file names the refusal code"),
+    )
+}
+
+/// The marker a package manager would have placed next to `exe`.
+fn package_marker(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (marker, _) = contract();
+    let mut name = exe.file_name()?.to_os_string();
+    name.push(marker);
+    Some(exe.parent()?.join(name))
+}
+
+/// The refusal `detail` of `exe` when a package manager owns it, or `None`.
+///
+/// Split from [`package_managed_refusal`] so a test can point it at a fixture executable
+/// instead of the test binary itself.
+fn package_managed_refusal_for(exe: &std::path::Path) -> Option<String> {
+    let marker = package_marker(exe)?;
+    if std::fs::symlink_metadata(&marker).is_err() {
+        return None;
+    }
+    let name = std::fs::read_to_string(&marker).unwrap_or_default();
+    let manager: String = name
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    Some(if manager.is_empty() {
+        PACKAGE_MANAGED_CODE.to_owned()
+    } else {
+        format!("{PACKAGE_MANAGED_CODE}:{manager}")
+    })
+}
+
+/// The refusal `detail` when this node's executable is owned by a package manager.
+///
+/// The check resolves the executable exactly as the updater does (canonicalized), so a
+/// symlinked install is examined next to its real file and never next to the link.
+pub(crate) fn package_managed_refusal() -> Option<String> {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::canonicalize(&exe).ok().or(Some(exe)))?;
+    package_managed_refusal_for(&exe)
+}
+
+/// Whether a `detail` a peer sent is a package-managed refusal, and which manager it names.
+fn package_managed_peer(detail: &str) -> Option<&str> {
+    let rest = detail.strip_prefix(PACKAGE_MANAGED_CODE)?;
+    Some(rest.strip_prefix(':').unwrap_or("").trim())
+}
+
 fn terminal(status: &str) -> bool {
     matches!(status, "done" | "refused" | "unreachable")
 }
@@ -208,6 +286,20 @@ impl Session {
         }
         self.updates.rows.clear();
         self.updates.notice = "Updating peers before this node".into();
+        // This node can never replace its own executable, so say so from the first second:
+        // a terminal row here is what lets the batch finish and the peers update anyway.
+        if let Some(detail) = package_managed_refusal() {
+            self.updates.rows.insert(
+                self.node_id,
+                ipc::NodeUpdate {
+                    node_id: crate::command::node_id_hex(&self.node_id),
+                    display_name: self.display_name.clone(),
+                    target_version: target.clone(),
+                    status: "refused".into(),
+                    detail,
+                },
+            );
+        }
         let online = self.manager.members().await;
         for record in self.trust.peers.iter().filter(|record| record.is_active()) {
             let peer = record.node_id;
@@ -276,6 +368,15 @@ impl Session {
                 .peers
                 .get(&peer)
                 .is_some_and(|(_, capable)| *capable);
+        // Refuse a package-owned install before the rate limit is spent and before a worker
+        // is launched: this node can never replace its own executable, so an update request
+        // for it must not consume the ten-minute budget the next real request needs.
+        if let Some(detail) = package_managed_refusal() {
+            self.updates.notice = self.remote_update_notice(peer, &request.target_version, &detail);
+            self.send_update_result(peer, &request.target_version, "refused", &detail)
+                .await;
+            return;
+        }
         let verdict = admission(
             self.updates.allow,
             self.trust.is_trusted(&peer),
@@ -347,6 +448,10 @@ impl Session {
         if !self.trust.is_trusted(&peer) {
             return;
         }
+        // A peer that cannot replace its own executable answers at once, so its row is
+        // terminal here too and the batch can finish. Say why, instead of leaving a bare
+        // «Update refused» next to a peer that did nothing wrong.
+        let manager = package_managed_peer(&result.detail).map(str::to_owned);
         if let Some(row) = self.updates.rows.get_mut(&peer) {
             if row.target_version != result.target_version || terminal(&row.status) {
                 return;
@@ -359,6 +464,23 @@ impl Session {
                 row.status = result.status;
                 row.detail = result.detail.chars().take(512).collect();
             }
+        } else {
+            return;
+        }
+        if let Some(manager) = manager {
+            let name = self
+                .trust
+                .get(&peer)
+                .map(|record| record.display_name.as_str())
+                .unwrap_or("trusted peer");
+            self.updates.notice = format!(
+                "{name} is installed by a package manager ({}) and must be updated with it",
+                if manager.is_empty() {
+                    "unknown"
+                } else {
+                    &manager
+                }
+            );
         }
     }
     pub(super) fn update_reconnected(&mut self, peer: NodeId, version: &str) {
@@ -367,6 +489,10 @@ impl Session {
         }
     }
     fn launch_update(&mut self, target: String, requester: Option<NodeId>) -> Result<(), String> {
+        // The last guard: no worker is ever spawned for a package-owned executable.
+        if let Some(detail) = package_managed_refusal() {
+            return Err(detail);
+        }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let _ = TARGET.set(exe.clone());
         let mut command = headless_command(&exe, &target, &self.paths);
@@ -722,5 +848,46 @@ mod tests {
         assert!(admission(true, true, true, false, Some(now), now, "1.2.3").is_err());
         assert!(admission(true, true, true, false, Some(now), now + RATE, "1.2.3").is_ok());
         assert!(admission(true, true, true, false, None, now, "https://evil").is_err());
+    }
+
+    #[test]
+    fn core_reads_the_same_contract_file_as_the_updater() {
+        let (marker, code) = contract();
+        assert_eq!(code, PACKAGE_MANAGED_CODE);
+        assert_eq!(
+            package_marker(std::path::Path::new("/usr/bin/bifrost")),
+            Some(std::path::PathBuf::from(format!(
+                "/usr/bin/bifrost{marker}"
+            ))),
+            "the packages install exactly this name next to the binary"
+        );
+    }
+
+    #[test]
+    fn a_package_marker_makes_the_refusal_terminal_for_everyone() {
+        let dir = std::env::temp_dir().join(format!(
+            "bifrost-core-package-{}-{}",
+            std::process::id(),
+            protocol::app_version()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("bifrost");
+        std::fs::write(&exe, b"the packaged binary").unwrap();
+
+        assert_eq!(package_managed_refusal_for(&exe), None);
+        std::fs::write(package_marker(&exe).unwrap(), b"aur\n").unwrap();
+        let detail = package_managed_refusal_for(&exe).expect("the marker refuses");
+        assert_eq!(detail, "package-managed:aur");
+        // The refusal the updater sends is recognized here without a new IPC status, and the
+        // row it produces is terminal, so a batch is never blocked by a packaged peer.
+        assert_eq!(package_managed_peer(&detail), Some("aur"));
+        assert!(terminal("refused"));
+        assert_eq!(package_managed_peer("package-managed"), Some(""));
+        assert_eq!(
+            package_managed_peer("Remote update request rate limited (10 minutes)"),
+            None
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

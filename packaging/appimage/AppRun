@@ -1,0 +1,14 @@
+#!/bin/sh
+# AppRun — the entry point inside the AppImage.
+#
+# Bundled: the Bifrost executable and its icons/desktop entry only.
+# NOT bundled, loaded at runtime with dlopen and degrading honestly when absent:
+#   libX11/libXext/libXi/libXrandr/libXtst/libXcursor (x11-dl), libEGL/libGL (glutin/glow),
+#   libwayland-client (wayland-dlopen), libxkbcommon, and optionally libpipewire-0.3.
+#   Pulse is spoken as a protocol over its Unix socket; libpulse is not linked or bundled.
+# Nothing here touches settings, pairing, trust or the firewall.
+set -eu
+
+HERE=$(dirname "$(readlink -f "$0")")
+export PATH="$HERE/usr/bin:$PATH"
+exec "$HERE/usr/bin/bifrost" "$@"

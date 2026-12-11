@@ -1,0 +1,25 @@
+#!/bin/sh
+# postinst — nothing here may touch a user's settings, trust or firewall.
+#
+# $HOME is not available to a package script and must never be guessed: settings and pairing
+# live in the user's own ~/.config/bifrost and are owned by Bifrost, not by this package.
+#
+# The package-managed marker is a payload file (see build.sh), so it exists as soon as the
+# archive is unpacked and dpkg removes it again; nothing has to create it here.
+set -e
+
+case "$1" in
+    configure)
+        # Desktop and icon caches only, and only when the tools exist. No firewall rules,
+        # no network exposure, no service enablement: Bifrost is started by its user.
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
+        fi
+        ;;
+    abort-upgrade | abort-remove | abort-deconfigure) ;;
+esac
+
+exit 0

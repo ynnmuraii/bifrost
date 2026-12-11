@@ -1,0 +1,70 @@
+# Maintainer: Bifrost maintainers <bifrost@localhost>
+# Binary variant: builds nothing, packages the published release archive.
+#
+# The archive is the same `bifrost-X.Y.Z-linux-x86_64.tar.gz` the release publishes, so the
+# checksum below must match the entry in that release's signed SHA256SUMS.txt. Verify the
+# Ed25519 signature of SHA256SUMS.txt before trusting this sum (see packaging/README_RU.txt).
+#
+# The archive is FLAT: `release.yml` stages `bifrost`, `install.sh`, `README_RU.txt`,
+# `LICENSE`, `THIRD_PARTY_NOTICES.md`, `config.example.toml`, `bifrost.desktop`,
+# `release-signing-public-key.pem` at its top level, and the icons under
+# `share/icons/hicolor/…`. Every `install` below therefore reads from those paths; the source
+# variant (`PKGBUILD.source`) reads from the repository tree and is a different layout.
+pkgname=bifrost
+pkgver=0.5.2
+pkgrel=1
+pkgdesc="Share one keyboard, mouse and clipboard across a trusted LAN"
+arch=('x86_64')
+url="https://github.com/ynnmuraii/bifrost"
+license=('MIT')
+# The release links only against glibc; X11, GL, Wayland and PipeWire are loaded at runtime
+# with dlopen and degrade honestly when absent.
+depends=('glibc>=2.35')
+optdepends=(
+    'xdg-desktop-portal: Wayland input sharing through the desktop portals'
+    'pipewire: local Source silence for shared audio'
+)
+source=("$pkgname-$pkgver-linux-x86_64.tar.gz::https://github.com/ynnmuraii/bifrost/releases/download/v$pkgver/$pkgname-$pkgver-linux-x86_64.tar.gz")
+# PLACEHOLDER — this cannot be known before the release exists, and it must never be guessed.
+# To obtain the real value: download the published archive, verify SHA256SUMS.txt's Ed25519
+# signature with packaging/release-signing-public-key.pem, then copy the archive's SHA-256 from
+# that file. `makepkg -g` prints the same sum for the downloaded source.
+#
+# Until then the build fails loudly twice over: makepkg refuses the download because the sum
+# cannot match, and `prepare()` below refuses to build even with `--skipinteg`.
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+options=('!strip')
+
+prepare() {
+    # A placeholder sum must never produce a package, not even when the caller bypassed
+    # makepkg's own integrity check with `--skipinteg`.
+    local sum
+    for sum in "${sha256sums[@]}"; do
+        if [ "$sum" = '0000000000000000000000000000000000000000000000000000000000000000' ]; then
+            echo 'sha256sums is still the placeholder: set it to the SHA-256 of the release archive as printed in the signed SHA256SUMS.txt (makepkg -g prints it for a downloaded source)' >&2
+            return 1
+        fi
+    done
+}
+
+package() {
+    cd "$srcdir"
+    install -Dm755 bifrost "$pkgdir/usr/bin/bifrost"
+    # The marker is what tells Bifrost's in-app updater that this executable belongs to the
+    # package. It is named after the binary, so /usr/bin cannot make another package's file
+    # look package-managed.
+    printf 'aur\n' > "$pkgdir/usr/bin/bifrost.package-managed"
+    chmod 0644 "$pkgdir/usr/bin/bifrost.package-managed"
+    install -Dm644 bifrost.desktop "$pkgdir/usr/share/applications/bifrost.desktop"
+    install -Dm644 share/icons/hicolor/scalable/apps/bifrost.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/bifrost.svg"
+    # The same eight sizes `packaging/install.sh` installs from the same archive paths.
+    for size in 16 20 24 32 40 48 64 256; do
+        install -Dm644 "share/icons/hicolor/${size}x${size}/apps/bifrost.png" \
+            "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/bifrost.png"
+    done
+    install -Dm644 README_RU.txt "$pkgdir/usr/share/doc/$pkgname/README_RU.txt"
+    install -Dm644 THIRD_PARTY_NOTICES.md "$pkgdir/usr/share/doc/$pkgname/THIRD_PARTY_NOTICES.md"
+    install -Dm644 config.example.toml "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
