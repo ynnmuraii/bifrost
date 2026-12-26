@@ -28,7 +28,7 @@ The app has English and Russian interfaces, light and dark themes, a system tray
 
 1. [Install Bifrost](#download--install) on both computers and open it on the same trusted LAN.
 2. Select a discovered computer and choose **Connect**. **Accept** the request on the other screen, then compare the six-digit codes and confirm on **both** computers only if they match.
-3. Arrange the screens on the map and connect their edges. Take control from the computer whose keyboard you want to use, then move across a linked edge.
+3. Arrange the screens on the map and connect their edges. Choose **Take control** on the computer whose keyboard you want to use, then move across a linked edge. The window and tray show where input goes. **Return control here** brings it back, even if the other computer disconnects.
 4. Test **Emergency release** before relying on remote input. Enable clipboard sharing if you want it; system audio remains off until you set it up separately.
 
 <details>

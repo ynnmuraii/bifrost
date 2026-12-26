@@ -269,6 +269,8 @@ pub enum Request {
     GetTopology,
     /// `ClaimOwnership`.
     Claim,
+    /// Directional home command, never a toggle.
+    ReturnInput,
     /// `AbandonOwnership`.
     Abandon,
     /// `StartPairing`.
@@ -331,6 +333,7 @@ impl Request {
             Request::GetStatus => text(lang, Key::State),
             Request::GetTopology => text(lang, Key::Layout),
             Request::Claim => text(lang, Key::TakeControl),
+            Request::ReturnInput => text(lang, Key::ReturnInput),
             Request::Abandon => text(lang, Key::GiveControlBack),
             Request::StartPairing => text(lang, Key::OpenThePairingWindow),
             Request::ClosePairingWindow => text(lang, Key::ClosePairingWindow),
@@ -2178,32 +2181,21 @@ impl ViewModel {
         }
     }
 
-    /// «Куда идёт ввод» (an NFR of `docs/03-architecture.md`) — the headline the status
-    /// screen shows first and largest, because it is the one thing the window exists for.
+    /// UI actions must not rely on the last known target once the core goes silent.
+    pub fn workspace(&self) -> Option<bifrost_desktop::workspace::Workspace<'_>> {
+        self.status
+            .as_ref()
+            .filter(|_| !self.silent)
+            .map(bifrost_desktop::workspace::Workspace)
+    }
+
+    /// The same current destination as the tray, including the receiving end of a lease.
     pub fn focus_line(&self) -> String {
         let lang = self.look.language;
-        let Some(status) = &self.status else {
-            return text(lang, Key::NoDataFromTheService).to_owned();
-        };
-        match status.focus.as_str() {
-            "" => text(lang, Key::NoDataFromTheService).to_owned(),
-            "LOCAL" => text(lang, Key::InputHere).to_owned(),
-            "PREPARING" => text(lang, Key::PreparingTheSwitch).to_owned(),
-            "REMOTE" => {
-                let peer = if status.active_peer.is_empty() {
-                    text(lang, Key::TheOtherComputer).to_owned()
-                } else {
-                    status.active_peer.clone()
-                };
-                fill_named(lang, Key::InputOnPeer, &[("peer", &peer)])
-            }
-            "BLOCKED" => text(lang, Key::InputStoppedBecauseOfAnError).to_owned(),
-            other => fill_named(
-                lang,
-                Key::InputTheServiceReportedAnUnknownStateOther,
-                &[("other", &other)],
-            ),
-        }
+        self.workspace().map_or_else(
+            || text(lang, Key::NoDataFromTheService).to_owned(),
+            |workspace| workspace.headline(lang),
+        )
     }
 
     /// The small line under [`ViewModel::focus_line`]: the one fact that does not fit the
@@ -2211,8 +2203,11 @@ impl ViewModel {
     pub fn focus_detail(&self) -> Option<String> {
         let lang = self.look.language;
         let status = self.status.as_ref()?;
-        (status.focus == "REMOTE" && !status.active_layout.is_empty())
-            .then(|| fill(lang, Key::Layout2, &[&status.active_layout]))
+        (!self.silent
+            && status.focus == "REMOTE"
+            && status.is_owner
+            && !status.active_layout.is_empty())
+        .then(|| fill(lang, Key::Layout2, &[&status.active_layout]))
     }
 
     /// Whether the link to the other computer is up.
@@ -2291,23 +2286,13 @@ impl ViewModel {
         let Some(status) = &self.status else {
             return vec![text(lang, Key::NoDataFromTheService).to_owned()];
         };
-        let this = self.self_node().map(str::to_owned);
-        let others: Vec<&protocol::ipc::MemberStatus> = status
-            .members
-            .iter()
-            .filter(|member| !self.is_this_computer(member, this.as_deref()))
-            .collect();
-        if others.is_empty() {
-            return vec![text(lang, Key::NobodyYetOpenThePairingWindow).to_owned()];
-        }
-        others
-            .into_iter()
+        let workspace = bifrost_desktop::workspace::Workspace(status);
+        let this = self.self_node();
+        let mut lines: Vec<_> = workspace
+            .peers()
+            .filter(|member| Some(member.node_id.as_str()) != this)
             .map(|member| {
-                let name = if member.display_name.is_empty() {
-                    fill(lang, Key::ComputerNamed, &[&short_id(&member.node_id)])
-                } else {
-                    member.display_name.clone()
-                };
+                let name = workspace.peer_name(member, lang);
                 let state = if member.online {
                     text(lang, Key::Online)
                 } else {
@@ -2320,26 +2305,11 @@ impl ViewModel {
                 };
                 format!("{name} — {state}, {keyboard}")
             })
-            .collect()
-    }
-
-    /// Whether one member of `Status` is this computer, as far as the window can tell.
-    ///
-    /// [`ViewModel::self_node`] answers from the *document* (a node id it can place), which is
-    /// what naming a topology endpoint needs. A list of the **other** computers needs less:
-    /// `Status.is_owner` says the owner is this node, so the owner's id is this computer's id
-    /// even before any document arrived. Without either, the question stays open and the core's
-    /// own list is shown unedited rather than guessed at.
-    fn is_this_computer(&self, member: &protocol::ipc::MemberStatus, this: Option<&str>) -> bool {
-        if let Some(this) = this {
-            return member.node_id == this;
+            .collect();
+        if lines.is_empty() {
+            lines.push(text(lang, Key::NobodyYetOpenThePairingWindow).to_owned());
         }
-        let Some(status) = &self.status else {
-            return false;
-        };
-        status.is_owner
-            && !status.owner_node_id.is_empty()
-            && member.node_id == status.owner_node_id
+        lines
     }
 
     /// The persisted images option in force, including a switch still on the wire.
@@ -2418,18 +2388,9 @@ impl ViewModel {
     /// computer while this computer is the owner; anything else shows the display name
     /// alone, because the build spec is explicit («не выдумывайте id»).
     pub fn short_id_of_self(&self) -> Option<String> {
-        let status = self.status.as_ref()?;
-        if !status.local_node_id.is_empty() {
-            return Some(short_id(&status.local_node_id));
-        }
-        // While this node is the owner, `owner_node_id` is this node's id and the claim is
-        // exact; otherwise the field names the *other* computer and showing it as this one's
-        // id would be the invented id the build spec forbids.
-        if status.is_owner && !status.owner_node_id.is_empty() {
-            Some(short_id(&status.owner_node_id))
-        } else {
-            None
-        }
+        bifrost_desktop::workspace::Workspace(self.status.as_ref()?)
+            .local_id()
+            .map(short_id)
     }
 
     /// Who owns input, as the two lines the block shows.
@@ -2615,11 +2576,8 @@ impl ViewModel {
     pub fn self_node(&self) -> Option<&str> {
         let status = self.status.as_ref()?;
         let known = |node_id: &str| self.editor.nodes.iter().any(|node| node.node_id == node_id);
-        if !status.local_node_id.is_empty() && known(&status.local_node_id) {
-            return Some(status.local_node_id.as_str());
-        }
-        if status.is_owner && known(&status.owner_node_id) {
-            return Some(status.owner_node_id.as_str());
+        if let Some(id) = bifrost_desktop::workspace::Workspace(status).local_id() {
+            return known(id).then_some(id);
         }
         if self.editor.nodes.len() == 2 {
             let owner = self
@@ -2960,6 +2918,8 @@ pub enum Action {
     Refresh,
     /// Become the owner of input.
     Claim,
+    /// End the current transfer and stay local.
+    ReturnInput,
     /// Give ownership up and stay a follower.
     Abandon,
     /// Open the pairing window for `window_s` seconds.
@@ -3196,6 +3156,12 @@ impl Action {
                 }),
             ),
             Action::Claim => (Request::Claim, Msg::ClaimOwnership(ipc::ClaimOwnership {})),
+            Action::ReturnInput => (
+                Request::ReturnInput,
+                Msg::SwitchTo(ipc::SwitchTo {
+                    peer: String::new(),
+                }),
+            ),
             Action::Abandon => (
                 Request::Abandon,
                 Msg::AbandonOwnership(ipc::AbandonOwnership {}),
@@ -4567,7 +4533,7 @@ fn code_label(lang: Lang, code: &str) -> String {
 /// The sentence a successful request is reported with.
 fn success_text(lang: Lang, request: Request) -> String {
     match request {
-        Request::Claim => text(lang, Key::ControlRequestAccepted).to_owned(),
+        Request::Claim | Request::ReturnInput => text(lang, Key::ControlRequestAccepted).to_owned(),
         Request::Abandon => text(lang, Key::ControlWasGivenBack).to_owned(),
         Request::PairWith => text(lang, Key::Connecting).to_owned(),
         Request::PairingAnswer => text(lang, Key::TheAnswerWasSent).to_owned(),

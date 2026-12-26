@@ -187,7 +187,7 @@ struct MapCacheEntry {
     editor: super::LayoutEditor,
     language: ui_text::Lang,
     own_node: Option<String>,
-    target: Option<usize>,
+    route: (Option<usize>, Option<usize>),
     status_present: bool,
     backend: String,
     guard: String,
@@ -199,7 +199,7 @@ struct MapCacheEntry {
 impl MapCache {
     pub fn get(&mut self, vm: &ViewModel) -> &MapModel {
         let own_node = vm.self_node();
-        let target = vm.route_target();
+        let route = vm.route();
         let backend = vm
             .status
             .as_ref()
@@ -218,7 +218,7 @@ impl MapCache {
             entry.editor != vm.editor
                 || entry.language != vm.look.language
                 || entry.own_node.as_deref() != own_node
-                || entry.target != target
+                || entry.route != route
                 || entry.status_present != vm.status.is_some()
                 || entry.backend != backend
                 || entry.guard != guard
@@ -229,7 +229,7 @@ impl MapCache {
                 editor: vm.editor.clone(),
                 language: vm.look.language,
                 own_node: own_node.map(str::to_owned),
-                target,
+                route,
                 status_present: vm.status.is_some(),
                 backend: backend.to_owned(),
                 guard: guard.to_owned(),
@@ -1385,27 +1385,31 @@ impl ViewModel {
         links
     }
 
-    /// The member the input goes to now, as an index: this computer when it is local.
-    fn route_target(&self) -> Option<usize> {
-        if !self.connection.is_connected() {
-            return None;
-        }
-        let status = self.status.as_ref()?;
+    /// Source and destination of a committed route. A third node cannot infer the target
+    /// just from knowing who owns input.
+    fn route(&self) -> (Option<usize>, Option<usize>) {
+        use bifrost_desktop::workspace::Input;
+        let Some(workspace) = self.workspace().filter(|_| self.connection.is_connected()) else {
+            return (None, None);
+        };
+        let status = workspace.0;
         let this = self.self_node().and_then(|id| self.index_of(id));
-        match status.focus.as_str() {
-            "" => None,
-            "REMOTE" | "PREPARING" => {
-                if !status.active_peer_node_id.is_empty() {
-                    return self.index_of(&status.active_peer_node_id);
-                }
-                // An older core only sends a name. Never guess between duplicate names.
-                let mut matches = self.editor.nodes.iter().enumerate().filter(|(_, node)| {
-                    !status.active_peer.is_empty() && node.display_name == status.active_peer
-                });
-                let (index, _) = matches.next()?;
-                matches.next().is_none().then_some(index)
+        let peer = || {
+            if !status.active_peer_node_id.is_empty() {
+                return self.index_of(&status.active_peer_node_id);
             }
-            _ => this,
+            // An older core only sends a name. Never guess between duplicate names.
+            let mut matches = self.editor.nodes.iter().enumerate().filter(|(_, node)| {
+                !status.active_peer.is_empty() && node.display_name == status.active_peer
+            });
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        };
+        match workspace.input() {
+            Input::Here => (this, this),
+            Input::Sending => (this, peer()),
+            Input::Receiving => (peer(), this),
+            _ => (None, None),
         }
     }
 
@@ -1455,7 +1459,7 @@ impl ViewModel {
             return MapModel::default();
         }
         let this = self.self_node().and_then(|id| self.index_of(id));
-        let target = self.route_target();
+        let (source, target) = self.route();
         let backend = self.backend_label();
         let mut number = 0usize;
         let mut nodes = Vec::with_capacity(editor.nodes.len());
@@ -1675,10 +1679,8 @@ impl ViewModel {
             let (a_node, b_node) = (&editor.nodes[a], &editor.nodes[b]);
             let offline = !a_node.online || !b_node.online;
             let active = !offline
-                && target != this
-                && this.is_some()
-                && ((this == Some(a) && target == Some(b))
-                    || (this == Some(b) && target == Some(a)));
+                && ((source == Some(a) && target == Some(b))
+                    || (source == Some(b) && target == Some(a)));
             let state = if missing || documented.is_some_and(|d| !d.active) && !dirty {
                 LinkState::Inactive
             } else if offline {
@@ -1688,7 +1690,7 @@ impl ViewModel {
             } else {
                 LinkState::Idle
             };
-            let forward = this == Some(a);
+            let forward = source == Some(a);
             let pa = config::BridgeEndpointConfig {
                 node_id: a_node.node_id.clone(),
                 display_id: doc.from.display.clone(),
@@ -1795,17 +1797,13 @@ impl ViewModel {
         let Some(status) = &self.status else {
             return Vec::new();
         };
-        let this = self.self_node().map(str::to_owned);
-        status
-            .members
-            .iter()
-            .filter(|m| !self.is_this_computer(m, this.as_deref()))
+        let this = self.self_node();
+        let workspace = bifrost_desktop::workspace::Workspace(status);
+        workspace
+            .peers()
+            .filter(|m| Some(m.node_id.as_str()) != this)
             .map(|m| {
-                let name = if m.display_name.is_empty() {
-                    fill(lang, Key::ComputerNamed, &[&short_id(&m.node_id)])
-                } else {
-                    m.display_name.clone()
-                };
+                let name = workspace.peer_name(m, lang).into_owned();
                 let id = short_id(&m.node_id).to_uppercase();
                 let meta = if id.chars().count() == 8 {
                     let (l, r) = id.split_at(4);

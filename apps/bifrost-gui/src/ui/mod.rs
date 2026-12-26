@@ -52,7 +52,7 @@ use crate::map::Pt;
 use crate::view_model::{Action, Modal, ViewModel};
 use theme::{fam, font};
 use ui_text::{text, Key};
-use widgets::{Dot, Icon, Kind, Run};
+use widgets::{Dot, Icon, Kind};
 
 /// The top bar's height.
 const TOP_H: f32 = 60.0;
@@ -305,13 +305,13 @@ pub fn draw(ui: &mut egui::Ui, vm: &ViewModel, st: &mut UiState, env: Env) -> Ou
     out
 }
 
-/// The top bar: brand, service and theme.
+/// Lead with the actual input destination. Service details belong in diagnostics.
 fn topbar(
     ui: &mut egui::Ui,
     pal: &Palette,
     vm: &ViewModel,
     rect: Rect,
-    _narrow: bool,
+    narrow: bool,
     actions: &mut Vec<Action>,
 ) {
     let lang = vm.look.language;
@@ -357,32 +357,29 @@ fn topbar(
     bar.add_space(-6.0);
 
     let connected = vm.connection.is_connected() && !vm.silent;
-    let address = vm.config.listen_address.as_str();
-    let (dot, state) = if vm.silent {
-        (Dot::Off, text(lang, Key::TheServiceIsNotAnswering))
-    } else if vm.connection.is_connected() {
-        (Dot::Ok, text(lang, Key::TheServiceIsRunning))
+    let workspace = vm.workspace().filter(|_| connected);
+    let status = if connected {
+        vm.focus_line()
     } else {
-        (Dot::Off, text(lang, Key::TheServiceIsNotRunning))
+        vm.connection_label().to_owned()
     };
-    let mut runs = vec![Run::plain(state, pal.ink2)];
-    if connected && !address.is_empty() {
-        runs.push(Run::plain(" · ", pal.ink2));
-        runs.push(Run::strong(address, pal.ink));
-    }
-    widgets::pill(bar, pal, Some(dot), &runs);
-    if vm.incoming_pair_request.is_some() {
-        widgets::pill(
-            bar,
-            pal,
-            None,
-            &[Run::strong(
-                text(lang, Key::PairingRequestIncoming),
-                pal.accent,
-            )],
-        );
-    }
-
+    let (dot_rect, _) = bar.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+    widgets::paint_dot(
+        &painter,
+        pal,
+        dot_rect.center(),
+        if workspace.is_some_and(|w| {
+            !matches!(
+                w.input(),
+                bifrost_desktop::workspace::Input::Blocked
+                    | bifrost_desktop::workspace::Input::Unknown
+            )
+        }) {
+            Dot::Ok
+        } else {
+            Dot::Off
+        },
+    );
     bar.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(12.0 - 6.0);
@@ -413,12 +410,70 @@ fn topbar(
             18.0,
             if hover { pal.bg } else { pal.ink },
         );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         if response.on_hover_text(label).clicked() {
             let mut look = vm.look.clone();
             look.theme = look.theme.toggled();
             actions.push(Action::SetLook(look));
         }
         ui.add_space(6.0);
+        if let Some(workspace) = workspace {
+            use crate::view_model::Request;
+            let command = if workspace.can_return() {
+                Some((Key::ReturnInput, Action::ReturnInput, Request::ReturnInput))
+            } else if workspace.can_claim() {
+                Some((Key::ClaimInput, Action::Claim, Request::Claim))
+            } else {
+                None
+            };
+            if let Some((key, action, request)) = command {
+                let enabled = !vm.inflight.iter().any(|pending| pending.request == request);
+                if widgets::small_button(ui, pal, text(lang, key), enabled).clicked() && enabled {
+                    actions.push(action);
+                }
+            }
+            if vm.incoming_pair_request.is_some() {
+                widgets::text(
+                    ui,
+                    text(lang, Key::PairingRequestIncoming),
+                    13.0,
+                    fam::sans_semibold(),
+                    pal.accent_ink,
+                );
+            } else if !narrow {
+                if let Some(quality) = workspace.link_quality() {
+                    let response =
+                        widgets::text(ui, text(lang, quality), 13.0, fam::sans(), pal.ink2);
+                    response.on_hover_ui(|ui| {
+                        if let Some(delay) = vm.delay_line() {
+                            ui.label(delay);
+                        }
+                    });
+                }
+            }
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(status)
+                        .font(font(16.0, fam::sans_semibold()))
+                        .color(pal.ink),
+                )
+                .truncate(),
+            );
+            if ui.available_width() > 152.0 {
+                if let Some(detail) = vm.focus_detail() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(detail)
+                                .font(font(12.0, fam::mono()))
+                                .color(pal.ink2),
+                        )
+                        .truncate(),
+                    );
+                }
+            }
+        });
     });
 }
 

@@ -509,48 +509,6 @@ pub fn paint_dot(painter: &egui::Painter, pal: &Palette, c: Pos2, dot: Dot) {
     }
 }
 
-/// `.pill`: 30 px high, mono 11, optional dot, runs of text.
-pub fn pill(ui: &mut Ui, pal: &Palette, dot: Option<Dot>, runs: &[Run<'_>]) -> Response {
-    let galley = mono_runs(ui, runs, 11.0, f32::INFINITY);
-    let dot_w = if dot.is_some() { 7.0 + 8.0 } else { 0.0 };
-    let size = Vec2::new(galley.size().x + dot_w + 24.0, 30.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), galley.text())
-    });
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect(
-            rect,
-            CornerRadius999::of(30.0),
-            pal.bg2,
-            pal.hairline(),
-            StrokeKind::Inside,
-        );
-        let mut x = rect.min.x + 12.0;
-        if let Some(dot) = dot {
-            paint_dot(painter, pal, Pos2::new(x + 3.5, rect.center().y), dot);
-            x += dot_w;
-        }
-        painter.add(egui::epaint::TextShape::new(
-            Pos2::new(x, rect.center().y - galley.size().y / 2.0),
-            galley,
-            Color32::PLACEHOLDER,
-        ));
-    }
-    response
-}
-
-/// A `999px` radius as egui's `CornerRadius`.
-pub struct CornerRadius999;
-
-impl CornerRadius999 {
-    /// The radius of a pill `height` tall.
-    pub fn of(height: f32) -> egui::CornerRadius {
-        egui::CornerRadius::same((height / 2.0) as u8)
-    }
-}
-
 /// `.keys`: a chord of `kbd` caps joined by plus signs.
 pub fn chord(ui: &mut Ui, pal: &Palette, chord: &str) {
     ui.horizontal_wrapped(|ui| {

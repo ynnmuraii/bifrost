@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+protocol = { path = "../../crates/protocol" }
+ui-text = { path = "../../crates/ui-text" }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

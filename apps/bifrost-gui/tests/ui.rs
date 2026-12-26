@@ -441,7 +441,7 @@ fn the_main_screen_shows_the_top_bar_the_map_the_dock_and_the_rail() {
         &frame,
         &[
             "BIFROST",
-            "Служба работает",
+            "Ввод здесь",
             "192.168.1.24",
             "этот компьютер",
             "01 — КАРТА МОНИТОРОВ",
@@ -475,6 +475,37 @@ fn the_main_screen_shows_the_top_bar_the_map_the_dock_and_the_rail() {
             !frame.texts.iter().any(|(text, _)| text == removed),
             "{removed} must not be drawn"
         );
+    }
+}
+
+#[test]
+fn the_header_names_the_real_target_and_returns_explicitly_even_when_the_link_fails() {
+    use ui_text::{text, Key, Lang};
+    for lang in [Lang::Ru, Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        let mut s = status_with("REMOTE");
+        s.transition_disabled_reason = "Peer gone".into();
+        s.rtt_p95_us = 4_000;
+        vm.apply(event(Msg::Status(s)));
+        let mut harness = Harness::new();
+        let frame = harness.settle(&vm, false);
+        let top = |needle: &str| {
+            frame
+                .visible_texts
+                .iter()
+                .any(|(label, rect)| rect.top() < 60.0 && label.contains(needle))
+        };
+        assert!(top(&vm.focus_line()));
+        assert!(!top(&vm.config.listen_address));
+        assert!(top(text(lang, Key::FastConnection)));
+        let at = text_position(&mut harness, &vm, text(lang, Key::ReturnInput));
+        let click = harness.frame(&vm, false, SIZE, click_at(at));
+        assert!(click.output.actions.iter().any(|a| matches!(a.wire(),
+            Some((_, Msg::SwitchTo(command))) if command.peer.is_empty())));
+        vm.apply(event(Msg::Status(status_with("LOCAL"))));
+        let frame = harness.frame(&vm, false, SIZE, click_at(at));
+        assert!(!frame.output.actions.contains(&Action::ReturnInput));
     }
 }
 

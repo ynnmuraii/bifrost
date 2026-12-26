@@ -241,6 +241,7 @@ fn main() -> std::process::ExitCode {
     if args.iter().any(|arg| arg == "--placement") {
         return placement_shots(&dir, option("--prefix").as_deref().unwrap_or("placement"));
     }
+    let filter = option("--shot-filter");
     let real = args.iter().any(|arg| arg == "--live" || arg == "--root");
     let prefix =
         option("--prefix").unwrap_or_else(|| if real { "real" } else { "polish" }.to_owned());
@@ -380,7 +381,14 @@ fn main() -> std::process::ExitCode {
             // «ASCII-изолиния» flowing — and the rest as they are when nothing moves.
             let live = name.ends_with(&format!("main-{tag}"));
             for size in SIZES {
-                let file = dir.join(format!("{name}-{}x{}.png", size[0], size[1]));
+                let filename = format!("{name}-{}x{}.png", size[0], size[1]);
+                if filter
+                    .as_ref()
+                    .is_some_and(|needle| !filename.contains(needle))
+                {
+                    continue;
+                }
+                let file = dir.join(filename);
                 match shoot(state.clone(), &file, size, live) {
                     Ok(()) => {
                         println!("{}", file.display());

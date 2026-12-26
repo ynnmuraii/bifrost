@@ -1229,6 +1229,12 @@ fn diag_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
             fam::sans(),
             pal.ink,
         );
+        if let Some(quality) = vm
+            .workspace()
+            .and_then(|workspace| workspace.link_quality())
+        {
+            widgets::text(ui, text(lang, quality), 13.0, fam::sans_semibold(), pal.ink);
+        }
         if let Some(delay) = delay {
             widgets::text(ui, &delay, 13.0, fam::sans(), pal.ink);
         }

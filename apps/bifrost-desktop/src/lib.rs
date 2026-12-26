@@ -2,6 +2,7 @@
 pub mod assets;
 mod instance;
 mod process;
+pub mod workspace;
 pub use instance::{
     acquire, signal_existing_gui, spawn_role, start_tray, start_tray_from, stop_tray,
     stop_tray_and_wait, tray_is_ready, tray_is_running, InstanceGuard, InstanceOutcome, Role,

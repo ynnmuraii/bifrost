@@ -6,10 +6,12 @@ Each release is described in English and Russian. / Каждый выпуск о
 
 ### English
 
+- The window and tray distinguish controlling a remote computer from receiving input. Pick any available computer in the tray, return here, or turn off clipboard sharing. Connection quality is shown alongside the measured delay.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
 
+- Окно и трей различают управление другим компьютером и приём ввода. В трее можно выбрать любой доступный компьютер, вернуть управление или отключить буфер. Рядом с измеренной задержкой появилась оценка качества связи.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

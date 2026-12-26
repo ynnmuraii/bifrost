@@ -677,6 +677,8 @@ name = "bifrost-desktop"
 version = "0.6.0"
 dependencies = [
  "libc",
+ "protocol",
+ "ui-text",
  "windows-sys 0.61.2",
 ]
 

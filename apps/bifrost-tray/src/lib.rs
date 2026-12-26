@@ -1,6 +1,5 @@
 //! Lightweight desktop tray. It observes an existing core; it never starts one.
 mod audio;
-mod geometry;
 mod menu;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -9,11 +8,12 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
+use bifrost_desktop::workspace::Workspace;
 use menu::Action;
 use protocol::ipc::{self as wire, gui_frame::Msg};
 use std::{ffi::OsString, process::ExitCode, time::Duration};
 use tokio::sync::{mpsc, watch};
-use ui_text::{fill, text, Key, Lang};
+use ui_text::Lang;
 
 /// The language the window stored, or the system's own when the file says nothing.
 fn language_of(file: Option<&std::path::Path>) -> Lang {
@@ -27,7 +27,6 @@ struct State {
     status: Option<wire::Status>,
     topology: Option<wire::TopologyDoc>,
     audio: audio::Audio,
-    local_name: String,
     /// The window's own `gui.toml`, read every time the menu is built.
     look_file: Option<std::path::PathBuf>,
 }
@@ -37,15 +36,6 @@ impl State {
         // window shows up here without restarting the tray.
         let lang = language_of(self.look_file.as_deref());
         let mut items = menu::items(self.status.as_ref(), self.topology.as_ref(), lang);
-        if !self.local_name.is_empty() {
-            for item in &mut items {
-                if matches!(item.action, Some(Action::Switch(_)))
-                    && item.label == text(lang, Key::SendInputToThisComputer)
-                {
-                    item.label = fill(lang, Key::SendInputTo, &[&self.local_name]);
-                }
-            }
-        }
         let audio_items = self.audio.items(lang);
         let end = items.len().saturating_sub(2);
         items.splice(end..end, audio_items);
@@ -56,7 +46,12 @@ impl State {
 impl State {
     fn tooltip(&self) -> String {
         let lang = language_of(self.look_file.as_deref());
-        self.audio.labels(lang).join("\n")
+        let mut tooltip = menu::headline(self.status.as_ref(), lang);
+        for line in self.audio.labels(lang) {
+            tooltip.push('\n');
+            tooltip.push_str(&line);
+        }
+        tooltip
     }
 }
 
@@ -73,12 +68,6 @@ pub fn run_tray(args: Vec<String>) -> ExitCode {
     #[cfg(any(windows, target_os = "linux"))]
     {
         let paths = paths(&args);
-        let local_name = paths
-            .as_ref()
-            .ok()
-            .and_then(|paths| config::Config::load(paths.config_file()).ok())
-            .map(|config| config.node.display_name)
-            .unwrap_or_default();
         // The window's own file, remembered so the menu can follow its language.
         let look_file = paths
             .as_ref()
@@ -99,7 +88,6 @@ pub fn run_tray(args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
         let (state_tx, state) = watch::channel(State {
-            local_name,
             look_file,
             ..Default::default()
         });
@@ -217,11 +205,16 @@ async fn worker(
                     action = commands.recv() => {
                         let msg = match action {
                             Some(Action::Stop) => Some(Msg::Shutdown(wire::Shutdown {})),
-                            Some(Action::Switch(peer)) => {
-                                // Recheck against live state, not a menu opened before a state change.
-                                let allowed = state.borrow().items().iter().any(|item| item.action == Some(Action::Switch(peer.clone())));
-                                allowed.then_some(Msg::SwitchTo(wire::SwitchTo { peer }))
-                            }
+                            // Recheck the latest snapshot without rebuilding a menu or reading gui.toml.
+                            Some(Action::Switch(peer)) => state.borrow().status.as_ref()
+                                .filter(|s| Workspace(s).can_switch(&peer))
+                                .map(|_| Msg::SwitchTo(wire::SwitchTo { peer })),
+                            Some(Action::Claim) => state.borrow().status.as_ref()
+                                .filter(|s| Workspace(s).can_claim())
+                                .map(|_| Msg::ClaimOwnership(wire::ClaimOwnership {})),
+                            Some(Action::DisableClipboard) => state.borrow().status.as_ref()
+                                .filter(|s| s.clipboard_enabled)
+                                .map(|_| Msg::SetClipboard(wire::SetClipboard { enabled: false })),
                             Some(Action::GameGuardToggle) => state.borrow().status.as_ref().map(|status| Msg::SetGameGuard(wire::SetGameGuard {
                                 mode: if status.game_guard_mode == "always" { "auto" } else { "always" }.to_owned(),
                                 block_apps: status.game_guard_block_apps.clone(),

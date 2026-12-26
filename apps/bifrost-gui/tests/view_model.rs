@@ -751,7 +751,7 @@ fn a_status_fills_the_screen_and_the_focus_says_where_input_goes() {
 
     // The whole point of the screen: the same window, one frame later, says something else.
     vm.apply(event(Msg::Status(status_with("REMOTE"))));
-    assert_eq!(vm.focus_line(), "Ввод на linux-box");
+    assert_eq!(vm.focus_line(), "Управляете: linux-box");
     assert_eq!(vm.focus_detail().as_deref(), Some("раскладка ru"));
     assert_eq!(vm.delay_line(), None);
 
