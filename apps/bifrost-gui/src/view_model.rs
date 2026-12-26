@@ -241,6 +241,7 @@ pub enum Request {
     GetStatus,
     /// `GetTopology`.
     GetTopology,
+    RenameComputer,
     /// `ClaimOwnership`.
     Claim,
     /// Directional home command, never a toggle.
@@ -306,6 +307,7 @@ impl Request {
             Request::Audio(_) => text(lang, Key::AudioSettings),
             Request::GetStatus => text(lang, Key::State),
             Request::GetTopology => text(lang, Key::Layout),
+            Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Claim => text(lang, Key::TakeControl),
             Request::ReturnInput => text(lang, Key::ReturnInput),
             Request::Abandon => text(lang, Key::GiveControlBack),
@@ -749,6 +751,8 @@ impl Pairing {
 /// The settings screen's state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Settings {
+    /// Keep a failed rename editable without changing the displayed, committed name.
+    pub rename_draft: Option<String>,
     /// What a clipboard toggle asked for, until `Status` shows it or the core refuses.
     pub clipboard_pending: Option<bool>,
     /// What the images toggle asked for, until `Status` shows it or the core refuses.
@@ -1174,6 +1178,7 @@ impl ViewModel {
                     Request::PairWith | Request::PairingAnswer => Duration::from_secs(122),
                     // An addressed send waits for the core's 30-second apply verdict.
                     Request::SendClipboardHistory => Duration::from_secs(32),
+                    Request::RenameComputer => config::lock::ACQUIRE_TIMEOUT + REQUEST_TIMEOUT,
                     _ => REQUEST_TIMEOUT,
                 },
             clipboard_target: None,
@@ -1196,11 +1201,13 @@ impl ViewModel {
     /// Online remote members are the core's trusted membership roster, not discovery results.
     pub fn clipboard_targets(&self) -> impl Iterator<Item = &ipc::MemberStatus> {
         self.status.iter().flat_map(|status| {
-            status.members.iter().filter(move |member| {
-                !status.local_node_id.is_empty()
-                    && member.online
-                    && member.node_id != status.local_node_id
-            })
+            bifrost_desktop::workspace::Workspace(status)
+                .peers()
+                .filter(move |member| {
+                    !status.local_node_id.is_empty()
+                        && member.online
+                        && member.clipboard_enabled != Some(false)
+                })
         })
     }
 
@@ -2041,6 +2048,11 @@ impl ViewModel {
                     Some(Outcome::done(text(lang, Key::TheServiceIsStopping)));
             }
             match request {
+                Request::RenameComputer => {
+                    if let Some(name) = self.settings.rename_draft.take() {
+                        self.config.display_name = name;
+                    }
+                }
                 Request::ExportDiagnostics => {
                     self.settings.export = Some(Outcome::done(line.clone()));
                 }
@@ -2659,6 +2671,8 @@ impl ViewModel {
                 self.appearance_open = !self.appearance_open;
                 self.modal = None;
             }
+            Action::EditName(draft) => self.settings.rename_draft.clone_from(draft),
+            Action::RenameComputer(name) => self.settings.rename_draft = Some(name.clone()),
             Action::ToggleDock => self.pairing.expanded = !self.pairing.expanded,
             // «Открыть окно сопряжения»: the window of the rail closes and the dock, which
             // shows the address and the code, is brought out if it was folded.
@@ -2897,6 +2911,10 @@ pub enum Action {
     RegisterUpdateCoordinator(u32),
     /// Ask the core for its state and the document again.
     Refresh,
+    /// Begin, revise or dismiss the inline name editor.
+    EditName(Option<String>),
+    /// Change this node's public label, not its identity.
+    RenameComputer(String),
     /// Become the owner of input.
     Claim,
     /// End the current transfer and stay local.
@@ -3134,6 +3152,12 @@ impl Action {
                     target_version: String::new(),
                     status: "coordinator".into(),
                     detail: pid.to_string(),
+                }),
+            ),
+            Action::RenameComputer(name) => (
+                Request::RenameComputer,
+                Msg::RenameComputer(ipc::RenameComputer {
+                    display_name: name.clone(),
                 }),
             ),
             Action::Claim => (Request::Claim, Msg::ClaimOwnership(ipc::ClaimOwnership {})),
@@ -4431,6 +4455,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::PairingResult(_) => "PairingResult",
         Msg::UpdateTopology(_) => "UpdateTopology",
         Msg::SetClipboard(_) => "SetClipboard",
+        Msg::RenameComputer(_) => "RenameComputer",
         Msg::SetClipboardImages(_) => "SetClipboardImages",
         Msg::SetPortalClipboardText(_) => "SetPortalClipboardText",
         Msg::SetClipboardPolicy(_) => "SetClipboardPolicy",
@@ -4506,6 +4531,9 @@ fn code_label(lang: Lang, code: &str) -> String {
         "SWITCH_REFUSED" => text(lang, Key::TheSwitchDidNotWork).to_owned(),
         "PORTAL_STORE" => text(lang, Key::ThePortalsDidNotAnswer).to_owned(),
         "AGENT_LOST" => text(lang, Key::TheInputAgentIsGone).to_owned(),
+        "INVALID_DISPLAY_NAME" => text(lang, Key::InvalidComputerName).to_owned(),
+        "RENAME_WRITE" => text(lang, Key::RenameNotSaved).to_owned(),
+        "RENAME_BUSY" => text(lang, Key::RenameBusy).to_owned(),
         "BAD_REQUEST" => text(lang, Key::TheCoreDidNotUnderstandTheRequest).to_owned(),
         other => fill_named(lang, Key::CodeOther, &[("other", &other)]),
     }
@@ -4525,6 +4553,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::SetRemoteUpdate => text(lang, Key::AllowRemoteUpdates).to_owned(),
         Request::RegisterUpdateCoordinator => text(lang, Key::TheCoreAnswered).to_owned(),
         Request::SetClipboard => text(lang, Key::TheClipboardWasSwitched).to_owned(),
+        Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::SetClipboardImages => text(lang, Key::Images).to_owned(),
         Request::SetPortalClipboardText => text(lang, Key::PortalClipboardText).to_owned(),
         Request::GetClipboardHistory => text(lang, Key::TheClipboardHistoryIsRefreshed).to_owned(),

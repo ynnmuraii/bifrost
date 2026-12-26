@@ -246,8 +246,42 @@ pub fn draw(
     }
     // Node captions must cover both the field and the bridge glyphs.
     let mut hovered: Option<(usize, usize)> = None;
+    let local = vm.self_node();
     for (i, node) in model.nodes.iter().enumerate() {
         let caption_clip = clipped_caption_rect(model, &shown, i, s, rect);
+        if local == Some(node.node_id.as_str())
+            && vm.connection.is_connected()
+            && !vm.silent
+            && vm.modal.is_none()
+            && !vm.appearance_open
+            && caption_clip.is_positive()
+        {
+            let name_rect = Rect::from_min_size(
+                caption_clip.min + Vec2::new(0.0, 7.0 * s.clamp(0.8, 1.0)),
+                Vec2::new(caption_clip.width(), 23.0),
+            )
+            .intersect(caption_clip);
+            let name = ui
+                .interact(name_rect, ui.id().with("map-local-name"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::Text)
+                .on_hover_text(text(lang, Key::RenameComputerHint));
+            name.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    text(lang, Key::RenameComputer),
+                )
+            });
+            if name.double_clicked()
+                || (name.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+            {
+                if let Some(mon) = node.mons.first() {
+                    st.selected_bridge = None;
+                    st.selected_display = Some((node.node_id.clone(), mon.display_id.clone()));
+                    actions.push(Action::EditName(Some(node.name.clone())));
+                }
+            }
+        }
         node_ui(
             ui,
             &painter,

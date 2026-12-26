@@ -1128,7 +1128,7 @@ fn later_metadata_stays_behind_a_fence_with_a_long_ordered_input_prefix() {
 async fn audio_reenable_is_committed_after_write_before_reserved_stop() {
     let queue = queue(4);
     let caps = vec![wire::Capability::AudioControlV1 as i32];
-    queue.set_remote_audio(&caps);
+    queue.set_remote_capabilities(&caps);
     queue.push(Outbound::CapabilitiesChanged(caps)).unwrap();
     let stop = || {
         Outbound::AudioControl(wire::AudioControl {
@@ -1184,7 +1184,7 @@ async fn audio_reenable_is_committed_after_write_before_reserved_stop() {
 async fn failed_capability_announcement_does_not_reenable_audio() {
     let queue = queue(4);
     let caps = vec![wire::Capability::AudioControlV1 as i32];
-    queue.set_remote_audio(&caps);
+    queue.set_remote_capabilities(&caps);
     queue.push(Outbound::CapabilitiesChanged(caps)).unwrap();
     let mut writer = ScriptedWriter::new(4096);
     writer.zero = true;

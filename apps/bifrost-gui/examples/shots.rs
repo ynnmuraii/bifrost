@@ -339,6 +339,9 @@ fn main() -> std::process::ExitCode {
             }
         } else {
             states.push((format!("{prefix}-main-{tag}"), mockup(theme, None, lang)));
+            let mut rename = mockup(theme, None, lang);
+            rename.local(&Action::EditName(Some("WORKSTATION".into())));
+            states.push((format!("{prefix}-rename-{tag}"), rename));
             states.push((
                 format!("{prefix}-inspector-{tag}"),
                 mockup(theme, None, lang),
@@ -401,9 +404,9 @@ fn main() -> std::process::ExitCode {
                     continue;
                 }
                 let file = dir.join(filename);
-                let selection = name
-                    .ends_with(&format!("inspector-{tag}"))
-                    .then(|| MapShotSelection::Display(WORKSTATION.to_owned(), "DISPLAY1".into()));
+                let selection = (name.ends_with(&format!("inspector-{tag}"))
+                    || state.settings.rename_draft.is_some())
+                .then(|| MapShotSelection::Display(WORKSTATION.to_owned(), "DISPLAY1".into()));
                 match shoot_frame(
                     state.clone(),
                     &file,
@@ -1788,6 +1791,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         app_version: String::new(),
         remote_update: false,
         pairing_maybe_removed: false,
+        clipboard_enabled: Some(name != "LAPTOP"),
         node_id: id.to_owned(),
         display_name: name.to_owned(),
         online,
@@ -2003,6 +2007,7 @@ fn with_vertical_peer(view: &ViewModel) -> Option<ViewModel> {
             app_version: String::new(),
             remote_update: false,
             pairing_maybe_removed: false,
+            clipboard_enabled: None,
             node_id: peer,
             display_name: "LAPTOP".to_owned(),
             online: true,

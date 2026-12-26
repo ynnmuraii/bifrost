@@ -984,6 +984,37 @@ fn peer_versions_are_sanitized_without_refusing_handshake_metadata() {
 }
 
 #[test]
+fn workspace_info_is_bounded_and_never_lease_scoped() {
+    use transport::convert::{inbound_from_envelope, Inbound};
+    use wire::envelope::Payload;
+    let snapshot = |label: &str| wire::WorkspaceInfo {
+        display_name: label.into(),
+        clipboard_enabled: Some(false),
+    };
+    let mut envelope = wire::Envelope::default();
+    for invalid in [
+        "",
+        " ",
+        "name\nother",
+        "name\u{202e}other",
+        "\u{feff}",
+        "a  b",
+        &"я".repeat(33),
+    ] {
+        envelope.payload = Some(Payload::WorkspaceInfo(snapshot(invalid)));
+        assert!(inbound_from_envelope(&envelope).is_err(), "{invalid:?}");
+    }
+    let valid = snapshot(&"Я".repeat(32));
+    envelope.payload = Some(Payload::WorkspaceInfo(valid.clone()));
+    assert_eq!(
+        inbound_from_envelope(&envelope).unwrap(),
+        Inbound::WorkspaceInfo(valid)
+    );
+    envelope.lease_id = vec![1; 16];
+    assert!(inbound_from_envelope(&envelope).is_err());
+}
+
+#[test]
 fn update_payload_conversion_validates_version_status_and_lease_scope() {
     use transport::convert::{inbound_from_envelope, Inbound};
     use wire::envelope::Payload;

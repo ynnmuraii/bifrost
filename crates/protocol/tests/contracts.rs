@@ -1001,6 +1001,42 @@ fn application_version_comparison_is_semantic_not_lexical() {
 }
 
 #[test]
+fn live_names_have_no_identity_field_and_old_peers_report_unknown_clipboard() {
+    use prost::Message;
+    use wire::envelope::Payload;
+    let rename = ipc::GuiFrame {
+        msg: Some(ipc::gui_frame::Msg::RenameComputer(ipc::RenameComputer {
+            display_name: "Левый экран".into(),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(&rename.encode_to_vec()[..2], &[0xea, 4]);
+    round_trip(Channel::Ipc, rename);
+    let old = ipc::MemberStatus::decode([0x18, 1].as_slice()).unwrap();
+    assert!(old.online);
+    assert_eq!(old.clipboard_enabled, None);
+    let disabled = ipc::MemberStatus {
+        clipboard_enabled: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(disabled.encode_to_vec(), [0x48, 0]);
+    round_trip(Channel::Ipc, disabled);
+    let envelope = wire::Envelope {
+        payload: Some(Payload::WorkspaceInfo(wire::WorkspaceInfo {
+            display_name: "LAPTOP".into(),
+            clipboard_enabled: Some(false),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(&envelope.encode_to_vec()[..2], &[0xe2, 3]);
+    assert_eq!(
+        wire::Envelope::decode(envelope.encode_to_vec().as_slice()).unwrap(),
+        envelope
+    );
+    assert_eq!(wire::Capability::WorkspaceInfo as i32, 27);
+}
+
+#[test]
 fn remote_update_wire_tags_round_trip_and_old_hello_remains_readable() {
     use prost::Message;
     use wire::envelope::Payload;

@@ -92,10 +92,21 @@ pub(super) fn show(
     if close
         || (display.is_none() && bridge.is_none())
         || (vm.modal.is_none()
+            && (vm.settings.rename_draft.is_none()
+                || !display.is_some_and(|(node, _)| vm.self_node() == Some(node.node_id.as_str())))
             && !vm.appearance_open
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
     {
+        if vm.settings.rename_draft.is_some()
+            && !vm.pairing.expanded
+            && !vm
+                .inflight
+                .iter()
+                .any(|entry| entry.request == crate::view_model::Request::RenameComputer)
+        {
+            actions.push(Action::EditName(None));
+        }
         st.selected_display = None;
         st.selected_bridge = None;
         ui.ctx().request_repaint();
@@ -142,11 +153,14 @@ fn display_details(
     actions: &mut Vec<Action>,
 ) {
     let lang = vm.look.language;
-    widgets::wrapped(ui, &node.name, 17.0, fam::sans_semibold(), pal.ink);
+    let local = vm.self_node() == Some(node.node_id.as_str());
+    if local && !vm.pairing.expanded {
+        crate::ui::rename::show(ui, pal, vm, &node.name, actions);
+    } else {
+        widgets::wrapped(ui, &node.name, 17.0, fam::sans_semibold(), pal.ink);
+    }
     widgets::wrapped(ui, &mon.res, 13.0, fam::mono(), pal.ink);
-    if vm.self_node() == Some(node.node_id.as_str())
-        && crate::ui::dock::remotely_usable_address(&vm.config.listen_address)
-    {
+    if local && crate::ui::dock::remotely_usable_address(&vm.config.listen_address) {
         let address = &vm.config.listen_address;
         let socket = if address.contains(':') {
             format!("[{address}]:{}", vm.config.port_input)

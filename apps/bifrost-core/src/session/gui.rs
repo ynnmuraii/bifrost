@@ -255,7 +255,7 @@ impl Session {
             .and_then(|peer| {
                 self.trust
                     .get(&peer)
-                    .map(|record| record.display_name.clone())
+                    .map(|record| self.peer_label(&peer, &record.display_name).to_owned())
             })
             .unwrap_or_default();
         let online = self.manager.members().await;
@@ -272,8 +272,15 @@ impl Session {
                 let connected = online.contains(&record.node_id);
                 ipc::MemberStatus {
                     node_id: crate::command::node_id_hex(&record.node_id),
-                    display_name: record.display_name.clone(),
+                    display_name: self
+                        .peer_label(&record.node_id, &record.display_name)
+                        .to_owned(),
                     online: connected,
+                    clipboard_enabled: self
+                        .peer_workspace
+                        .get(&record.node_id)
+                        .filter(|_| connected)
+                        .and_then(|info| info.clipboard_enabled),
                     is_owner: owner == Some(record.node_id),
                     link_state: if connected { "READY" } else { "OFFLINE" }.to_owned(),
                     app_version: self
@@ -567,45 +574,26 @@ impl Session {
                 .is_none_or(|node| !crate::topology::is_forgotten(&self.layout, &node))
         });
         for member in &mut members {
-            member.app_version = config::topology::node_id_from_hex(&member.node_id)
-                .map(NodeId::new)
-                .map(|node| {
-                    if node == self.node_id {
-                        protocol::app_version().to_owned()
-                    } else {
-                        self.updates
-                            .peers
-                            .get(&node)
-                            .map(|(version, _)| version.clone())
-                            .unwrap_or_default()
-                    }
-                })
-                .unwrap_or_default();
-            member.system_name = config::topology::node_id_from_hex(&member.node_id)
-                .map(NodeId::new)
-                .map(|node| {
-                    if node == self.node_id {
-                        self.local_hello.system_name.clone()
-                    } else {
-                        self.peer_system_names
-                            .get(&node)
-                            .cloned()
-                            .unwrap_or_default()
-                    }
-                })
-                .unwrap_or_default();
-        }
-        for member in &mut members {
-            let manifest = if member.node_id == hex(self.node_id.as_bytes()) {
+            let Some(node) = config::node_id_from_hex(&member.node_id).map(NodeId::new) else {
+                continue;
+            };
+            let manifest = if node == self.node_id {
+                member.app_version = protocol::app_version().to_owned();
+                member.system_name.clone_from(&self.local_hello.system_name);
                 Some(self.local_hello.displays.as_slice())
             } else {
-                config::node_id_from_hex(&member.node_id)
-                    .map(NodeId::new)
-                    .and_then(|node| {
-                        self.peer_displays
-                            .get(&node)
-                            .map(|(_, displays)| displays.as_slice())
-                    })
+                if let Some(info) = self.peer_workspace.get(&node) {
+                    member.display_name.clone_from(&info.display_name);
+                }
+                if let Some((version, _)) = self.updates.peers.get(&node) {
+                    member.app_version.clone_from(version);
+                }
+                if let Some(name) = self.peer_system_names.get(&node) {
+                    member.system_name.clone_from(name);
+                }
+                self.peer_displays
+                    .get(&node)
+                    .map(|(_, displays)| displays.as_slice())
             };
             if let Some(manifest) = manifest {
                 for display in &mut member.displays {
@@ -871,6 +859,10 @@ impl Session {
             Msg::ListPendingEdits(_) => {
                 let edits = self.gui_pending_edits();
                 answer(&out, request_id, Msg::PendingEdits(edits)).await;
+            }
+            Msg::RenameComputer(rename) => {
+                self.begin_rename(request_id, out, rename.display_name)
+                    .await;
             }
             Msg::ClaimOwnership(_) => {
                 let response = self.claim().await;
@@ -1688,6 +1680,7 @@ impl Session {
         }
         self.clipboard_settings.enabled = enabled;
         self.clipboard_settings.policy.enabled = enabled;
+        self.publish_workspace_info().await;
         let result = self.update_portal_policy().await;
         if !result.ok {
             return result;
@@ -1868,6 +1861,8 @@ impl Session {
         // A revoke is the one case where the last known manifest goes away with the peer:
         // a link drop keeps it, so the map still shows the computer offline.
         self.peer_displays.remove(&node);
+        self.peer_workspace.remove(&node);
+        self.peer_system_names.remove(&node);
         self.pending_default_layout = None;
         self.display_id_migration = None;
         let mut layout = self.layout.clone();

@@ -27,6 +27,7 @@ fn round_trip(message: &LayoutMessage) -> LayoutMessage {
         Inbound::CapabilitiesChanged(other) => {
             panic!("expected a layout message, got capabilities: {other:?}")
         }
+        Inbound::WorkspaceInfo(_) => panic!("expected layout, got workspace info"),
         Inbound::UpdateRequest(other) => panic!("expected layout, got update request: {other:?}"),
         Inbound::UpdateResult(other) => panic!("expected layout, got update result: {other:?}"),
         Inbound::ClipboardApplied(other) => panic!("expected layout, got clipboard ack: {other:?}"),

@@ -503,21 +503,7 @@ fn cell_head(ui: &mut egui::Ui, pal: &Palette, letter: &str, caption: &str) {
 fn this_computer(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
     let lang = vm.look.language;
     cell_head(ui, pal, "A", text(lang, Key::ThisComputerTitle));
-    widgets::text(ui, &vm.this_name(), 24.0, fam::sans_semibold(), pal.ink);
-    if widgets::small_button(ui, pal, text(lang, Key::RenameComputer), true)
-        .on_hover_text(text(lang, Key::RenameComputerHint))
-        .clicked()
-    {
-        actions.push(Action::OpenConfigFile);
-        ui.ctx()
-            .data_mut(|data| data.insert_temp(egui::Id::new("rename-computer-guidance"), true));
-    }
-    if ui.ctx().data_mut(|data| {
-        data.get_temp::<bool>(egui::Id::new("rename-computer-guidance"))
-            .unwrap_or(false)
-    }) {
-        widgets::hint(ui, pal, text(lang, Key::RenameComputerHint));
-    }
+    super::rename::show(ui, pal, vm, &vm.this_name(), actions);
     let address = vm.config.listen_address.as_str();
     if !remotely_usable_address(address) {
         widgets::text(
@@ -1062,62 +1048,6 @@ mod tests {
             Some(SocketAddr::new("fd00::10".parse().unwrap(), 47357)),
             "the address shown for the other computer must retain an unambiguous IPv6 port"
         );
-    }
-
-    #[test]
-    fn rename_click_keeps_config_and_restart_guidance_visible() {
-        let vm = ViewModel::new(
-            CoreEndpoint::Ready {
-                description: String::new(),
-            },
-            LocalConfig::default(),
-        );
-        let ctx = egui::Context::default();
-        super::super::install_fonts(&ctx);
-        let pal = Palette::of(vm.look.theme);
-        let mut actions = Vec::new();
-        let mut render = |events| {
-            ctx.run_ui(
-                egui::RawInput {
-                    events,
-                    ..Default::default()
-                },
-                |ui| this_computer(ui, &pal, &vm, &mut actions),
-            )
-        };
-        let output = render(Vec::new());
-        let position = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(label)
-                    if label.galley.text() == text(vm.look.language, Key::RenameComputer) =>
-                {
-                    Some(label.pos + label.galley.size() / 2.0)
-                }
-                _ => None,
-            })
-            .expect("Rename is visible");
-        output.drop_without_applying_deltas();
-        for pressed in [true, false] {
-            render(vec![
-                egui::Event::PointerMoved(position),
-                egui::Event::PointerButton {
-                    pos: position,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::default(),
-                },
-            ])
-            .drop_without_applying_deltas();
-        }
-        let output = render(Vec::new());
-        assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(label)
-                if label.galley.text() == text(vm.look.language, Key::RenameComputerHint))
-        }));
-        assert!(matches!(actions.as_slice(), [Action::OpenConfigFile]));
-        output.drop_without_applying_deltas();
     }
 
     #[test]

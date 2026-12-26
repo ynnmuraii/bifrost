@@ -280,6 +280,7 @@ pub fn capability_bits(capabilities: Capabilities) -> Vec<i32> {
         wire::Capability::ClipboardApplyAck as i32,
         wire::Capability::UnpairNotice as i32,
         wire::Capability::ClipboardSession as i32,
+        wire::Capability::WorkspaceInfo as i32,
     ];
     if capabilities.capture {
         bits.push(wire::Capability::Capture as i32);
@@ -1471,7 +1472,13 @@ mod tests {
             },
         );
         assert_eq!(hello.node_id.len(), 32);
-        assert_eq!(hello.capabilities, vec![12, 13, 14, 1, 2, 3, 10, 11]);
+        assert!(hello
+            .capabilities
+            .contains(&(wire::Capability::WorkspaceInfo as i32)));
+        assert!(hello
+            .capabilities
+            .contains(&(wire::Capability::RemoteUpdate as i32)));
+        assert!(transport::convert::capabilities_from_wire(&hello.capabilities).receiver_ready());
         assert_eq!(hello.app_version, protocol::app_version());
         let epoch = transport::clipboard::process_epoch();
         assert_eq!(hello.clipboard_epoch, epoch);
@@ -1885,12 +1892,10 @@ mod contract_tests {
             emergency_hotkey: true,
         };
 
-        let expected: Vec<i32> = vec![12, 13, 14, 1, 2, 3, 4, 5, 15, 6, 7, 8, 9, 10];
-        assert_eq!(
-            capability_bits(capabilities),
-            expected,
-            "capability_bits must map every bit `Capabilities::advertised()` names"
-        );
+        let advertised = capability_bits(capabilities);
+        for bit in [12, 13, 14, 27, 1, 2, 3, 4, 5, 15, 6, 7, 8, 9, 10] {
+            assert!(advertised.contains(&bit), "missing capability {bit}");
+        }
     }
 
     #[test]

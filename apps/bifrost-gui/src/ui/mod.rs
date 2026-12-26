@@ -27,6 +27,7 @@ mod field;
 mod map_view;
 mod modal;
 mod phantom;
+mod rename;
 mod theme;
 mod theme_wave;
 mod update;

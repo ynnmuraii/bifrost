@@ -859,6 +859,20 @@ fn clip_body(
             );
         }
     });
+    if on && !missing {
+        if let Some(workspace) = vm.workspace() {
+            for member in workspace
+                .peers()
+                .filter(|p| p.online && p.clipboard_enabled == Some(false))
+            {
+                let name = workspace.peer_name(member, lang);
+                row(ui, pal, text(lang, Key::Clipboard), false, |ui| {
+                    let line = fill(lang, Key::EnablePeerClipboard, &[&name]);
+                    widgets::wrapped(ui, &line, 13.0, fam::sans(), pal.ink);
+                });
+            }
+        }
+    }
     if let Some(allow) = portal {
         row(ui, pal, text(lang, Key::PortalClipboardText), false, |ui| {
             widgets::wrapped(
@@ -1082,14 +1096,11 @@ fn clip_body(
                         ui.horizontal_wrapped(|ui| {
                             widgets::hint(ui, pal, text(lang, Key::SendClipboardTo));
                             for member in vm.clipboard_targets() {
-                                let fallback;
-                                let label = if member.display_name.is_empty() {
-                                    fallback = crate::view_model::short_id(&member.node_id);
-                                    fallback.as_str()
-                                } else {
-                                    member.display_name.as_str()
+                                let Some(workspace) = vm.workspace() else {
+                                    break;
                                 };
-                                if widgets::small_button(ui, pal, label, true).clicked() {
+                                let label = workspace.peer_name(member, lang);
+                                if widgets::small_button(ui, pal, &label, true).clicked() {
                                     actions.push(Action::SendClipboardHistory {
                                         id: entry.id,
                                         peer_node_id: member.node_id.clone(),

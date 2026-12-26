@@ -2722,11 +2722,81 @@ fn pairing_close_and_rename_are_real_discoverable_actions() {
     harness.settle(&vm, false);
     for (key, action) in [
         (ui_text::Key::ClosePairingWindow, Action::ClosePairingWindow),
-        (ui_text::Key::RenameComputer, Action::OpenConfigFile),
+        (
+            ui_text::Key::RenameComputer,
+            Action::EditName(Some(vm.this_name())),
+        ),
     ] {
         let at = text_position(&mut harness, &vm, ui_text::text(vm.look.language, key));
         let frame = harness.frame(&vm, false, SIZE, click_at(at));
         assert!(frame.output.actions.contains(&action));
+    }
+}
+
+#[test]
+fn double_clicking_the_local_caption_selects_the_name_and_enter_submits_only_the_edit() {
+    let mut vm = connected();
+    let mut harness = Harness::new();
+    harness.settle(&vm, false);
+    let at = text_position(&mut harness, &vm, "Workstation");
+    harness.frame(&vm, false, SIZE, click_at(at));
+    let frame = harness.frame(&vm, false, SIZE, click_at(at));
+    assert_eq!(
+        frame.output.actions,
+        [Action::EditName(Some("Workstation".into()))]
+    );
+    vm.local(&frame.output.actions[0]);
+    harness.settle(&vm, false);
+    let frame = harness.frame(&vm, false, SIZE, vec![egui::Event::Text("Ноутбук".into())]);
+    assert_eq!(
+        frame.output.actions,
+        [Action::EditName(Some("Ноутбук".into()))]
+    );
+    vm.local(&frame.output.actions[0]);
+    let frame = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Enter)]);
+    assert_eq!(
+        frame.output.actions,
+        [Action::RenameComputer("Ноутбук".into())]
+    );
+    assert_eq!(
+        vm.this_name(),
+        "Workstation",
+        "waiting for the actual core acknowledgement"
+    );
+    let frame = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Escape)]);
+    assert!(frame.output.actions.contains(&Action::EditName(None)));
+    assert!(
+        harness.state.selected_display.is_some(),
+        "escape cancels the draft first"
+    );
+}
+
+#[test]
+fn clipboard_advice_needs_a_live_peer_report_not_an_old_core_default() {
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.local(&Action::ToggleModal(Modal::Clip));
+        let mut harness = Harness::new();
+        harness.settle(&vm, false);
+        harness.now += Duration::from_secs(1);
+        let line = ui_text::fill(lang, ui_text::Key::EnablePeerClipboard, &[&"linux-box"]);
+        for (online, enabled) in [
+            (true, None),
+            (true, Some(false)),
+            (false, Some(false)),
+            (true, Some(true)),
+        ] {
+            let peer = &mut vm.status.as_mut().unwrap().members[1];
+            peer.online = online;
+            peer.clipboard_enabled = enabled;
+            let frame = harness.settle(&vm, false);
+            assert_eq!(shows(&frame, &line), online && enabled == Some(false));
+            assert_eq!(
+                vm.clipboard_targets().count(),
+                usize::from(online && enabled != Some(false))
+            );
+        }
     }
 }
 

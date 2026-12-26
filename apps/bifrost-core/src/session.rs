@@ -48,6 +48,7 @@ mod pairing;
 mod test_support;
 mod transition_retry;
 pub(crate) mod update;
+mod workspace;
 
 /// Attribution belongs to the operation, never to mutable "last requester" state.
 /// GUI/control edits (including their Auto buttons) retain the requesting connection.
@@ -561,6 +562,8 @@ pub struct Session {
     local_hello: protocol::wire::Hello,
     peer_displays: BTreeMap<NodeId, (u64, Vec<protocol::wire::Display>)>,
     peer_system_names: BTreeMap<NodeId, String>,
+    peer_workspace: BTreeMap<NodeId, protocol::wire::WorkspaceInfo>,
+    pending_rename: Option<workspace::Rename>,
     backend: String,
     trust: identity::TrustStore,
     /// Serialized writer for the ownership pair and the layout revision (`config.toml`).
@@ -894,6 +897,8 @@ impl Session {
             local_hello,
             peer_displays: BTreeMap::new(),
             peer_system_names: BTreeMap::new(),
+            peer_workspace: BTreeMap::new(),
+            pending_rename: None,
             local_pointer: None,
             remote_pointer: None,
             remote_seed_lease: None,
@@ -1353,6 +1358,7 @@ impl Session {
                         gui_request = request;
                         Step::Gui
                     },
+                    name = workspace::saved(&mut self.pending_rename) => Step::NameSaved(name),
                     event = self.pairing_events.recv() => Step::Pairing(event),
                     resolution = self.pending_resolution_rx.recv() => Step::PendingResolution(resolution),
                     () = tokio::time::sleep_until(deadline) => Step::Tick,
@@ -1398,6 +1404,7 @@ impl Session {
                         tracing::warn!("the GUI request channel stopped");
                     }
                 },
+                Step::NameSaved(name) => self.finish_rename(name).await,
                 Step::Pairing(Some(event)) => self.on_pairing_event(event).await,
                 Step::Pairing(None) => {
                     tracing::warn!("the pairing channel stopped");
@@ -2962,6 +2969,8 @@ impl Session {
                     return;
                 }
                 self.link_generations.insert(peer, generation);
+                self.peer_workspace.remove(&peer);
+                self.send_workspace_info(peer).await;
                 self.peer_rejected_since.remove(&peer);
                 self.updates
                     .peers
@@ -3124,6 +3133,9 @@ impl Session {
                     transport::convert::Inbound::Unpaired(notice) => {
                         self.receive_unpaired(peer, notice).await;
                     }
+                    transport::convert::Inbound::WorkspaceInfo(info) => {
+                        self.peer_workspace.insert(peer, info);
+                    }
                     transport::convert::Inbound::UpdateRequest(request) => {
                         self.remote_update(peer, request).await
                     }
@@ -3173,6 +3185,11 @@ impl Session {
                         self.on_layout(peer, message).await;
                     }
                     transport::convert::Inbound::CapabilitiesChanged(capabilities) => {
+                        if !capabilities
+                            .contains(&(protocol::wire::Capability::WorkspaceInfo as i32))
+                        {
+                            self.peer_workspace.remove(&peer);
+                        }
                         #[cfg(feature = "audio")]
                         if let Some(audio) = &self.audio {
                             audio.capabilities_changed(peer, &capabilities);
@@ -3288,6 +3305,9 @@ impl Session {
                     audio.link_down(peer, generation);
                 }
                 self.link_generations.remove(&peer);
+                if let Some(info) = self.peer_workspace.get_mut(&peer) {
+                    info.clipboard_enabled = None;
+                }
                 self.layout_connections.remove(&peer);
                 self.clipboard_links.remove(&peer);
                 self.clipboard_follow.peers.remove(&peer);
@@ -3342,6 +3362,7 @@ impl Session {
 
     /// The adapter's answer supersedes the probe, including on already live links.
     async fn adopt_agent_capabilities(&mut self, capabilities: &[String]) {
+        let had_clipboard = self.capabilities.text_clipboard;
         routing::adopt_capabilities(&mut self.capabilities, capabilities);
         let out = match self.clipboard.as_mut() {
             Some(clipboard) => {
@@ -3353,6 +3374,9 @@ impl Session {
         };
         self.apply_clipboard(out).await;
         self.publish_input_capabilities().await;
+        if had_clipboard != self.capabilities.text_clipboard {
+            self.publish_workspace_info().await;
+        }
     }
 
     async fn publish_input_capabilities(&mut self) {
@@ -5570,6 +5594,7 @@ enum Step {
     GuiClient(Result<ipc::transport::ClientStream, ipc::IpcError>),
     /// One request from a connected GUI.
     Gui,
+    NameSaved(Option<String>),
     /// One report from a pairing ceremony.
     Pairing(Option<pairing::Event>),
     /// One event from the clipboard runtime: a bound channel, a message, or a lost channel.

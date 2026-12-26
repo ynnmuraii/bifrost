@@ -359,6 +359,7 @@ message GuiFrame {
     AudioArtwork audio_artwork = 74;
     ClosePairingWindow close_pairing_window = 75;
     SetPortalClipboardText set_portal_clipboard_text = 76;
+    RenameComputer rename_computer = 77;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -393,6 +394,7 @@ message UpdateTopology { bytes layout_toml = 1; uint64 expected_revision = 2; by
 message SetClipboard { bool enabled = 1; }
 message SetClipboardImages { bool enabled = 1; }
 message SetPortalClipboardText { bool allow_unclassified = 1; }
+message RenameComputer { string display_name = 1; }
 message SetClipboardPolicy { string policy = 1; uint32 settle_ms = 2; }
 message SetAppearance { bool edge_effects = 1; bool hide_remote_cursor = 2; } // core saves `[appearance]` under the config lock and pushes SetEffects to the agent at once
 message SetDiscovery { bool enabled = 1; } // core saves under the config lock and updates live discovery
@@ -510,6 +512,7 @@ message MemberStatus {
   string app_version = 6;
   bool remote_update = 7;
   bool pairing_maybe_removed = 8; // offline peer may have removed this pairing
+  optional bool clipboard_enabled = 9; // live report, never a permission grant
 }
 
 // Source-local observations only; never sent over the network.

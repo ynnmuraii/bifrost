@@ -847,6 +847,18 @@ impl LinkHandle {
         self.admit(self.queue.push(Outbound::AudioControl(message)))
     }
 
+    /// A replaceable presentation snapshot must never abort a working input link.
+    pub fn send_workspace_info(&self, info: wire::WorkspaceInfo) -> Result<(), TransportError> {
+        if !protocol::valid_display_name(&info.display_name) {
+            return Err(TransportError::Protocol("invalid workspace label".into()));
+        }
+        self.queue.push(Outbound::WorkspaceInfo(info))
+    }
+
+    pub fn supports_workspace_info(&self) -> bool {
+        self.queue.workspace_allowed()
+    }
+
     pub async fn send_capabilities(&self, capabilities: Vec<i32>) -> Result<(), TransportError> {
         self.admit(self.queue.push(Outbound::CapabilitiesChanged(capabilities)))
     }
@@ -1088,7 +1100,7 @@ pub struct LinkConfig {
 /// Spawns independent reader, coordinator and writer tasks.
 pub fn spawn(config: LinkConfig) -> Result<Link, TransportError> {
     let queue = Arc::new(InputQueue::new(config.queue_capacity));
-    queue.set_local_audio(&config.local_hello.capabilities);
+    queue.set_local_capabilities(&config.local_hello.capabilities);
     let (terminal, _) = tokio::sync::watch::channel(None);
     let diagnostics = Arc::new(LeaseTransportCounters::default());
     let metrics = Arc::new(Mutex::new(InputMetrics::default()));
@@ -1683,7 +1695,7 @@ impl LinkState {
                     },
                 );
             }
-            queue.set_remote_audio(&hello.capabilities);
+            queue.set_remote_capabilities(&hello.capabilities);
             queue.ready(self.unpair_notice);
             return reports
                 .send(LinkReport::Up {
@@ -1711,7 +1723,11 @@ impl LinkState {
                     return Ok(());
                 }
             }
+            Some(wire::envelope::Payload::WorkspaceInfo(_)) if !queue.workspace_allowed() => {
+                return Ok(());
+            }
             Some(wire::envelope::Payload::CapabilitiesChanged(_))
+            | Some(wire::envelope::Payload::WorkspaceInfo(_))
             | Some(wire::envelope::Payload::UpdateRequest(_))
             | Some(wire::envelope::Payload::UpdateResult(_))
             | Some(wire::envelope::Payload::ClipboardApplied(_))
@@ -1759,7 +1775,7 @@ impl LinkState {
                         .refuse(queue, envelope, wire::ErrorCode::InvalidFrame)
                         .await);
                 }
-                queue.set_remote_audio(&changed.capabilities);
+                queue.set_remote_capabilities(&changed.capabilities);
             }
             _ => {}
         }
@@ -2127,6 +2143,12 @@ async fn write_intent<W: AsyncWrite + Unpin>(
                 state.tx_seq += 1;
                 envelope
             }
+            Outbound::WorkspaceInfo(info) => {
+                if !queue.workspace_allowed() {
+                    return Ok(());
+                }
+                state.envelope(wire::envelope::Payload::WorkspaceInfo(info))
+            }
             Outbound::CapabilitiesChanged(capabilities) => {
                 state.envelope(wire::envelope::Payload::CapabilitiesChanged(
                     wire::CapabilitiesChanged { capabilities },
@@ -2273,8 +2295,8 @@ mod audio_admission_tests {
     async fn audio_saturation_is_nonfatal_and_stop_has_reserved_priority() {
         let handle = LinkHandle::for_counter_test(NodeId::new([2; 32]));
         let caps = [wire::Capability::AudioControlV1 as i32];
-        handle.queue.set_local_audio(&caps);
-        handle.queue.set_remote_audio(&caps);
+        handle.queue.set_local_capabilities(&caps);
+        handle.queue.set_remote_capabilities(&caps);
         // Capability support cannot bypass the Hello barrier.
         assert!(matches!(
             handle.send_audio_control(report()).await,
@@ -2340,8 +2362,8 @@ mod audio_admission_tests {
     async fn audio_budget_preserves_all_existing_metadata_slots() {
         let handle = LinkHandle::for_counter_test(NodeId::new([2; 32]));
         let caps = vec![wire::Capability::AudioControlV1 as i32];
-        handle.queue.set_local_audio(&caps);
-        handle.queue.set_remote_audio(&caps);
+        handle.queue.set_local_capabilities(&caps);
+        handle.queue.set_remote_capabilities(&caps);
         handle.queue.ready(false);
         for _ in 0..8 {
             handle.send_audio_control(report()).await.unwrap();
@@ -2354,7 +2376,7 @@ mod audio_admission_tests {
             Err(TransportError::Audio(AudioViolation::QueueFull))
         ));
         assert!(handle.terminal.borrow().is_none());
-        handle.queue.set_remote_audio(&[]);
+        handle.queue.set_remote_capabilities(&[]);
         assert!(!handle.queue.audio_allowed(&wire::AudioControl::default()));
         for _ in 0..16 {
             assert!(matches!(

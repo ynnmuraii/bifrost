@@ -121,23 +121,51 @@ pub fn is_valid_app_version(value: &str) -> bool {
     value.len() <= 32 && semver::Version::parse(value).is_ok()
 }
 
+/// Local edits and authenticated live labels must survive discovery and pairing unchanged.
+/// Do not silently truncate or strip a hidden character from an entered name.
+pub fn valid_display_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= limits::MAX_DISPLAY_NAME_BYTES
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+        && !name.contains("  ")
+        && name
+            .chars()
+            .enumerate()
+            .all(|(i, ch)| i < 32 && !hidden(ch) && (ch == ' ' || !ch.is_whitespace()))
+}
+
+fn hidden(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
 /// Bounds non-authoritative OS labels from local probes and untrusted peers.
 pub fn sanitize_system_name(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| {
-            !ch.is_control()
-                && !matches!(
-                    ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-                )
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(32)
-        .collect()
+    let mut name = String::with_capacity(value.len().min(limits::MAX_DISPLAY_NAME_BYTES));
+    let mut space = false;
+    let mut count = 0;
+    for ch in value.chars().filter(|&ch| !hidden(ch)) {
+        if ch.is_whitespace() {
+            space = count != 0;
+            continue;
+        }
+        if space {
+            if count == 31 {
+                break;
+            }
+            name.push(' ');
+            space = false;
+            count += 1;
+        }
+        name.push(ch);
+        count += 1;
+        if count == 32 {
+            break;
+        }
+    }
+    name
 }
 
 #[cfg(test)]
@@ -153,6 +181,15 @@ mod system_name_tests {
             32
         );
         assert_eq!(super::sanitize_system_name(""), "");
+        let prefix = "A".repeat(31);
+        assert_eq!(
+            super::sanitize_system_name(&format!("{prefix} display")),
+            prefix
+        );
+        assert_eq!(
+            super::sanitize_system_name("\u{feff}Office\u{a0}  PC"),
+            "Office PC"
+        );
     }
 }
 

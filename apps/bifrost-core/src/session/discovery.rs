@@ -85,6 +85,19 @@ impl Session {
         }
     }
 
+    pub(super) fn refresh_discovery_name(&self) {
+        if let Some(runtime) = &self.discovery.runtime {
+            let name = protocol::sanitize_system_name(&self.display_name);
+            runtime.state.send_if_modified(|current| {
+                if current.beacon.display_name == name {
+                    return false;
+                }
+                current.beacon.display_name = name;
+                true
+            });
+        }
+    }
+
     fn start_discovery(&mut self) {
         self.discovery.runtime = None;
         if !self.discovery.enabled {

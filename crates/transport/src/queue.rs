@@ -122,6 +122,8 @@ pub enum Outbound {
     AudioControl(protocol::wire::AudioControl),
     /// Replacement capability advertisement: guaranteed control, never coalesced.
     CapabilitiesChanged(Vec<i32>),
+    /// Coalesced, non-critical live label and sharing status.
+    WorkspaceInfo(protocol::wire::WorkspaceInfo),
     /// Remote update control: guaranteed, never coalesced or dropped.
     UpdateRequest(protocol::wire::UpdateRequest),
     /// Remote update progress: guaranteed, never coalesced or dropped.
@@ -159,6 +161,7 @@ impl Outbound {
             Outbound::Guaranteed(_)
             | Outbound::AudioControl(_)
             | Outbound::CapabilitiesChanged(_)
+            | Outbound::WorkspaceInfo(_)
             | Outbound::UpdateRequest(_)
             | Outbound::UpdateResult(_)
             | Outbound::ClipboardApplied(_)
@@ -175,6 +178,7 @@ impl Outbound {
             Outbound::Guaranteed(_)
             | Outbound::AudioControl(_)
             | Outbound::CapabilitiesChanged(_)
+            | Outbound::WorkspaceInfo(_)
             | Outbound::UpdateRequest(_)
             | Outbound::UpdateResult(_)
             | Outbound::ClipboardApplied(_)
@@ -279,6 +283,8 @@ struct QueueState {
     audio_stops: VecDeque<Intent>,
     local_audio: bool,
     remote_audio: bool,
+    local_workspace: bool,
+    remote_workspace: bool,
     local_focus: bool,
     remote_focus: bool,
     local_mic: bool,
@@ -296,6 +302,11 @@ struct QueueState {
 }
 
 impl QueueState {
+    fn purge_workspace(&mut self) {
+        self.auxiliary
+            .retain(|(_, intent)| !matches!(intent, Intent::Outbound(Outbound::WorkspaceInfo(_))));
+    }
+
     fn audio_allowed(&self, message: &protocol::wire::AudioControl) -> bool {
         self.ready
             && !self.closed
@@ -402,6 +413,8 @@ impl InputQueue {
                 audio_stops: VecDeque::new(),
                 local_audio: false,
                 remote_audio: false,
+                local_workspace: false,
+                remote_workspace: false,
                 local_focus: false,
                 remote_focus: false,
                 local_mic: false,
@@ -422,8 +435,10 @@ impl InputQueue {
         }
     }
 
-    pub fn set_local_audio(&self, capabilities: &[i32]) {
+    pub fn set_local_capabilities(&self, capabilities: &[i32]) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.local_workspace =
+            capabilities.contains(&(protocol::wire::Capability::WorkspaceInfo as i32));
         state.local_audio =
             capabilities.contains(&(protocol::wire::Capability::AudioControlV1 as i32));
         state.local_focus =
@@ -450,6 +465,7 @@ impl InputQueue {
             protocol::wire::Capability::MediaSeekV1 as i32,
             protocol::wire::Capability::AudioRekeyV1 as i32,
             protocol::wire::Capability::MediaArtworkV1 as i32,
+            protocol::wire::Capability::WorkspaceInfo as i32,
         ] {
             // A withdrawal admitted while this write was in flight wins immediately.
             if capabilities.contains(&cap)
@@ -470,6 +486,8 @@ impl InputQueue {
                     state.local_rekey = true;
                 } else if cap == protocol::wire::Capability::MediaSeekV1 as i32 {
                     state.local_seek = true;
+                } else if cap == protocol::wire::Capability::WorkspaceInfo as i32 {
+                    state.local_workspace = true;
                 } else {
                     state.local_focus = true;
                 }
@@ -477,8 +495,13 @@ impl InputQueue {
         }
     }
 
-    pub fn set_remote_audio(&self, capabilities: &[i32]) {
+    pub fn set_remote_capabilities(&self, capabilities: &[i32]) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.remote_workspace =
+            capabilities.contains(&(protocol::wire::Capability::WorkspaceInfo as i32));
+        if !state.remote_workspace {
+            state.purge_workspace();
+        }
         state.remote_audio =
             capabilities.contains(&(protocol::wire::Capability::AudioControlV1 as i32));
         state.remote_focus =
@@ -494,6 +517,11 @@ impl InputQueue {
         state.remote_artwork =
             capabilities.contains(&(protocol::wire::Capability::MediaArtworkV1 as i32));
         state.purge_audio();
+    }
+
+    pub fn workspace_allowed(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.ready && state.local_workspace && state.remote_workspace
     }
 
     pub fn audio_allowed(&self, message: &protocol::wire::AudioControl) -> bool {
@@ -728,6 +756,15 @@ impl InputQueue {
         if state.closed || state.refusing {
             return Err(crate::TransportError::LinkClosed);
         }
+        if matches!(item, Outbound::WorkspaceInfo(_)) {
+            if !(state.ready && state.local_workspace && state.remote_workspace) {
+                return Err(crate::TransportError::Protocol(
+                    "workspace metadata not negotiated".into(),
+                ));
+            }
+            // One optional snapshot; never occupy a slot needed by control or audio.
+            state.purge_workspace();
+        }
         if let Outbound::AudioControl(message) = &item {
             use protocol::validate::AudioViolation;
             if !state.audio_allowed(message) {
@@ -846,21 +883,30 @@ impl InputQueue {
             }
             state.urgent.push_back(Intent::Outbound(item));
         } else {
-            if !matches!(&item, Outbound::AudioControl(_))
-                && state
-                    .auxiliary
-                    .iter()
-                    .filter(|(_, intent)| {
-                        !matches!(intent, Intent::Outbound(Outbound::AudioControl(_)))
-                    })
-                    .count()
-                    == 16
+            if !matches!(
+                &item,
+                Outbound::AudioControl(_) | Outbound::WorkspaceInfo(_)
+            ) && state
+                .auxiliary
+                .iter()
+                .filter(|(_, intent)| {
+                    !matches!(
+                        intent,
+                        Intent::Outbound(Outbound::AudioControl(_) | Outbound::WorkspaceInfo(_))
+                    )
+                })
+                .count()
+                == 16
             {
                 return Err(crate::TransportError::Protocol(
                     "auxiliary queue overflow".into(),
                 ));
             }
             if let Outbound::CapabilitiesChanged(capabilities) = &item {
+                if !capabilities.contains(&(protocol::wire::Capability::WorkspaceInfo as i32)) {
+                    state.local_workspace = false;
+                    state.purge_workspace();
+                }
                 if !capabilities.contains(&(protocol::wire::Capability::AudioControlV1 as i32)) {
                     state.local_audio = false;
                 }
@@ -1044,6 +1090,42 @@ mod tests {
     const CONNECTION: [u8; 16] = [1; 16];
     const LEASE: [u8; 16] = [2; 16];
 
+    #[test]
+    fn only_the_last_bilaterally_authorized_workspace_snapshot_survives() {
+        let q = InputQueue::new(4);
+        let caps = [wire::Capability::WorkspaceInfo as i32];
+        let name = |value: &str| {
+            Outbound::WorkspaceInfo(wire::WorkspaceInfo {
+                display_name: value.into(),
+                clipboard_enabled: Some(true),
+            })
+        };
+        q.set_local_capabilities(&caps);
+        q.set_remote_capabilities(&caps);
+        assert!(q.push(name("early")).is_err());
+        q.ready(false);
+        for n in 0..40 {
+            q.push(name(&format!("screen {n}"))).unwrap();
+        }
+        assert!(
+            matches!(q.pop(),Some(Intent::Outbound(Outbound::WorkspaceInfo(info))) if info.display_name=="screen 39")
+        );
+        assert!(q.pop().is_none());
+        q.push(name("queued")).unwrap();
+        q.set_remote_capabilities(&[]);
+        assert!(q.pop().is_none());
+        assert!(q.push(name("legacy")).is_err());
+        q.set_remote_capabilities(&caps);
+        q.push(name("queued")).unwrap();
+        q.push(Outbound::CapabilitiesChanged(Vec::new())).unwrap();
+        assert!(matches!(
+            q.pop(),
+            Some(Intent::Outbound(Outbound::CapabilitiesChanged(_)))
+        ));
+        assert!(q.pop().is_none());
+        assert!(q.push(name("withdrawn")).is_err());
+    }
+
     fn audio_stop() -> Outbound {
         Outbound::AudioControl(wire::AudioControl {
             control_version: 1,
@@ -1058,8 +1140,8 @@ mod tests {
     fn audio_stop_bypasses_blocked_lease_urgent_but_yields_to_waiting_input() {
         let queue = InputQueue::new(16);
         let caps = [wire::Capability::AudioControlV1 as i32];
-        queue.set_local_audio(&caps);
-        queue.set_remote_audio(&caps);
+        queue.set_local_capabilities(&caps);
+        queue.set_remote_capabilities(&caps);
         queue.ready(false);
         queue
             .push(Outbound::Guaranteed(fr::Message::EnterCommit {
@@ -1095,8 +1177,8 @@ mod tests {
     fn reenable_waits_for_write_and_inflight_enable_cannot_undo_withdrawal() {
         let queue = InputQueue::new(16);
         let caps = vec![wire::Capability::AudioControlV1 as i32];
-        queue.set_local_audio(&caps);
-        queue.set_remote_audio(&caps);
+        queue.set_local_capabilities(&caps);
+        queue.set_remote_capabilities(&caps);
         queue.ready(false);
         queue.push(audio_stop()).unwrap();
         queue.push(Outbound::CapabilitiesChanged(vec![])).unwrap();
@@ -1150,8 +1232,8 @@ mod tests {
         for local in [false, true] {
             for withdrawn in [audio, focus] {
                 let queue = InputQueue::new(16);
-                queue.set_local_audio(&[audio, focus]);
-                queue.set_remote_audio(&[audio, focus]);
+                queue.set_local_capabilities(&[audio, focus]);
+                queue.set_remote_capabilities(&[audio, focus]);
                 queue.ready(false);
                 queue.push(audio_stop()).unwrap();
                 queue.push(Outbound::AudioControl(focus_request())).unwrap();
@@ -1161,7 +1243,7 @@ mod tests {
                         .push(Outbound::CapabilitiesChanged(vec![remaining]))
                         .unwrap();
                 } else {
-                    queue.set_remote_audio(&[remaining]);
+                    queue.set_remote_capabilities(&[remaining]);
                 }
                 assert_eq!(queue.audio_allowed(&focus_request()), withdrawn == audio);
                 assert_eq!(
@@ -1184,8 +1266,8 @@ mod tests {
     fn focus_reenable_waits_for_write_and_inflight_enable_cannot_undo_withdrawal() {
         let queue = InputQueue::new(16);
         let caps = vec![wire::Capability::AudioFocusReportV1 as i32];
-        queue.set_local_audio(&caps);
-        queue.set_remote_audio(&caps);
+        queue.set_local_capabilities(&caps);
+        queue.set_remote_capabilities(&caps);
         queue.ready(false);
         queue.push(Outbound::AudioControl(focus_request())).unwrap();
         queue.push(Outbound::CapabilitiesChanged(vec![])).unwrap();
@@ -1406,8 +1488,8 @@ mod tests {
     fn mic_privacy_has_reserved_admission_but_cannot_starve_kvm() {
         let queue = InputQueue::new(16);
         let caps = [wire::Capability::MicControlV1 as i32];
-        queue.set_local_audio(&caps);
-        queue.set_remote_audio(&caps);
+        queue.set_local_capabilities(&caps);
+        queue.set_remote_capabilities(&caps);
         queue.ready(false);
         for _ in 0..8 {
             queue
@@ -1485,8 +1567,8 @@ mod tests {
             for withdrawn in caps {
                 let queue = InputQueue::new(16);
                 let all = caps.map(|cap| cap as i32);
-                queue.set_local_audio(&all);
-                queue.set_remote_audio(&all);
+                queue.set_local_capabilities(&all);
+                queue.set_remote_capabilities(&all);
                 queue.ready(false);
                 for cap in caps {
                     queue
@@ -1506,7 +1588,7 @@ mod tests {
                         .push(Outbound::CapabilitiesChanged(remaining))
                         .unwrap();
                 } else {
-                    queue.set_remote_audio(&remaining);
+                    queue.set_remote_capabilities(&remaining);
                 }
                 let mut count = 0;
                 while let Some(intent) = queue.pop() {
@@ -1536,8 +1618,8 @@ mod tests {
             let queue = InputQueue::new(16);
             let caps = vec![cap as i32];
             let audio = family_message(cap);
-            queue.set_local_audio(&caps);
-            queue.set_remote_audio(&caps);
+            queue.set_local_capabilities(&caps);
+            queue.set_remote_capabilities(&caps);
             queue.ready(false);
             queue.push(Outbound::CapabilitiesChanged(vec![])).unwrap();
             assert!(!queue.audio_allowed(&audio));
@@ -1587,16 +1669,16 @@ mod tests {
                 body: Some(body),
             };
             queue.ready(false);
-            queue.set_local_audio(&caps);
-            queue.set_remote_audio(&base);
+            queue.set_local_capabilities(&caps);
+            queue.set_remote_capabilities(&base);
             assert!(!queue.audio_allowed(&message));
-            queue.set_remote_audio(&caps);
+            queue.set_remote_capabilities(&caps);
             assert!(queue.audio_allowed(&message));
             queue.push(Outbound::AudioControl(message.clone())).unwrap();
-            queue.set_remote_audio(&base);
+            queue.set_remote_capabilities(&base);
             assert!(!queue.audio_allowed(&message));
             assert!(queue.pop().is_none());
-            queue.set_remote_audio(&caps);
+            queue.set_remote_capabilities(&caps);
             queue
                 .push(Outbound::CapabilitiesChanged(base.to_vec()))
                 .unwrap();
@@ -1620,16 +1702,16 @@ mod tests {
             )),
         };
         queue.ready(false);
-        queue.set_local_audio(&[media, seek]);
-        queue.set_remote_audio(&[media]);
+        queue.set_local_capabilities(&[media, seek]);
+        queue.set_remote_capabilities(&[media]);
         assert!(!queue.audio_allowed(&command));
-        queue.set_local_audio(&[media]);
-        queue.set_remote_audio(&[media, seek]);
+        queue.set_local_capabilities(&[media]);
+        queue.set_remote_capabilities(&[media, seek]);
         assert!(!queue.audio_allowed(&command));
-        queue.set_local_audio(&[media, seek]);
+        queue.set_local_capabilities(&[media, seek]);
         assert!(queue.audio_allowed(&command));
         queue.push(Outbound::AudioControl(command.clone())).unwrap();
-        queue.set_remote_audio(&[media]);
+        queue.set_remote_capabilities(&[media]);
         assert!(!queue.audio_allowed(&command));
         assert!(queue.pop().is_none());
         let metadata = family_message(wire::Capability::MediaControlV1);

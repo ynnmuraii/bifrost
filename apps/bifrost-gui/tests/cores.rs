@@ -717,6 +717,109 @@ fn the_status_screen_holds_the_linked_workspace() {
     );
 }
 
+#[test]
+fn renaming_a_live_computer_updates_both_maps_without_repairing_or_moving_screens() {
+    let _serial = serial();
+    let lab = Lab::linked("rename");
+    let mut left = bridge_for(lab.a_root());
+    let mut right = bridge_for(lab.b_root());
+    // Each root seeds its own revision one with opposite placements. Wait for the
+    // winning (revision, author), not just for a TCP link, before comparing geometry.
+    let author = std::cmp::max(&lab.a_id, &lab.b_id);
+    for window in [&mut left, &mut right] {
+        wait_for(window, "one shared layout and clipboard status", |view| {
+            let status = view.status.as_ref()?;
+            (view.editor.nodes.len() == 2
+                && view.editor.author == *author
+                && view.editor.revision == 1
+                && status.owner_node_id == lab.a_id
+                && status.connected
+                && status
+                    .members
+                    .iter()
+                    .any(|m| m.clipboard_enabled == Some(false)))
+            .then_some(())
+        });
+    }
+    let old_revision = left.view().editor.revision;
+    let positions = |view: &ViewModel| {
+        view.editor
+            .nodes
+            .iter()
+            .zip(&view.editor.placement)
+            .map(|(node, point)| (node.node_id.clone(), *point))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = positions(right.view());
+    let paths = [lab.a_root(), lab.b_root()].map(|root| root.join("config/trust.toml"));
+    let trust = paths.each_ref().map(|p| std::fs::read(p).unwrap());
+
+    left.dispatch(
+        Action::RenameComputer("invalid\nname".into()),
+        Instant::now(),
+    );
+    wait_for(&mut left, "invalid rename rejected", |view| {
+        view.outcome
+            .as_ref()
+            .filter(|o| !o.is_success())
+            .map(|_| ())
+    });
+    assert_eq!(left.view().this_name(), "left");
+    assert_eq!(
+        left.view().settings.rename_draft.as_deref(),
+        Some("invalid\nname")
+    );
+    let name = "Рабочий стол";
+    left.dispatch(Action::RenameComputer(name.into()), Instant::now());
+    wait_for(&mut left, "the saved local label", |view| {
+        (view.this_name() == name && view.settings.rename_draft.is_none()).then_some(())
+    });
+    wait_for(
+        &mut right,
+        "the same label over the existing pinned link",
+        |view| {
+            let peer = view
+                .peers()
+                .into_iter()
+                .find(|peer| peer.node_id == lab.a_id)?;
+            (peer.online
+                && peer.name == name
+                && view
+                    .editor
+                    .nodes
+                    .iter()
+                    .any(|node| node.node_id == lab.a_id && node.display_name == name))
+            .then_some(())
+        },
+    );
+    assert_eq!(
+        config::Config::load(lab.a_root().join("config/config.toml"))
+            .unwrap()
+            .node
+            .display_name,
+        name
+    );
+    assert_eq!(left.view().editor.revision, old_revision);
+    assert_eq!(right.view().editor.author, *author);
+    assert_eq!(right.view().editor.revision, old_revision);
+    assert_eq!(positions(right.view()), before);
+    assert_eq!(paths.each_ref().map(|p| std::fs::read(p).unwrap()), trust);
+    left.dispatch(Action::SetClipboard(true), Instant::now());
+    wait_for(&mut right, "the peer's explicit clipboard change", |view| {
+        (view
+            .status
+            .as_ref()?
+            .members
+            .iter()
+            .any(|m| m.node_id == lab.a_id && m.clipboard_enabled == Some(true)))
+        .then_some(())
+    });
+    assert!(
+        !right.view().status.as_ref().unwrap().clipboard_enabled,
+        "remote consent is never local consent"
+    );
+}
+
 /// The owner's restored revision is the CAS base for the first edit from the layout screen.
 #[test]
 fn the_first_owner_layout_apply_reaches_both_windows() {

@@ -57,6 +57,7 @@ message Envelope {
     ClipboardRoute clipboard_route = 45;     // metadata-only routing; same capability gate
     Unpaired unpaired = 46; // authenticated sender revokes only its own pairing
     AudioControl audio_control = 59; // bounded auxiliary metadata; never samples
+    WorkspaceInfo workspace_info = 60; // own presentation only; bilateral WORKSPACE_INFO
   }
 }
 
@@ -94,6 +95,7 @@ enum Capability {
   CAPABILITY_MEDIA_SEEK_V1 = 24;
   CAPABILITY_AUDIO_REKEY_V1 = 25;
   CAPABILITY_MEDIA_ARTWORK_V1 = 26;
+  CAPABILITY_WORKSPACE_INFO = 27;
 }
 
 enum SessionKind {
@@ -180,6 +182,12 @@ message Hello {
 // Replaces only the sender's advertised capability set, not its identity or Hello.
 // The same 64-entry wire bound applies, counting unknown values and duplicates.
 message CapabilitiesChanged { repeated Capability capabilities = 1; }
+
+// No node or address field: only the authenticated sender can describe itself.
+message WorkspaceInfo {
+  string display_name = 1; // 1..32 visible characters, <=128 UTF-8 bytes
+  optional bool clipboard_enabled = 2; // absent if the backend cannot report support
+}
 
 // Audio is independent of input leases. Only endpoints' UDP ports travel here:
 // the destination IP is inherited from the authenticated parent TLS connection.

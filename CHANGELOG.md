@@ -8,12 +8,14 @@ Each release is described in English and Russian. / Каждый выпуск о
 
 - The window and tray distinguish controlling a remote computer from receiving input. Pick any available computer in the tray, return here, or turn off clipboard sharing. Connection quality is shown alongside the measured delay.
 - The map fills the workspace. Select a display or bridge to adjust its properties, and open **Add computer** when you need pairing. The window now fits 760 × 520 logical pixels.
+- Double-click this computer’s name to rename it without restarting. Compatible peers update their maps and can tell you where clipboard sharing is off.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
 
 - Окно и трей различают управление другим компьютером и приём ввода. В трее можно выбрать любой доступный компьютер, вернуть управление или отключить буфер. Рядом с измеренной задержкой появилась оценка качества связи.
 - Карта занимает рабочую область. Свойства открываются при выборе экрана или моста, сопряжение — через «Добавить компьютер». Минимальный размер окна уменьшен до 760 × 520 логических пикселей.
+- Имя компьютера можно изменить двойным щелчком без перезапуска. У совместимых соседей обновится карта. В разделе буфера видно, где ещё нужно включить обмен.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

@@ -55,6 +55,7 @@ pub(crate) const IMPLEMENTED_CAPABILITIES: &[i32] = &[
     wire::Capability::MediaSeekV1 as i32,
     wire::Capability::AudioRekeyV1 as i32,
     wire::Capability::MediaArtworkV1 as i32,
+    wire::Capability::WorkspaceInfo as i32,
 ];
 
 /// A message that cannot be expressed on the wire.
@@ -387,6 +388,8 @@ pub enum Inbound {
     Unpaired(wire::Unpaired),
     /// Replacement advertised capability set; unknown optional enum values remain raw.
     CapabilitiesChanged(Vec<i32>),
+    /// Optional, non-authoritative metadata about this connection's sender.
+    WorkspaceInfo(wire::WorkspaceInfo),
     /// A remote update request, resolved against the receiver's trusted release source.
     UpdateRequest(wire::UpdateRequest),
     /// Remote update progress or refusal.
@@ -552,6 +555,12 @@ pub fn inbound_from_envelope(envelope: &wire::Envelope) -> Result<Inbound, Conve
                 return Err(ConvertError::Unsupported("update message carries a lease"));
             }
             Ok(Inbound::UpdateResult(result.clone()))
+        }
+        Some(Payload::WorkspaceInfo(info)) => {
+            if !envelope.lease_id.is_empty() || !protocol::valid_display_name(&info.display_name) {
+                return Err(ConvertError::Unsupported("invalid workspace metadata"));
+            }
+            Ok(Inbound::WorkspaceInfo(info.clone()))
         }
         Some(Payload::CapabilitiesChanged(changed)) => {
             protocol::validate::capabilities(&changed.capabilities)
@@ -1261,6 +1270,7 @@ pub fn capabilities_from_wire(bits: &[i32]) -> fr::Capabilities {
             | WireCapability::MediaSeekV1
             | WireCapability::AudioRekeyV1
             | WireCapability::MediaArtworkV1
+            | WireCapability::WorkspaceInfo
             | WireCapability::ClipboardSession => {}
         }
     }
