@@ -47,7 +47,10 @@ fn request_height(vm: &ViewModel) -> f32 {
 }
 
 /// Preferred viewport height; rendered content determines the dock's scroll extent.
-pub fn height(ctx: &egui::Context, vm: &ViewModel, narrow: bool) -> f32 {
+pub fn height(vm: &ViewModel, narrow: bool) -> f32 {
+    if !vm.pairing.expanded {
+        return 0.0;
+    }
     // A prompt names the other computer and wraps in a quarter of the window: it needs room.
     let prompt = if let Some(prompt) = &vm.pairing.prompt {
         40.0 + if prompt.sas_ceremony_version != 1 {
@@ -69,8 +72,7 @@ pub fn height(ctx: &egui::Context, vm: &ViewModel, narrow: bool) -> f32 {
     } else {
         BASE_H + extra
     };
-    32.0 + (expanded + discovery_height(vm) + request_height(vm))
-        * ctx.animate_bool_with_time(egui::Id::new("dock-open"), vm.look.dock_open, 0.18)
+    32.0 + expanded + discovery_height(vm) + request_height(vm)
 }
 
 pub fn draw(
@@ -83,7 +85,7 @@ pub fn draw(
     actions: &mut Vec<Action>,
 ) {
     ui.painter().rect_filled(rect, 0.0, pal.card);
-    let desired = height(ui.ctx(), vm, narrow);
+    let desired = height(vm, narrow);
     let mut child = ui.new_child(UiBuilder::new().id_salt("pairing-scroll").max_rect(rect));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     egui::ScrollArea::vertical()
@@ -117,7 +119,7 @@ fn draw_content(
         egui::WidgetInfo::selected(
             egui::WidgetType::CollapsingHeader,
             ui.is_enabled(),
-            vm.look.dock_open,
+            vm.pairing.expanded,
             text(lang, Key::Pairing),
         )
     });
@@ -129,18 +131,17 @@ fn draw_content(
     let center = handle.center();
     let start = center.x - (label.size().x + 22.0) / 2.0;
     let chevron = Pos2::new(start + 5.0, center.y);
-    let direction = if vm.look.dock_open { 1.0 } else { -1.0 };
     painter.line_segment(
         [
-            chevron + Vec2::new(-4.0, -2.0 * direction),
-            chevron + Vec2::new(0.0, 2.0 * direction),
+            chevron + Vec2::new(-4.0, -2.0),
+            chevron + Vec2::new(0.0, 2.0),
         ],
         Stroke::new(1.5, pal.ink2),
     );
     painter.line_segment(
         [
-            chevron + Vec2::new(0.0, 2.0 * direction),
-            chevron + Vec2::new(4.0, -2.0 * direction),
+            chevron + Vec2::new(0.0, 2.0),
+            chevron + Vec2::new(4.0, -2.0),
         ],
         Stroke::new(1.5, pal.ink2),
     );
@@ -567,7 +568,7 @@ fn this_computer(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
 }
 
 /// A bind address is not necessarily an address another computer can use.
-fn remotely_usable_address(address: &str) -> bool {
+pub(super) fn remotely_usable_address(address: &str) -> bool {
     let address = address.trim();
     if address.is_empty() {
         return false;
@@ -1143,12 +1144,13 @@ mod tests {
             },
             LocalConfig::default(),
         );
-        let ctx = egui::Context::default();
-        assert_eq!(height(&ctx, &vm, false), 32.0 + BASE_H);
-        assert_eq!(height(&ctx, &vm, true), 32.0 + 376.0);
+        assert_eq!(height(&vm, false), 0.0);
+        vm.local(&Action::ToggleDock);
+        assert_eq!(height(&vm, false), 32.0 + BASE_H);
+        assert_eq!(height(&vm, true), 32.0 + 376.0);
         vm.pairing.details = true;
         assert_eq!(
-            height(&ctx, &vm, false),
+            height(&vm, false),
             32.0 + BASE_H,
             "no prompt, nothing to show"
         );
@@ -1156,7 +1158,7 @@ mod tests {
             sas_ceremony_version: 1,
             ..Default::default()
         });
-        assert_eq!(height(&ctx, &vm, false), 32.0 + BASE_H + 40.0 + DETAILS_H);
+        assert_eq!(height(&vm, false), 32.0 + BASE_H + 40.0 + DETAILS_H);
     }
 
     #[test]

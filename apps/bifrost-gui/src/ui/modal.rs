@@ -194,7 +194,7 @@ fn draw_contents(
     dialog.set_clip_rect(reveal.intersect(full));
     dialog.spacing_mut().item_spacing = Vec2::ZERO;
 
-    header(dialog, pal, lang, modal, rect, progress, actions);
+    header(dialog, pal, lang, modal, rect, actions);
     if let Some((galley, edge)) = clipboard_feedback {
         let top = rect.top() + HEAD_H;
         let painter = dialog.painter();
@@ -303,14 +303,13 @@ fn has_footer(modal: Modal) -> bool {
     matches!(modal, Modal::Pairs | Modal::Keys)
 }
 
-/// The header: the number, the title with its «load» line, and the close button.
+/// Keep the same icon and label as the section's launcher.
 fn header(
     ui: &mut egui::Ui,
     pal: &Palette,
     lang: Lang,
     modal: Modal,
     rect: Rect,
-    progress: f32,
     actions: &mut Vec<Action>,
 ) {
     let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEAD_H));
@@ -322,22 +321,14 @@ fn header(
         ],
         pal.hairline(),
     );
-    // The number box.
-    let num = Rect::from_min_size(
-        Pos2::new(head.min.x + 20.0, head.min.y + 16.0),
-        Vec2::splat(52.0),
+    widgets::paint_icon(
+        &painter,
+        super::section_icon(modal),
+        Pos2::new(head.left() + 34.0, head.center().y),
+        26.0,
+        pal.accent_ink,
     );
-    painter.rect(
-        num,
-        pal.rad_sm(),
-        pal.bg2,
-        pal.hairline(),
-        StrokeKind::Inside,
-    );
-    let galley = painter.layout_no_wrap(modal.num().to_owned(), font(20.0, fam::pixel()), pal.ink);
-    widgets::centre_galley(&painter, num, galley, pal.ink);
-    // Title and the «load» line: `bifrost layout [########################] ok · sub`.
-    let tx = num.max.x + 16.0;
+    let tx = head.left() + 64.0;
     let title_width = (head.max.x - 16.0 - 44.0 - 16.0 - tx).max(1.0);
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         if modal == Modal::Audio && rect.width() < 520.0 {
@@ -355,41 +346,16 @@ fn header(
     let title = painter.layout_job(title_job);
     let title_h = title.size().y;
     painter.galley(Pos2::new(tx, head.min.y + 16.0), title, pal.ink);
-    let filled = ((progress * 24.0).floor() as usize).min(24);
-    let bar = "#".repeat(filled);
-    let pad = " ".repeat(24 - filled);
-    let show_done = progress >= 1.0;
-    let mut job = egui::text::LayoutJob::default();
-    let mono = |color: Color32, family: egui::FontFamily| egui::text::TextFormat {
-        font_id: font(11.0, family),
-        color,
-        ..Default::default()
-    };
-    job.append(
-        &format!("{} [", modal.command()),
-        0.0,
-        mono(pal.ink2, fam::mono()),
-    );
-    job.append(&bar, 0.0, mono(pal.accent_ink, fam::mono()));
-    job.append(&pad, 0.0, mono(pal.ink2, fam::mono()));
-    job.append("] ", 0.0, mono(pal.ink2, fam::mono()));
-    if show_done {
-        job.append("ok", 0.0, mono(pal.ink, fam::mono_medium()));
-        job.append(
-            &format!(" · {}", modal.subtitle(lang)),
-            0.0,
-            mono(pal.ink2, fam::mono()),
+    let subtitle = modal.subtitle(lang);
+    if subtitle != modal.title(lang) {
+        let sub = painter.layout(
+            subtitle.to_owned(),
+            font(13.0, fam::sans()),
+            pal.ink2,
+            title_width,
         );
+        painter.galley(Pos2::new(tx, head.top() + title_h + 21.0), sub, pal.ink2);
     }
-    job.wrap.max_width = title_width;
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let load = painter.layout_job(job);
-    painter.galley(
-        Pos2::new(tx, head.min.y + 16.0 + title_h + 5.0),
-        load,
-        pal.ink2,
-    );
     // The close button.
     let close = Rect::from_min_size(
         Pos2::new(head.max.x - 16.0 - 44.0, head.min.y + 20.0),
@@ -398,6 +364,9 @@ fn header(
     let response = ui
         .interact(close, egui::Id::new("modal-x"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text(lang, Key::ClosePanel))
+    });
     let hover = response.hovered() || response.has_focus();
     painter.circle(
         close.center(),

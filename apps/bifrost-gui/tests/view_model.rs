@@ -2989,10 +2989,7 @@ fn the_map_names_the_operating_system_of_every_card_in_both_languages() {
     let peer = index_of(&vm, PEER_NODE);
     assert_eq!(model.nodes[this].os, "этот компьютер · Windows 11 25H2");
     assert_eq!(model.nodes[peer].os, "в сети · Ubuntu 24.04");
-    assert_eq!(
-        model.nodes[peer].focus, "",
-        "«в сети» moved onto the OS line and is not repeated below it"
-    );
+    assert_eq!(model.nodes[peer].focus, "в сети");
 
     vm.look.language = bifrost_gui::ui_text::Lang::En;
     let english = vm.map_model();
@@ -3006,10 +3003,7 @@ fn the_map_names_the_operating_system_of_every_card_in_both_languages() {
     let model = vm.map_model();
     assert!(!model.nodes[peer].online);
     assert_eq!(model.nodes[peer].os, "offline · Ubuntu 24.04");
-    assert_eq!(
-        model.nodes[peer].focus, "",
-        "«offline» is on the OS line and is not repeated below it"
-    );
+    assert_eq!(model.nodes[peer].focus, "offline");
 
     // A peer of a version that has no such field shows exactly what it showed before.
     let mut old = doc;
@@ -3305,12 +3299,12 @@ fn discovered_pairing_requests_permission_and_still_needs_sas() {
     };
     assert_eq!(request, Request::PairingRequest);
     assert_eq!(dial.address, peer.address);
-    vm.look.dock_open = false;
+    vm.pairing.expanded = false;
     vm.modal = Some(Modal::Pairs);
     vm.appearance_open = true;
     vm.local(&action);
     assert!(
-        vm.look.dock_open,
+        vm.pairing.expanded,
         "map and dock use the same action handler"
     );
     assert!(vm.modal.is_none());
@@ -3459,7 +3453,7 @@ fn topology_and_status_versions_feed_badges_without_guessing_unknown_peers() {
 #[test]
 fn incoming_request_reopens_dock_and_buttons_name_the_exact_requester() {
     let mut vm = view();
-    vm.look.dock_open = false;
+    vm.pairing.expanded = false;
     vm.modal = Some(Modal::Settings);
     vm.appearance_open = true;
     let prompt = protocol::ipc::IncomingPairingRequest {
@@ -3470,7 +3464,7 @@ fn incoming_request_reopens_dock_and_buttons_name_the_exact_requester() {
         ..Default::default()
     };
     vm.apply(event(Msg::IncomingPairingRequest(prompt.clone())));
-    assert!(vm.look.dock_open);
+    assert!(vm.pairing.expanded);
     assert!(vm.modal.is_none());
     assert!(!vm.appearance_open);
     assert_eq!(vm.incoming_pair_request, Some(prompt.clone()));

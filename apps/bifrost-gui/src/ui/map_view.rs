@@ -1,5 +1,7 @@
 //! The monitor map, draggable computers, links and quiet placement feedback.
 
+mod inspector;
+
 use std::time::Duration;
 
 use eframe::egui::{
@@ -26,11 +28,10 @@ struct Xf {
 }
 
 impl Xf {
+    /// Fit the screens, not a mostly empty nominal stage. Keep the centre anchored when
+    /// people move small layouts and leave space for the controls and unscaled captions.
     fn new(rect: Rect, zoom_percent: u16) -> Self {
-        let base = (((rect.width() - 48.0) / STAGE_W as f32)
-            .min((rect.height() - 110.0) / STAGE_H as f32))
-        .clamp(0.05, 1.0);
-        let s = base * f32::from(zoom_percent.clamp(ZOOM_MIN, ZOOM_MAX)) / 100.0;
+        let s = f32::from(zoom_percent.clamp(ZOOM_MIN, ZOOM_MAX)) / 100.0;
         Self {
             origin: rect.center() - Vec2::new(STAGE_W as f32, STAGE_H as f32) * (s / 2.0),
             s,
@@ -38,18 +39,34 @@ impl Xf {
     }
 
     fn fit(mut self, viewport: Rect, model: &MapModel) -> Self {
-        let bounds = model.nodes.iter().fold(
-            Rect::from_min_size(Pos2::ZERO, Vec2::new(STAGE_W as f32, STAGE_H as f32)),
-            |bounds, node| {
-                bounds.union(Rect::from_min_size(
-                    Pos2::new(node.at.x as f32, node.at.y as f32),
-                    Vec2::new(node.w as f32, node.h as f32 + 70.0),
-                ))
-            },
-        );
-        let ratio = (STAGE_W as f32 / bounds.width()).min(STAGE_H as f32 / bounds.height());
-        self.s *= ratio;
-        self.origin = viewport.center() - bounds.center().to_vec2() * self.s;
+        let stage = Vec2::new(STAGE_W as f32, STAGE_H as f32);
+        let mut bounds = Rect::from_center_size(Pos2::ZERO + stage * 0.5, stage * 0.38);
+        for node in &model.nodes {
+            bounds = bounds.union(Rect::from_min_size(
+                Pos2::new(node.at.x as f32, node.at.y as f32),
+                Vec2::new(node.w as f32, node.h as f32),
+            ));
+        }
+        let header = if viewport.height() > 380.0 {
+            80.0
+        } else {
+            60.0
+        };
+        let footer = if model
+            .nodes
+            .iter()
+            .any(|n| !n.update_badge.is_empty() || !n.game_guard_badge.is_empty())
+        {
+            104.0
+        } else {
+            56.0
+        };
+        let available = (viewport.size() - Vec2::new(72.0, header + footer)).max(Vec2::splat(56.0));
+        self.s *= (available.x / bounds.width())
+            .min(available.y / bounds.height())
+            .min(2.6);
+        self.origin = viewport.center() + Vec2::new(0.0, (header - footer) * 0.5)
+            - bounds.center().to_vec2() * self.s;
         self
     }
 
@@ -81,6 +98,7 @@ pub fn draw(
     actions: &mut Vec<Action>,
 ) -> Option<Duration> {
     let lang = vm.look.language;
+    let (rect, panel) = inspector::split(rect, st);
     let painter = ui.painter().with_clip_rect(rect);
     let mut cache = std::mem::take(&mut st.map_cache);
     let model = cache.get(vm);
@@ -181,7 +199,7 @@ pub fn draw(
         },
     );
 
-    header(&painter, pal, vm, rect);
+    header(ui, pal, vm, rect, actions);
     zoom_controls(ui, pal, vm, st, rect, actions);
 
     for link in &model.links {
@@ -311,7 +329,11 @@ pub fn draw(
         }
     }
     banner(ui, pal, vm, rect, actions);
-    properties(ui, pal, vm, st, model, rect, actions);
+    if let Some(panel) = panel {
+        inspector::show(ui, pal, vm, st, model, panel, actions);
+    } else if st.selected_display.is_some() || st.selected_bridge.is_some() {
+        ui.ctx().request_repaint();
+    }
     // A bridge has its own clock: a static or settled background must not stop its flow.
     // Animated layers freeze without scheduling frames when the map/window is inactive.
     st.map_shown = shown;
@@ -400,8 +422,8 @@ fn zoom_controls(
         UiBuilder::new()
             .id_salt("map-zoom")
             .max_rect(Rect::from_min_size(
-                rect.min + Vec2::new(24.0, 94.0),
-                Vec2::new(180.0, 36.0),
+                rect.left_bottom() + Vec2::new(16.0, -56.0),
+                Vec2::new(180.0, 44.0),
             ))
             .layout(Layout::left_to_right(Align::Center)),
     );
@@ -417,13 +439,29 @@ fn zoom_controls(
     {
         wanted = zoom_from_display(display - 5.0);
     }
-    widgets::text(
-        &mut controls,
-        &format!("{display:.0}%"),
-        12.0,
-        fam::mono(),
-        pal.ink2,
+    let fit = text(vm.look.language, Key::FitMonitors);
+    let response = controls.add(
+        egui::Label::new(
+            egui::RichText::new(format!("{display:.0}%"))
+                .font(font(12.0, fam::mono()))
+                .color(pal.ink),
+        )
+        .sense(Sense::click()),
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, fit));
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(fit)
+        .clicked()
+        && enabled
+    {
+        actions.push(Action::SetLook(Look {
+            zoom_percent: 100,
+            pan_x: 0,
+            pan_y: 0,
+            ..vm.look.clone()
+        }));
+    }
     if widgets::button(
         &mut controls,
         pal,
@@ -472,36 +510,66 @@ fn zoom_controls(
 }
 
 /// The map heading and monitor count.
-fn header(painter: &egui::Painter, pal: &Palette, vm: &ViewModel, rect: Rect) {
+fn header(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, rect: Rect, actions: &mut Vec<Action>) {
+    if !vm.connection.is_connected() {
+        return;
+    }
     let lang = vm.look.language;
-    let left = rect.min + Vec2::new(24.0, 20.0);
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        text(lang, Key::K01MONITORMAP),
-        0.0,
-        egui::text::TextFormat {
-            font_id: font(11.0, fam::mono()),
-            color: pal.ink2,
-            extra_letter_spacing: 0.77,
-            ..Default::default()
-        },
+    let mut bar = ui.new_child(
+        UiBuilder::new()
+            .id_salt("map-tools")
+            .max_rect(Rect::from_min_size(
+                rect.min + Vec2::new(24.0, 14.0),
+                Vec2::new(rect.width() - 48.0, 44.0),
+            ))
+            .layout(Layout::right_to_left(Align::Center)),
     );
-    let cap = painter.layout_job(job);
-    let cap_h = cap.size().y;
-    painter.galley(left, cap, pal.ink2);
-    let mut job = egui::text::LayoutJob::default();
-    job.append(
-        &vm.map_title(),
-        0.0,
-        egui::text::TextFormat {
-            font_id: font(30.0, fam::sans_medium()),
-            color: pal.ink,
-            extra_letter_spacing: -0.75,
-            ..Default::default()
-        },
-    );
-    let title = painter.layout_job(job);
-    painter.galley(Pos2::new(left.x, left.y + cap_h + 8.0), title, pal.ink);
+    if !vm.pairing.expanded && rect.width() >= 500.0 {
+        let resume = vm.incoming_pair_request.is_some()
+            || vm.pairing.window.is_some()
+            || vm.pairing.prompt.is_some()
+            || vm.pairing.dialing
+            || vm.pairing.paired.is_some();
+        let label = text(
+            lang,
+            if resume {
+                Key::ContinuePairing
+            } else {
+                Key::AddComputer
+            },
+        );
+        let kind = if resume || vm.editor.nodes.len() < 2 {
+            Kind::Hot
+        } else {
+            Kind::Plain
+        };
+        if widgets::button(&mut bar, pal, label, kind, true).clicked() {
+            actions.push(Action::ToggleDock);
+        }
+    }
+    bar.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(vm.map_title())
+                    .font(font(
+                        if rect.width() < 720.0 { 18.0 } else { 22.0 },
+                        fam::sans_semibold(),
+                    ))
+                    .color(pal.ink),
+            )
+            .truncate(),
+        );
+    });
+    if rect.height() > 380.0 && rect.width() > 550.0 && vm.editor.nodes.len() > 1 {
+        let hint = ui.painter().layout(
+            text(lang, Key::ArrangeMonitors).into(),
+            font(13.0, fam::sans()),
+            pal.ink2,
+            rect.width() - 48.0,
+        );
+        ui.painter()
+            .galley(rect.min + Vec2::new(24.0, 60.0), hint, pal.ink2);
+    }
 }
 
 /// Where a link is drawn: its model points, carried along with the computers at its two ends
@@ -1151,181 +1219,6 @@ fn parse_diagonal(value: &str) -> Option<f64> {
         .filter(|value| value.is_finite() && (3.0..=120.0).contains(value))
 }
 
-fn properties(
-    ui: &egui::Ui,
-    pal: &Palette,
-    vm: &ViewModel,
-    st: &mut UiState,
-    model: &MapModel,
-    clip: Rect,
-    actions: &mut Vec<Action>,
-) {
-    if vm.modal.is_some() || vm.appearance_open || st.display_resize.is_some() {
-        return;
-    }
-    if (st.selected_display.is_some() || st.selected_bridge.is_some())
-        && !egui::Popup::is_any_open(ui.ctx())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
-        st.selected_display = None;
-        st.selected_bridge = None;
-        return;
-    }
-    let lang = vm.look.language;
-    let clip = popup_bounds(clip);
-    let mut open = true;
-    let width = (clip.width() - 24.0).clamp(80.0, 280.0);
-    if let Some((node_id, display_id)) = st.selected_display.clone() {
-        let Some(mon) = model
-            .nodes
-            .iter()
-            .find(|n| n.node_id == node_id)
-            .and_then(|n| n.mons.iter().find(|m| m.display_id == display_id))
-        else {
-            st.selected_display = None;
-            return;
-        };
-        egui::Window::new(text(lang, Key::DisplaySize))
-            .id(egui::Id::new("display-properties"))
-            .open(&mut open)
-            .constrain_to(clip)
-            .default_pos(clip.left_top() + Vec2::splat(12.0))
-            .default_width(width)
-            .max_width(width)
-            .resizable(false)
-            .collapsible(false)
-            .show(ui.ctx(), |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height((clip.height() - 80.0).max(40.0))
-                    .show(ui, |ui| {
-                        ui.set_max_width(width);
-                        let source = match mon.size_source {
-                            "auto" => Key::SizeSourceAuto,
-                            "manual" => Key::SizeSourceManual,
-                            _ => Key::SizeSourceUnknown,
-                        };
-                        ui.label(text(lang, Key::SizeSource));
-                        ui.label(text(lang, source));
-                        ui.label(text(lang, Key::DiagonalInches));
-                        let id = egui::Id::new(("display-diagonal", &node_id, &display_id));
-                        let mut value = ui
-                            .ctx()
-                            .data_mut(|d| d.get_temp::<String>(id))
-                            .unwrap_or_else(|| {
-                                mon.diagonal_inches
-                                    .map(|v| format!("{v:.2}"))
-                                    .unwrap_or_default()
-                            });
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut value)
-                                .desired_width(width - 24.0)
-                                .hint_text(text(lang, Key::SizeSourceUnknown)),
-                        );
-                        let parsed = parse_diagonal(&value);
-                        if !value.is_empty() && parsed.is_none() {
-                            ui.colored_label(pal.accent_ink, text(lang, Key::InvalidDiagonal));
-                        }
-                        let apply = ui
-                            .add_enabled(
-                                parsed.is_some(),
-                                egui::Button::new(text(lang, Key::ApplyDisplaySize)),
-                            )
-                            .clicked()
-                            || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                        if let Some(inches) = parsed.filter(|_| apply) {
-                            actions.push(Action::SetDisplayDiagonal {
-                                node_id: node_id.clone(),
-                                display_id: display_id.clone(),
-                                inches,
-                            });
-                        }
-                        ui.ctx().data_mut(|d| d.insert_temp(id, value));
-                        if ui.button(text(lang, Key::ResetDisplaySize)).clicked() {
-                            actions.push(Action::ResetDisplaySize {
-                                node_id: node_id.clone(),
-                                display_id: display_id.clone(),
-                            });
-                            ui.ctx().data_mut(|d| d.remove::<String>(id));
-                        }
-                        ui.separator();
-                        ui.label(text(lang, Key::DisplaySizeMapOnly));
-                        ui.label(text(lang, Key::ShiftDragDisplay));
-                        for link in model.links.iter().filter(|link| {
-                            (model.nodes[link.a].node_id == node_id
-                                && model.nodes[link.a].mons[link.a_display].display_id
-                                    == display_id)
-                                || (model.nodes[link.b].node_id == node_id
-                                    && model.nodes[link.b].mons[link.b_display].display_id
-                                        == display_id)
-                        }) {
-                            ui.separator();
-                            ui.label(bridge_description(model, link, lang));
-                            if ui
-                                .button(text(
-                                    lang,
-                                    if link.disabled {
-                                        Key::EnableBridge
-                                    } else {
-                                        Key::DisableBridge
-                                    },
-                                ))
-                                .clicked()
-                            {
-                                actions.push(Action::SetBridgeEnabled {
-                                    link_id: link.id.clone(),
-                                    enabled: link.disabled,
-                                });
-                            }
-                        }
-                    });
-            });
-        if !open {
-            st.selected_display = None;
-        }
-    } else if let Some(id) = st.selected_bridge.clone() {
-        let Some(link) = model.links.iter().find(|link| link.bridge_id == id) else {
-            st.selected_bridge = None;
-            return;
-        };
-        egui::Window::new(text(lang, Key::BridgeProperties))
-            .id(egui::Id::new("bridge-properties"))
-            .open(&mut open)
-            .constrain_to(clip)
-            .default_pos(clip.left_top() + Vec2::splat(12.0))
-            .default_width(width)
-            .max_width(width)
-            .resizable(false)
-            .collapsible(false)
-            .show(ui.ctx(), |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height((clip.height() - 80.0).max(40.0))
-                    .show(ui, |ui| {
-                        ui.label(bridge_description(model, link, lang));
-                        ui.label(text(lang, Key::BridgeAllSegments));
-                        if ui
-                            .button(text(
-                                lang,
-                                if link.disabled {
-                                    Key::EnableBridge
-                                } else {
-                                    Key::DisableBridge
-                                },
-                            ))
-                            .clicked()
-                        {
-                            actions.push(Action::SetBridgeEnabled {
-                                link_id: link.id.clone(),
-                                enabled: link.disabled,
-                            });
-                        }
-                    });
-            });
-        if !open {
-            st.selected_bridge = None;
-        }
-    }
-}
-
 fn monitor_rect(at: Pos2, r: crate::map::Rect, s: f32) -> Rect {
     Rect::from_min_size(
         at + Vec2::new(r.x as f32 * s, r.y as f32 * s),
@@ -1631,9 +1524,8 @@ fn node_ui(
     let s = xf.s;
     let fs = s.clamp(0.8, 1.0);
     let k = if node.online { 1.0 } else { 0.62 };
-    // Use the fitted on-screen scale: small windows need the same decluttering as zooming out.
-    let identifiers = ((s - 0.4) / 0.1).clamp(0.0, 1.0);
-    let details = ((s - 0.75) / 0.15).clamp(0.0, 1.0);
+    // Names and online state remain readable even when space for each display is limited.
+    let details = if node.w as f32 * s >= 68.0 { 1.0 } else { 0.0 };
     let system_hot = enabled
         && (ui
             .input(|i| i.pointer.hover_pos())
@@ -1661,10 +1553,14 @@ fn node_ui(
                 Sense::hover()
             },
         );
-        response.clone().on_hover_ui(|ui| {
-            ui.label(&node.name);
-            ui.label(&node.app_version);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                enabled,
+                format!("{} · {}", node.name, mon.num),
+            )
         });
+        response.clone().on_hover_text(&node.name);
         if enabled
             && (response.clicked()
                 || response.secondary_clicked()
@@ -1777,15 +1673,23 @@ fn node_ui(
             painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
         }
 
-        // Contents: number and tag on the first row, resolution at the bottom.
-        let clipped = painter.with_clip_rect(rect.shrink(2.0));
-        let mut numbers = clipped.clone();
-        numbers.multiply_opacity(((s - 0.3) / 0.1).clamp(0.0, 1.0));
-        let num = numbers.layout_no_wrap(mon.num.clone(), font(10.5 * fs, fam::mono()), pal.ink);
-        numbers.galley(rect.min + Vec2::new(9.0 * fs, 7.0 * fs), num, pal.ink);
-        let mut clipped = clipped;
+        // Display numbers are stable visual handles. Technical details live in the inspector.
+        let mut clipped = painter.with_clip_rect(rect.shrink(2.0));
+        if rect.width() >= 26.0 && rect.height() >= 20.0 {
+            let px = (rect.height() * 0.19)
+                .min(rect.width() * 0.18)
+                .clamp(10.0, 26.0);
+            let ink = if node.target {
+                pal.accent_ink
+            } else {
+                pal.ink2
+            };
+            let number =
+                clipped.layout_no_wrap(mon.num.clone(), font(px, fam::pixel()), fade(ink, k));
+            widgets::centre_galley(&clipped, rect, number, ink);
+        }
         clipped.multiply_opacity(details);
-        if details > 0.0 && !mon.tag.is_empty() {
+        if details > 0.0 && !mon.tag.is_empty() && rect.width() > 80.0 && rect.height() > 62.0 {
             let (ink, edge, fill) = if node.target {
                 (pal.accent_ink, pal.accent, pal.accent_soft)
             } else {
@@ -1806,33 +1710,20 @@ fn node_ui(
             );
             clipped.galley(tag_rect.min + Vec2::new(7.0 * fs, 1.0), tag, ink);
         }
-        if details > 0.0 {
-            let res =
-                clipped.layout_no_wrap(mon.res.clone(), font(10.5 * fs, fam::mono()), pal.ink);
-            clipped.galley(
-                Pos2::new(rect.min.x + 9.0 * fs, rect.max.y - 7.0 * fs - res.size().y),
-                res,
-                pal.ink,
-            );
-        }
     }
 
-    // The caption: name, system line, who has the keyboard.
-    if identifiers <= 0.0 {
-        return;
-    }
+    // The caption stays anchored to the monitor rather than the whole stage.
     // A long hostname/subtitle must not extend into a neighbouring computer's caption.
     let caption_rect = caption_rect(at, node, s);
-    let mut painter = painter.with_clip_rect(
+    let painter = painter.with_clip_rect(
         caption_rect
             .intersect(caption_clip)
             .intersect(painter.clip_rect()),
     );
-    painter.multiply_opacity(identifiers);
     let top = at.y + node.h as f32 * s + 10.0 * fs;
     let mut name_job = egui::text::LayoutJob::simple_singleline(
         node.name.clone(),
-        font(13.0 * fs, fam::sans_semibold()),
+        font(15.0 * fs, fam::sans_semibold()),
         fade(pal.ink, k),
     );
     name_job.wrap.max_width = (painter.clip_rect().width() - 12.0 * fs).max(1.0);
@@ -1851,7 +1742,6 @@ fn node_ui(
     if details <= 0.0 {
         return;
     }
-    painter.multiply_opacity(details);
     for badge_text in [&node.game_guard_badge, &node.update_badge]
         .into_iter()
         .filter(|text| !text.is_empty())
@@ -1878,26 +1768,21 @@ fn node_ui(
         }
         y += size.y + 1.0;
     }
-    for (text, color, family) in [
-        (node.os.as_str(), pal.ink2, fam::mono()),
-        (
-            node.focus.as_str(),
-            if node.target {
-                pal.accent_ink
-            } else {
-                pal.ink2
-            },
-            fam::mono_medium(),
-        ),
-    ] {
-        if text.is_empty() {
-            continue;
-        }
-        let galley =
-            painter.layout_no_wrap(text.to_owned(), font(10.5 * fs, family), fade(color, k));
-        let h = galley.size().y;
-        painter.galley(Pos2::new(at.x, y), galley, color);
-        y += h + 1.0;
+    if !node.focus.is_empty() {
+        let ink = if node.target {
+            pal.accent_ink
+        } else {
+            pal.ink2
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            node.focus.clone(),
+            font(12.0 * fs, fam::sans_medium()),
+            ink,
+        );
+        job.wrap.max_width = painter.clip_rect().width().max(1.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        painter.galley(Pos2::new(at.x, y + 2.0), painter.layout_job(job), ink);
     }
 }
 
@@ -3112,7 +2997,7 @@ mod transform_tests {
         let now = std::time::Instant::now();
         let mut st = UiState::new(now);
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 708.0));
-        let xf = Xf::new(rect, 100);
+        let xf = Xf::new(rect, 100).fit(rect, &vm.map_model());
         let start = xf.p(link.from.x - 1.0, link.a_span.0 + 1.0);
         let end = start + Vec2::new(0.0, 20.0);
         let mut drops = 0;
@@ -3734,7 +3619,7 @@ mod transform_tests {
         let mut st = UiState::new(now);
         let pal = Palette::of(vm.look.theme);
         let map = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 708.0));
-        let xf = Xf::new(map, vm.look.zoom_percent);
+        let xf = Xf::new(map, vm.look.zoom_percent).fit(map, &vm.map_model());
         // Remains inside the card throughout its 40-stage-unit glide.
         let pointer = xf.p(400.0, 150.0);
         let card_id = egui::Id::new(("mon", &vm.editor.nodes[0].node_id, 0usize));

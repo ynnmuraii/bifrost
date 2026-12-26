@@ -34,7 +34,7 @@ pub fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([960.0, 720.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_title(crate::TITLE)
             .with_app_id("bifrost")
             .with_icon(egui::IconData {
@@ -158,7 +158,7 @@ impl eframe::App for GuiApp {
                 origin = "a native close request (the title bar's X, Alt+F4, a taskbar close)",
                 tray_ready,
                 ?decision,
-                dock_open = self.bridge.view().look.dock_open,
+                pairing_visible = self.bridge.view().pairing.expanded,
                 modal = ?self.bridge.view().modal,
                 "the window was asked to close"
             );

@@ -117,7 +117,7 @@ fn main() -> std::process::ExitCode {
                     let mut view = phantom_mockup(theme, lang, false);
                     view.pairing = Default::default();
                     view.modal = (state == "settings").then_some(Modal::Settings);
-                    view.look.dock_open = state != "settings";
+                    view.pairing.expanded = state != "settings";
                     if let Some(status) = &mut view.status {
                         status.accept_pairing_requests = true;
                     }
@@ -340,15 +340,27 @@ fn main() -> std::process::ExitCode {
         } else {
             states.push((format!("{prefix}-main-{tag}"), mockup(theme, None, lang)));
             states.push((
+                format!("{prefix}-inspector-{tag}"),
+                mockup(theme, None, lang),
+            ));
+            states.push((
                 format!("{prefix}-main-window-{tag}"),
                 with_window(mockup(theme, None, lang)),
             ));
             let mut appearance = mockup(theme, None, lang);
             appearance.appearance_open = true;
             states.push((format!("{prefix}-appearance-{tag}"), appearance));
-            let mut collapsed = mockup(theme, None, lang);
-            collapsed.look.dock_open = false;
-            states.push((format!("{prefix}-collapsed-{tag}"), collapsed));
+            let mut pairing = mockup(theme, None, lang);
+            pairing.apply(event(Msg::PairingPrompt(ipc::PairingPrompt {
+                attempt_id: vec![7; 16],
+                peer_name: "LAPTOP".to_owned(),
+                sas_code: "482913".to_owned(),
+                local_fingerprint: "2C19 E07B 5A3F 8D61 …".to_owned(),
+                peer_fingerprint: "7F3A 91C2 0B6E D4A8 …".to_owned(),
+                sas_ceremony_version: 1,
+            })));
+            pairing.pairing.details = true;
+            states.push((format!("{prefix}-pairing-{tag}"), pairing));
             let mut offline = mockup(theme, None, lang);
             offline.on_disconnected("Служба недоступна — автономный снимок".to_owned());
             states.push((format!("{prefix}-offline-{tag}"), offline));
@@ -380,7 +392,7 @@ fn main() -> std::process::ExitCode {
             // The main screen is shot as a live window — the field simulating, the ribbon of
             // «ASCII-изолиния» flowing — and the rest as they are when nothing moves.
             let live = name.ends_with(&format!("main-{tag}"));
-            for size in SIZES {
+            for size in SIZES.into_iter().chain([[960, 720], [760, 520]]) {
                 let filename = format!("{name}-{}x{}.png", size[0], size[1]);
                 if filter
                     .as_ref()
@@ -389,7 +401,20 @@ fn main() -> std::process::ExitCode {
                     continue;
                 }
                 let file = dir.join(filename);
-                match shoot(state.clone(), &file, size, live) {
+                let selection = name
+                    .ends_with(&format!("inspector-{tag}"))
+                    .then(|| MapShotSelection::Display(WORKSTATION.to_owned(), "DISPLAY1".into()));
+                match shoot_frame(
+                    state.clone(),
+                    &file,
+                    size,
+                    live,
+                    None,
+                    None,
+                    None,
+                    None,
+                    selection,
+                ) {
                     Ok(()) => {
                         println!("{}", file.display());
                         written += 1;
@@ -806,7 +831,7 @@ fn map_edges_physical_shots(
                     vm.look.zoom_percent = 100;
                     vm.look.pan_x = 0;
                     vm.look.pan_y = 0;
-                    vm.look.dock_open = false;
+                    vm.pairing.expanded = false;
                     vm.pairing.prompt = None;
                     vm.pairing.details = false;
                     if let Some(status) = vm.status.as_mut() {
@@ -1465,7 +1490,7 @@ fn discovery_shots(dir: &Path) -> std::process::ExitCode {
         for (lang_tag, lang) in [("ru", ui_text::Lang::Ru), ("en", ui_text::Lang::En)] {
             for empty in [false, true] {
                 let mut vm = mockup(theme, None, lang);
-                vm.look.dock_open = true;
+                vm.pairing.expanded = true;
                 vm.pairing.prompt = None;
                 vm.pairing.details = false;
                 if !empty {
@@ -1648,7 +1673,7 @@ fn phantom_shots(dir: &Path) -> std::process::ExitCode {
 
 fn phantom_mockup(theme: Theme, lang: ui_text::Lang, vertical: bool) -> ViewModel {
     let mut vm = mockup(theme, None, lang);
-    vm.look.dock_open = true;
+    vm.pairing.expanded = true;
     vm.look.zoom_percent = 100;
     vm.look.pan_x = 0;
     vm.look.pan_y = 0;
@@ -1902,16 +1927,6 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         ],
         ..Default::default()
     })));
-    // Waiting for the code to compare, as the mockup's dock shows it.
-    vm.apply(event(Msg::PairingPrompt(ipc::PairingPrompt {
-        attempt_id: vec![7; 16],
-        peer_name: "LAPTOP".to_owned(),
-        sas_code: "482913".to_owned(),
-        local_fingerprint: "2C19 E07B 5A3F 8D61 …".to_owned(),
-        peer_fingerprint: "7F3A 91C2 0B6E D4A8 …".to_owned(),
-        sas_ceremony_version: 1,
-    })));
-    vm.pairing.details = true;
     if let Some(modal) = modal {
         vm.local(&Action::ToggleModal(modal));
     }

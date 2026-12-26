@@ -108,19 +108,6 @@ impl Modal {
         Modal::Audio,
     ];
 
-    /// The two-digit number of the section.
-    pub const fn num(self) -> &'static str {
-        match self {
-            Modal::Pairs => "01",
-            Modal::Keys => "02",
-            Modal::Clip => "03",
-            Modal::Diag => "04",
-            Modal::Settings => "05",
-            Modal::Appearance => "06",
-            Modal::Audio => "07",
-        }
-    }
-
     /// The title of the section.
     pub fn title(self, lang: Lang) -> &'static str {
         match self {
@@ -134,20 +121,7 @@ impl Modal {
         }
     }
 
-    /// The «command» of the terminal-style header line.
-    pub const fn command(self) -> &'static str {
-        match self {
-            Modal::Pairs => "bifrost peers",
-            Modal::Keys => "bifrost keys",
-            Modal::Clip => "bifrost clip",
-            Modal::Diag => "bifrost diag",
-            Modal::Settings => "bifrost config",
-            Modal::Appearance => "bifrost theme",
-            Modal::Audio => "bifrost audio",
-        }
-    }
-
-    /// The caption after the progress bar.
+    /// Short explanation shown under the section title.
     pub fn subtitle(self, lang: Lang) -> &'static str {
         match self {
             Modal::Pairs => text(lang, Key::WhoThisComputerTrusts),
@@ -734,6 +708,8 @@ pub struct Inflight {
 /// The pairing screen's state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Pairing {
+    /// Temporary UI, not a preference to reopen at every launch.
+    pub expanded: bool,
     /// The last `PairingWindow` the core pushed (`open: false` clears it).
     pub window: Option<ipc::PairingWindow>,
     /// The six-digit confirmation of ADR-010, waiting for an answer.
@@ -1616,7 +1592,7 @@ impl ViewModel {
                 if self.incoming_pair_request.is_some() {
                     self.modal = None;
                     self.appearance_open = false;
-                    self.look.dock_open = true;
+                    self.pairing.expanded = true;
                 }
             }
             Msg::OutgoingPairingRequest(request) => {
@@ -1628,6 +1604,7 @@ impl ViewModel {
                     self.reset_pairing_flow();
                 }
                 self.pairing.ceremony_id = ceremony_id;
+                self.pairing.expanded = true;
                 self.push_log(fill(
                     lang,
                     Key::PairingOffersACodeToCompare,
@@ -1924,6 +1901,9 @@ impl ViewModel {
             ));
             self.pairing.window_deadline =
                 Some(Instant::now() + Duration::from_secs(u64::from(window.seconds_remaining)));
+            if self.pairing.window.is_none() {
+                self.pairing.expanded = true;
+            }
             self.pairing.window = Some(window);
         } else {
             self.push_log("Окно сопряжения закрыто");
@@ -2679,13 +2659,13 @@ impl ViewModel {
                 self.appearance_open = !self.appearance_open;
                 self.modal = None;
             }
-            Action::ToggleDock => self.look.dock_open = !self.look.dock_open,
+            Action::ToggleDock => self.pairing.expanded = !self.pairing.expanded,
             // «Открыть окно сопряжения»: the window of the rail closes and the dock, which
             // shows the address and the code, is brought out if it was folded.
             Action::StartPairing { .. } => {
                 self.modal = None;
                 self.appearance_open = false;
-                self.look.dock_open = true;
+                self.pairing.expanded = true;
             }
             Action::SetClipboard(enabled) => self.settings.clipboard_pending = Some(*enabled),
             Action::SetClipboardImages(enabled) => {
@@ -2757,6 +2737,7 @@ impl ViewModel {
                 self.look.hidden_discovered.remove(node_id);
             }
             Action::DonePairing => {
+                self.pairing.expanded = false;
                 self.pairing.paired = None;
                 self.pairing.ceremony_id = None;
             }
@@ -2764,7 +2745,7 @@ impl ViewModel {
                 self.reset_pairing_flow();
                 self.modal = None;
                 self.appearance_open = false;
-                self.look.dock_open = true;
+                self.pairing.expanded = true;
                 self.pairing.paired = None;
             }
             Action::AnswerPairingRequest { accept: true, .. } => {
@@ -2774,7 +2755,7 @@ impl ViewModel {
                 self.reset_pairing_flow();
                 self.modal = None;
                 self.appearance_open = false;
-                self.look.dock_open = true;
+                self.pairing.expanded = true;
                 self.pairing.address = address.clone();
                 self.pairing.dialing = true;
                 self.pairing.paired = None;

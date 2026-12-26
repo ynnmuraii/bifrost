@@ -1537,9 +1537,8 @@ impl ViewModel {
                 text(lang, Key::TheDisplaysHaveNotArrivedYet).to_owned()
             } else if is_target {
                 text(lang, Key::InputHere2).to_owned()
-            } else if !node.system_name.is_empty() && this != Some(i) {
-                // «в сети»/«офлайн» is already on the OS line of this card.
-                String::new()
+            } else if this == Some(i) {
+                text(lang, Key::ThisComputer).to_owned()
             } else if !node.online {
                 text(lang, Key::Offline2).to_owned()
             } else {

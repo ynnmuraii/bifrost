@@ -35,7 +35,7 @@ fn audit_legacy_pairing_shows_a_localized_warning() {
                 let mut vm = connected();
                 vm.look.language = lang;
                 vm.look.theme = theme;
-                vm.look.dock_open = true;
+                vm.pairing.expanded = true;
                 let mut prompt = pairing_prompt();
                 prompt.sas_ceremony_version = version;
                 vm.apply(event(Msg::PairingPrompt(prompt)));
@@ -106,7 +106,7 @@ fn pairing_confirmation_is_reachable_and_activatable_by_keyboard() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         let mut vm = connected();
         vm.look.language = lang;
-        vm.look.dock_open = true;
+        vm.pairing.expanded = true;
         let prompt = pairing_prompt();
         vm.apply(event(Msg::PairingPrompt(prompt.clone())));
         let mut harness = Harness::new();
@@ -199,7 +199,7 @@ fn outgoing_request_wait_has_a_real_cancel_action() {
         state: "waiting".into(),
         ..Default::default()
     });
-    vm.look.dock_open = true;
+    vm.pairing.expanded = true;
     let mut harness = Harness::new();
     harness.settle(&vm, false);
     let at = text_position(
@@ -433,8 +433,8 @@ fn connected() -> ViewModel {
 }
 
 #[test]
-fn the_main_screen_shows_the_top_bar_the_map_the_dock_and_the_rail() {
-    let vm = connected();
+fn the_main_screen_prioritises_screens_and_reserves_pairing_for_add_computer() {
+    let mut vm = connected();
     let mut harness = Harness::new();
     let frame = harness.settle(&vm, false);
     expect(
@@ -442,15 +442,31 @@ fn the_main_screen_shows_the_top_bar_the_map_the_dock_and_the_rail() {
         &[
             "BIFROST",
             "Ввод здесь",
-            "192.168.1.24",
-            "этот компьютер",
-            "01 — КАРТА МОНИТОРОВ",
             "2 компьютера · 2 экрана",
             "Workstation",
             "linux-box",
-            "1920×1080",
             "ввод здесь",
             "в сети",
+            "Добавить компьютер",
+        ],
+    );
+    for hidden in [
+        "192.168.1.24",
+        ":47901",
+        "1920×1080",
+        "ОКНО СОПРЯЖЕНИЯ",
+        "КОД СОПРЯЖЕНИЯ",
+    ] {
+        assert!(!shows(&frame, hidden), "{hidden}");
+    }
+    let at = text_position(&mut harness, &vm, "Добавить компьютер");
+    let clicked = harness.frame(&vm, false, SIZE, click_at(at));
+    assert!(clicked.output.actions.contains(&Action::ToggleDock));
+    vm.local(&Action::ToggleDock);
+    let frame = harness.settle(&vm, false);
+    expect(
+        &frame,
+        &[
             "ЭТОТ КОМПЬЮТЕР",
             "ОКНО СОПРЯЖЕНИЯ",
             "ПОДКЛЮЧИТЬСЯ ПО АДРЕСУ",
@@ -458,9 +474,10 @@ fn the_main_screen_shows_the_top_bar_the_map_the_dock_and_the_rail() {
             "Открыть окно сопряжения",
             "Подключиться",
             "Код появится после подключения",
+            "192.168.1.24",
+            ":47901",
         ],
     );
-    assert!(shows(&frame, ":47901"), "the port the other computer dials");
     for removed in [
         "Связь краёв",
         "Сюда идёт ввод",
@@ -514,13 +531,12 @@ fn empty_and_disabled_discovery_preserve_map_labels_and_manual_pairing() {
     for enabled in [true, false] {
         let mut vm = connected();
         vm.status.as_mut().unwrap().discovery_enabled = enabled;
+        vm.local(&Action::ToggleDock);
         let mut harness = Harness::new();
         let frame = harness.settle(&vm, false);
         expect(
             &frame,
             &[
-                "этот компьютер",
-                "1920×1080",
                 "ПОДКЛЮЧИТЬСЯ ПО АДРЕСУ",
                 ui_text::text(
                     vm.look.language,
@@ -563,6 +579,7 @@ fn discovered_rows_keep_identity_and_manual_pairing_visible() {
                         supports_pairing_requests: true,
                     },
                 ];
+                vm.local(&Action::ToggleDock);
                 let address = "192.168.1.60:47901";
                 vm.pairing.address = address.to_owned();
                 let mut harness = Harness::new();
@@ -645,15 +662,89 @@ fn a_link_whose_display_is_missing_is_named_on_the_map() {
 }
 
 #[test]
+fn a_monitor_opens_its_details_without_covering_the_map_even_in_the_smallest_window() {
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        for size in [egui::vec2(760.0, 520.0), SIZE] {
+            let mut harness = Harness::new();
+            let id = egui::Id::new(("mon", &SELF_NODE.to_owned(), 0_usize));
+            harness.frame(&vm, false, size, vec![]);
+            let frame = harness.frame(&vm, false, size, vec![]);
+            for section in Modal::ALL {
+                let name = section.title(lang);
+                let caption = frame
+                    .visible_texts
+                    .iter()
+                    .find(|(t, _)| t == name)
+                    .unwrap_or_else(|| panic!("missing navigation: {name}"))
+                    .1;
+                assert!(
+                    caption.right() <= size.x && caption.bottom() <= size.y,
+                    "{caption:?}"
+                );
+            }
+            let screen = harness.ctx.read_response(id).unwrap().rect;
+            let original_width = screen.width();
+            assert!(
+                screen.width() > size.x * 0.215,
+                "the map should use the available width"
+            );
+            harness.frame(&vm, false, size, click_at(screen.center()));
+            // The context exposes the last completed hit pass after run_ui. Resolve it
+            // against the same split layout as the painted text, not the pre-click map.
+            harness.frame(&vm, false, size, vec![]);
+            let frame = harness.frame(&vm, false, size, vec![]);
+            let screen = harness.ctx.read_response(id).unwrap().rect;
+            let resolution = frame
+                .visible_texts
+                .iter()
+                .find(|(label, _)| label.contains("1920×1080"))
+                .expect("resolution in inspector")
+                .1;
+            let number = frame
+                .visible_texts
+                .iter()
+                .find(|(label, _)| label == "01")
+                .expect("the selected monitor remains visible")
+                .1;
+            assert!(
+                screen.contains(number.center()),
+                "{size:?}: hit {screen:?} number {number:?}"
+            );
+            assert!(
+                if size.x < 960.0 {
+                    resolution.top() >= screen.bottom()
+                } else {
+                    resolution.left() >= screen.right()
+                },
+                "{size:?}: inspector {resolution:?} overlaps hit {screen:?}"
+            );
+            assert!(frame
+                .visible_texts
+                .iter()
+                .any(|(label, _)| label.contains(&vm.config.listen_address)));
+            assert!(harness.ctx.memory(|m| m.top_modal_layer().is_none()));
+            harness.frame(&vm, false, size, vec![key(egui::Key::Escape)]);
+            harness.frame(&vm, false, size, vec![]);
+            harness.frame(&vm, false, size, vec![]);
+            assert_eq!(
+                harness.ctx.read_response(id).unwrap().rect.width(),
+                original_width
+            );
+        }
+    }
+}
+
+#[test]
 fn collapsed_pairing_keeps_only_its_clear_expand_handle() {
     let mut vm = connected();
-    vm.look.dock_open = false;
+    vm.pairing.expanded = false;
     let mut harness = Harness::new();
     let frame = harness.settle(&vm, false);
-    expect(&frame, &["Сопряжение"]);
+    expect(&frame, &["Добавить компьютер"]);
     assert!(!shows(&frame, "Открыть окно сопряжения"));
-    assert!(!shows(&frame, "Сопряжение  ?"));
-    let at = egui::pos2((SIZE.x - 64.0) / 2.0, SIZE.y - 16.0);
+    let at = text_position(&mut harness, &vm, "Добавить компьютер");
     let frame = harness.frame(&vm, false, SIZE, click_at(at));
     assert!(frame.output.actions.contains(&Action::ToggleDock));
 }
@@ -661,7 +752,7 @@ fn collapsed_pairing_keeps_only_its_clear_expand_handle() {
 #[test]
 fn opening_pairing_from_modal_keeps_root_viewport_and_expands_dock() {
     let mut vm = connected();
-    vm.look.dock_open = false;
+    vm.pairing.expanded = false;
     vm.local(&Action::ToggleModal(Modal::Pairs));
     let mut harness = Harness::new();
     harness.settle(&vm, false);
@@ -676,7 +767,7 @@ fn opening_pairing_from_modal_keeps_root_viewport_and_expands_dock() {
     for action in frame.output.actions {
         vm.local(&action);
     }
-    assert!(vm.look.dock_open);
+    assert!(vm.pairing.expanded);
     assert_eq!(vm.modal, None);
     for _ in 0..20 {
         harness.now += Duration::from_millis(16);
@@ -1262,7 +1353,7 @@ fn clicking_the_rail_opens_a_section_and_the_theme_button_asks_for_the_other_the
     let mut harness = Harness::new();
     harness.settle(&vm, false);
 
-    // Persistent rail captions leave the icon centred in the 120 px rail.
+    // Both the icon and the adjacent title activate the section.
     let frame = harness.frame(
         &vm,
         false,
@@ -1318,6 +1409,7 @@ fn clicking_the_rail_opens_a_section_and_the_theme_button_asks_for_the_other_the
 #[test]
 fn the_dial_button_sends_the_typed_address_and_map_commands_are_absent() {
     let mut vm = connected();
+    vm.local(&Action::ToggleDock);
     vm.pairing.address = "192.168.1.10:47901".to_owned();
     let mut harness = Harness::new();
     harness.settle(&vm, false);
@@ -1370,7 +1462,8 @@ fn the_dial_button_sends_the_typed_address_and_map_commands_are_absent() {
 
 #[test]
 fn a_narrow_window_folds_the_dock_into_two_rows_and_keeps_every_cell() {
-    let vm = connected();
+    let mut vm = connected();
+    vm.local(&Action::ToggleDock);
     let mut harness = Harness::new();
     let narrow = egui::vec2(1000.0, 800.0);
     harness.frame(&vm, false, narrow, Vec::new());
@@ -1500,7 +1593,7 @@ fn map_drag_frames_focus_loss_modal_close_and_reconnect_never_save() {
 
     // Drag the rendered monitor. Start the drag on one frame and move again on another,
     // because egui records the grab point when the drag threshold is first crossed.
-    let at = text_position(&mut harness, bridge.view(), "1920×1080");
+    let at = harness.ctx.read_response(monitor).unwrap().rect.center();
     let press = egui::Event::PointerButton {
         pos: at,
         button: egui::PointerButton::Primary,
@@ -1566,6 +1659,7 @@ fn enter_in_the_dial_field_only_pairs_even_with_a_dirty_layout() {
     use bifrost_gui::view_model::Request;
     let mut bridge = dry_bridge();
     let address = "192.168.1.10:47901";
+    bridge.view_mut().local(&Action::ToggleDock);
     bridge.view_mut().pairing.address = address.to_owned();
     let peer = bridge
         .view()
@@ -1748,9 +1842,9 @@ fn appearance_modal_has_localized_rows_and_shared_escape_in_both_themes() {
             harness.settle(&vm, false);
             let frame = harness.frame(&vm, false, SIZE, vec![]);
             let labels = if lang == ui_text::Lang::Ru {
-                ["06", "Внешний вид", "ТЕМА", "СВЯЗИ", "ОБЛАКА", "КУРСОР"]
+                ["Внешний вид", "ТЕМА", "СВЯЗИ", "ОБЛАКА", "КУРСОР"]
             } else {
-                ["06", "Appearance", "THEME", "LINKS", "CLOUDS", "CURSOR"]
+                ["Appearance", "THEME", "LINKS", "CLOUDS", "CURSOR"]
             };
             expect(&frame, &labels);
             let frame = harness.frame(&vm, false, SIZE, vec![key(egui::Key::Escape)]);
@@ -1775,7 +1869,7 @@ fn the_appearance_switches_show_what_the_service_reports() {
     let frame = harness.frame(&vm, false, SIZE, vec![]);
     expect(
         &frame,
-        &["06", "Внешний вид", "ТЕМА", "СВЯЗИ", "ОБЛАКА", "КУРСОР"],
+        &["Внешний вид", "ТЕМА", "СВЯЗИ", "ОБЛАКА", "КУРСОР"],
     );
     let at = frame
         .texts
@@ -1804,11 +1898,11 @@ fn the_language_switch_changes_the_window_and_is_stored() {
     vm.look.language = ui_text::Lang::En;
     let mut harness = Harness::new();
     let frame = harness.settle(&vm, false);
-    expect(&frame, &["BIFROST", "01 — MONITOR MAP"]);
-    assert!(
-        !shows(&frame, "КАРТА МОНИТОРОВ"),
-        "the Russian map line is gone"
+    expect(
+        &frame,
+        &["BIFROST", "Add computer", "2 computers · 2 displays"],
     );
+    assert!(!shows(&frame, "Добавить компьютер"));
 
     // The row in Settings: RU | EN, in the shared rounded style.
     vm.look.language = ui_text::Lang::Ru;
@@ -2233,7 +2327,7 @@ fn cancelled_pairing(lang: ui_text::Lang, theme: Theme) -> ViewModel {
     let mut vm = connected();
     vm.look.language = lang;
     vm.look.theme = theme;
-    vm.look.dock_open = true;
+    vm.pairing.expanded = true;
     vm.apply(event(Msg::PairingPrompt(pairing_prompt())));
     vm.apply(event(Msg::PairingResult(ipc::PairingResult {
         outcome: ipc::PairingOutcome::Rejected as i32,
@@ -2528,7 +2622,7 @@ fn compact_pairing_preserves_readable_map_and_navigation_captions() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         let mut vm = connected();
         vm.look.language = lang;
-        vm.look.dock_open = true;
+        vm.pairing.expanded = true;
         vm.config.display_name = "REVIEW-WORKSTATION".into();
         let mut doc = two_node_doc(15);
         doc.members[0]
@@ -2564,7 +2658,7 @@ fn compact_pairing_preserves_readable_map_and_navigation_captions() {
                 .texts
                 .iter()
                 .any(|(label, bounds)| label == modal.title(lang)
-                    && bounds.left() >= 840.0
+                    && bounds.left() >= 816.0
                     && bounds.right() <= 960.0));
         }
     }
@@ -2573,7 +2667,7 @@ fn compact_pairing_preserves_readable_map_and_navigation_captions() {
 #[test]
 fn compact_pairing_close_is_reachable_by_scrolling_without_resizing() {
     let mut vm = connected();
-    vm.look.dock_open = true;
+    vm.pairing.expanded = true;
     vm.config.listen_address = "0.0.0.0".into();
     vm.apply(event(Msg::PairingWindow(ipc::PairingWindow {
         open: true,

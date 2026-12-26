@@ -457,12 +457,11 @@ impl Field {
     fn draw_clouds(&self, painter: &Painter, frame: &Frame<'_>) {
         let pal = frame.pal;
         let dark = pal.theme == Theme::Dark;
-        // The mockup paints the dark solids at 0.92; at that strength they swallow the title
-        // and the captions, so the window keeps them at half strength.
+        // The resting clouds stay behind captions; the active bridge keeps its full ink.
         let (base, alpha) = if dark {
-            (pal.ink, 0.5)
+            (pal.ink, 0.12)
         } else {
-            (pal.ink2, 0.34)
+            (pal.ink2, 0.13)
         };
         let ink = with_alpha(base, alpha);
         let origin = frame.map.min;
@@ -549,9 +548,9 @@ impl Field {
         let pal = frame.pal;
         let dark = pal.theme == Theme::Dark;
         let calm = if dark {
-            with_alpha(pal.ink, 0.46)
+            with_alpha(pal.ink, 0.25)
         } else {
-            with_alpha(pal.ink2, 0.5)
+            with_alpha(pal.ink2, 0.3)
         };
         let hot = with_alpha(pal.accent, 0.92);
         let origin = frame.map.min;

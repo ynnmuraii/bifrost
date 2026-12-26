@@ -259,8 +259,6 @@ pub struct Look {
     pub pan_x: i16,
     /// The same, vertically.
     pub pan_y: i16,
-    /// The pairing dock is open (`false`: only its handle shows).
-    pub dock_open: bool,
     /// Background release checks are opt-out.
     pub check_updates: bool,
     /// Stable release deliberately skipped for automatic checks only.
@@ -321,7 +319,6 @@ impl Default for Look {
             zoom_percent: 100,
             pan_x: 0,
             pan_y: 0,
-            dock_open: true,
             check_updates: true,
             skipped_update: None,
             hidden_discovered: HiddenDiscovered::default(),
@@ -363,7 +360,6 @@ struct Stored {
     zoom_percent: u16,
     pan_x: i16,
     pan_y: i16,
-    dock_open: bool,
     check_updates: bool,
     skipped_update: Option<[u64; 3]>,
     hidden_discovered: HiddenDiscovered,
@@ -387,7 +383,6 @@ impl Default for Stored {
             zoom_percent: look.zoom_percent,
             pan_x: look.pan_x,
             pan_y: look.pan_y,
-            dock_open: look.dock_open,
             check_updates: true,
             skipped_update: None,
             hidden_discovered: HiddenDiscovered::default(),
@@ -414,7 +409,6 @@ impl From<Stored> for Look {
             zoom_percent: stored.zoom_percent,
             pan_x: stored.pan_x,
             pan_y: stored.pan_y,
-            dock_open: stored.dock_open,
             check_updates: stored.check_updates,
             skipped_update: stored.skipped_update,
             hidden_discovered: stored.hidden_discovered,
@@ -482,7 +476,7 @@ mod tests {
         assert_eq!(look.link_style, LinkStyle::Ascii);
         assert_eq!(look.speed, SPEED_DEFAULT);
         assert_eq!(look.speed, 1.0);
-        assert!(look.clouds && look.dock_open);
+        assert!(look.clouds);
         assert!(look.check_updates);
         assert!(look.skipped_update.is_none());
         assert_eq!((look.pan_x, look.pan_y), (0, 0));
@@ -502,7 +496,6 @@ mod tests {
             zoom_percent: 125,
             pan_x: -120,
             pan_y: 37,
-            dock_open: false,
             check_updates: false,
             skipped_update: Some([0, 1, 4]),
             player: PlayerGeometry::default(),
