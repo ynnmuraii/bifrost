@@ -48,6 +48,7 @@ use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
     wl_compositor::WlCompositor,
+    wl_output::WlOutput,
     wl_region::WlRegion,
     wl_registry::{self, WlRegistry},
     wl_shm::{self, WlShm},
@@ -352,6 +353,15 @@ impl Surface {
         qh: &QueueHandle<State>,
         layout: Layout,
     ) -> Result<Self, BoxError> {
+        Self::on_output(state, qh, layout, None)
+    }
+
+    fn on_output(
+        state: &mut State,
+        qh: &QueueHandle<State>,
+        layout: Layout,
+        output: Option<&WlOutput>,
+    ) -> Result<Self, BoxError> {
         state.generation = state.generation.wrapping_add(1);
         state.configured = false;
         state.closed = false;
@@ -390,7 +400,7 @@ impl Surface {
         let wl_surface = state.compositor.create_surface(qh, ());
         let layer = state.shell.get_layer_surface(
             &wl_surface,
-            None,
+            output,
             Layer::Overlay,
             NAMESPACE.to_owned(),
             qh,
@@ -431,12 +441,22 @@ impl Surface {
     /// Rasterizes the effect into a free buffer and commits it. `Ok(false)`: both buffers are
     /// still held by the compositor, the frame is skipped.
     fn draw(&mut self, state: &mut State, effect: &Effect) -> io::Result<bool> {
+        self.present(state, |px, w, h| {
+            effect.draw(&mut Canvas::new(px, w, h), 1.0)
+        })
+    }
+
+    fn present(
+        &mut self,
+        state: &mut State,
+        paint: impl FnOnce(&mut [u32], usize, usize),
+    ) -> io::Result<bool> {
         let other = (self.next + 1) % BUFFERS;
         let Some(index) = [self.next, other].into_iter().find(|&i| !state.busy[i]) else {
             return Ok(false);
         };
         let (w, h) = self.layout.size;
-        effect.draw(&mut Canvas::new(&mut self.px, w as usize, h as usize), 1.0);
+        paint(&mut self.px, w as usize, h as usize);
         let (words, _) = self.bytes.as_chunks_mut::<4>();
         for (dst, px) in words.iter_mut().zip(&self.px) {
             *dst = px.to_le_bytes();
@@ -461,6 +481,47 @@ impl Surface {
     }
 }
 
+/// Explicit guide on exactly one compositor output. Never substitute another
+/// connector, an Xwayland surface, or a focus-taking fullscreen toplevel.
+pub struct MarkWindow(App);
+
+impl MarkWindow {
+    pub fn show(mark: edgefx::marker::Marker, logical: [i32; 4]) -> Result<Self, BoxError> {
+        let conn = Connection::connect_to_env()?;
+        let mut app = App::on_connection(&conn)?;
+        let output =
+            crate::displays::output_for(&conn, logical).ok_or("no unique matching output")?;
+        let [w, h] = mark.size();
+        let [x, y] = mark.origin();
+        let layout = Layout {
+            anchor: Anchor::Top | Anchor::Left,
+            size: (w, h),
+            margin: [y, 0, 0, x],
+        };
+        let mut surface = Surface::on_output(&mut app.state, &app.qh, layout, Some(&output))?;
+        app.queue.roundtrip(&mut app.state)?;
+        if !app.state.configured || app.state.closed {
+            return Err("guide not configured".into());
+        }
+        if !surface.present(&mut app.state, |pixels, _, _| mark.draw(pixels))? {
+            return Err("guide not committed".into());
+        }
+        app.queue.roundtrip(&mut app.state)?;
+        if app.state.closed {
+            return Err("guide closed".into());
+        }
+        app.surface = Some(surface);
+        Ok(Self(app))
+    }
+}
+
+impl Drop for MarkWindow {
+    fn drop(&mut self) {
+        self.0.destroy_surface();
+        let _ = self.0.queue.flush();
+    }
+}
+
 struct App {
     queue: EventQueue<State>,
     qh: QueueHandle<State>,
@@ -479,7 +540,11 @@ struct App {
 impl App {
     fn connect() -> Result<Self, BoxError> {
         let conn = Connection::connect_to_env()?;
-        let (globals, queue) = registry_queue_init::<State>(&conn)?;
+        Self::on_connection(&conn)
+    }
+
+    fn on_connection(conn: &Connection) -> Result<Self, BoxError> {
+        let (globals, queue) = registry_queue_init::<State>(conn)?;
         let qh = queue.handle();
         let compositor = globals.bind::<WlCompositor, _, _>(&qh, 1..=1, ())?;
         let shm = globals.bind::<WlShm, _, _>(&qh, 1..=1, ())?;

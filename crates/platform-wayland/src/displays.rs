@@ -138,6 +138,29 @@ struct Outputs {
 /// Enumerates without requesting capture, screencast, or remote-desktop permission.
 pub fn enumerate() -> Result<Vec<Display>, String> {
     let connection = Connection::connect_to_env().map_err(|error| error.to_string())?;
+    Ok(outputs(&connection)?
+        .into_values()
+        .map(|(_, output)| output)
+        .filter(|output| output.logical[2] > 0 && output.logical[3] > 0)
+        .collect())
+}
+
+/// A layer surface must use the wl_output proxy from its own connection.
+pub(crate) fn output_for(
+    connection: &Connection,
+    logical: [i32; 4],
+) -> Option<wl_output::WlOutput> {
+    let mut matches = outputs(connection)
+        .ok()?
+        .into_values()
+        .filter(|(_, display)| display.logical == logical);
+    let (output, _) = matches.next()?;
+    matches.next().is_none().then_some(output)
+}
+
+fn outputs(
+    connection: &Connection,
+) -> Result<BTreeMap<u32, (wl_output::WlOutput, Display)>, String> {
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
     let _registry = connection.display().get_registry(&qh, ());
@@ -157,12 +180,7 @@ pub fn enumerate() -> Result<Vec<Display>, String> {
     queue
         .roundtrip(&mut state)
         .map_err(|error| error.to_string())?;
-    Ok(state
-        .outputs
-        .into_values()
-        .map(|(_, output)| output)
-        .filter(|output| output.logical[2] > 0 && output.logical[3] > 0)
-        .collect())
+    Ok(state.outputs)
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Outputs {

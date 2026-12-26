@@ -3414,6 +3414,7 @@ name = "platform-x11"
 version = "0.6.0"
 dependencies = [
  "clipboard",
+ "edgefx",
  "input-model",
  "rustix 1.1.6",
  "x11rb 0.14.0",

@@ -310,6 +310,13 @@ impl Overlay {
         let (x, y, w, h) = strip.rect_in(placement.native, placement.scale);
         let mut canvas = Canvas::new(surface.pixels(), w as usize, h as usize);
         self.effect.draw(&mut canvas, placement.scale);
+        let _ = surface.present(self.hwnd, x, y);
+    }
+}
+
+impl Surface {
+    fn present(&self, hwnd: HWND, x: i32, y: i32) -> windows::core::Result<()> {
+        let (w, h) = (self.w, self.h);
         let position = POINT { x, y };
         let size = SIZE {
             cx: w as i32,
@@ -324,32 +331,33 @@ impl Overlay {
         };
         // SAFETY: our layered window and the memory DC that holds the premultiplied pixels.
         unsafe {
-            let _ = UpdateLayeredWindow(
-                self.hwnd,
+            UpdateLayeredWindow(
+                hwnd,
                 None,
                 Some(&position),
                 Some(&size),
-                Some(surface.dc),
+                Some(self.dc),
                 Some(&origin),
                 COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
-            let _ = SetWindowPos(
-                self.hwnd,
+            )?;
+            SetWindowPos(
+                hwnd,
                 Some(HWND_TOPMOST),
                 0,
                 0,
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
+            )?;
             // `UpdateLayeredWindow` does not show a hidden window by itself.
             let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                self.hwnd,
+                hwnd,
                 windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
             );
         }
+        Ok(())
     }
 }
 
@@ -362,11 +370,9 @@ impl Drop for WindowGuard {
     }
 }
 
-fn run(rx: &Receiver<Command>, ready: &Sender<u32>) {
+fn create_window() -> Option<WindowGuard> {
     // SAFETY: the current module handle.
-    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
-        return;
-    };
+    let module = unsafe { GetModuleHandleW(None) }.ok()?;
     let instance = HINSTANCE(module.0);
     let class = w!("BifrostEdgeStrip");
     let window_class = WNDCLASSW {
@@ -380,10 +386,10 @@ fn run(rx: &Receiver<Command>, ready: &Sender<u32>) {
     if unsafe { RegisterClassW(&window_class) } == 0
         && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
     {
-        return;
+        return None;
     }
     // SAFETY: click-through (TRANSPARENT), never activated, out of the taskbar and Alt+Tab.
-    let Ok(hwnd) = (unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             class,
@@ -398,10 +404,69 @@ fn run(rx: &Receiver<Command>, ready: &Sender<u32>) {
             Some(instance),
             None,
         )
-    }) else {
-        return;
-    };
-    let _guard = WindowGuard(hwnd);
+    }
+    .ok()?;
+    Some(WindowGuard(hwnd))
+}
+
+/// An explicit stationary marker. Its owning worker drops it on cancellation or expiry.
+pub struct MarkWindow(WindowGuard);
+
+impl MarkWindow {
+    pub fn show(mark: edgefx::marker::Marker, origin: [i32; 2]) -> Option<Self> {
+        let guard = create_window()?;
+        let [w, h] = mark.size();
+        let [x, y] = mark.origin();
+        let mut pixels = Surface::new(w as usize, h as usize)?;
+        mark.draw(pixels.pixels());
+        pixels
+            .present(
+                guard.0,
+                origin[0].checked_add(x)?,
+                origin[1].checked_add(y)?,
+            )
+            .ok()?;
+        // SAFETY: the live guard owns this window on this thread.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(guard.0) }
+            .as_bool()
+            .then_some(Self(guard))
+    }
+
+    pub fn locate() -> Option<Self> {
+        let mut point = POINT::default();
+        // SAFETY: GetCursorPos fills a local POINT and never moves the pointer.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
+        let scale = crate::displays::enumerate()
+            .ok()
+            .and_then(|displays| {
+                displays.into_iter().find(|display| {
+                    let [x, y, w, h] = display.native;
+                    (x..x + w).contains(&point.x) && (y..y + h).contains(&point.y)
+                })
+            })
+            .map_or(1.0, |display| display.scale);
+        Self::show(
+            edgefx::marker::Marker::locator([point.x, point.y], scale)?,
+            [0, 0],
+        )
+    }
+
+    pub fn dispatch(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+        let mut msg = MSG::default();
+        // SAFETY: dispatch only this worker's own window messages.
+        unsafe {
+            while PeekMessageW(&mut msg, Some(self.0 .0), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+fn run(rx: &Receiver<Command>, ready: &Sender<u32>) {
+    let Some(guard) = create_window() else { return };
+    let hwnd = guard.0;
     // SAFETY: the calling thread's id.
     let _ = ready.send(unsafe { GetCurrentThreadId() });
 

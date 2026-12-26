@@ -13,6 +13,7 @@
 
 pub mod coalesce;
 pub mod effect;
+pub mod marker;
 pub mod raster;
 pub mod veil;
 

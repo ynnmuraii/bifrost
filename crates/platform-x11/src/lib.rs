@@ -66,6 +66,8 @@ pub mod game_guard;
 pub mod inject;
 #[cfg(target_os = "linux")]
 pub mod keymap;
+#[cfg(target_os = "linux")]
+pub mod marker;
 
 #[cfg(target_os = "linux")]
 pub use capture::{CapturedEvent, X11Capture};
