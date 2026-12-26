@@ -250,7 +250,7 @@ pub fn draw(
     for (i, node) in model.nodes.iter().enumerate() {
         let caption_clip = clipped_caption_rect(model, &shown, i, s, rect);
         if local == Some(node.node_id.as_str())
-            && vm.connection.is_connected()
+            && vm.gui_has(protocol::ipc::GuiFeature::Rename)
             && !vm.silent
             && vm.modal.is_none()
             && !vm.appearance_open

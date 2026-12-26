@@ -662,6 +662,98 @@ fn a_link_whose_display_is_missing_is_named_on_the_map() {
 }
 
 #[test]
+fn setup_from_a_bridge_has_working_marks_keyboard_cancel_and_an_actual_try_request() {
+    use bifrost_gui::view_model::alignment::Edit;
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        let mut doc = two_node_doc(15);
+        let end = |node: &str, side: &str| {
+            Some(ipc::EndpointView {
+                node_id: node.into(),
+                display_id: "auto".into(),
+                edge: side.into(),
+                ..Default::default()
+            })
+        };
+        doc.links.push(ipc::LinkView {
+            id: "cross".into(),
+            from: end(SELF_NODE, "RIGHT"),
+            to: end(PEER_NODE, "LEFT"),
+            bidirectional: true,
+            active: true,
+            ..Default::default()
+        });
+        vm.apply(event(Msg::TopologyDoc(doc)));
+        let mut harness = Harness::new();
+        harness.state.selected_bridge = Some(vm.map_model().links[0].bridge_id.clone());
+        harness.settle(&vm, false);
+        let at = text_position(
+            &mut harness,
+            &vm,
+            ui_text::text(lang, ui_text::Key::AlignTransition),
+        );
+        let out = harness.frame(&vm, false, SIZE, click_at(at)).output;
+        assert!(out
+            .actions
+            .contains(&Action::Align(Edit::Open("cross".into()))));
+        for action in out.actions {
+            vm.local(&action);
+        }
+        let small = egui::vec2(760.0, 520.0);
+        harness.frame(&vm, false, small, vec![]);
+        let frame = harness.frame(&vm, false, small, vec![]);
+        let apply = ui_text::text(lang, ui_text::Key::TryTransition);
+        assert!(
+            frame
+                .visible_texts
+                .iter()
+                .any(|(s, r)| s == apply && r.bottom() <= small.y),
+            "{:?}",
+            frame.visible_texts
+        );
+        let at = frame
+            .visible_texts
+            .iter()
+            .find(|(s, _)| s == "Workstation")
+            .unwrap()
+            .1
+            .center()
+            + egui::vec2(0.0, 28.0);
+        let out = harness.frame(&vm, false, small, click_at(at)).output;
+        for action in &out.actions {
+            vm.local(action);
+        }
+        let mark = vm.alignment.as_ref().unwrap().sides[0].mark;
+        assert!(mark > 0.5);
+        let out = harness
+            .frame(&vm, false, small, vec![key(egui::Key::ArrowUp)])
+            .output;
+        for action in &out.actions {
+            vm.local(action);
+        }
+        assert!(vm.alignment.as_ref().unwrap().sides[0].mark < mark);
+        let out = harness
+            .frame(&vm, false, small, vec![key(egui::Key::Escape)])
+            .output;
+        assert!(out.actions.contains(&Action::Align(Edit::Close)));
+        vm.local(&Action::Align(Edit::Close));
+        assert!(vm.take_outgoing().is_empty());
+        vm.local(&Action::Align(Edit::Open("cross".into())));
+        harness.settle(&vm, false);
+        let at = text_position(&mut harness, &vm, apply);
+        let out = harness.frame(&vm, false, SIZE, click_at(at)).output;
+        for action in out.actions {
+            vm.local(&action);
+        }
+        assert!(matches!(
+            vm.take_outgoing().as_slice(),
+            [(_, Msg::TryTransition(_))]
+        ));
+    }
+}
+
+#[test]
 fn a_monitor_opens_its_details_without_covering_the_map_even_in_the_smallest_window() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         let mut vm = connected();

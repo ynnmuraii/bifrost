@@ -308,6 +308,10 @@ impl Session {
             .frozen_gui_layout()
             .map_or_else(|| self.layout_state.applied(), |fence| fence.pair);
         ipc::Status {
+            features: vec![
+                ipc::GuiFeature::Rename as i32,
+                ipc::GuiFeature::Alignment as i32,
+            ],
             role: if self.router.is_owner() {
                 "owner".to_owned()
             } else {
@@ -1023,6 +1027,22 @@ impl Session {
             Msg::ExportDiagnostics(export) => {
                 let result = self.export_diagnostics(&export.target_path).await;
                 answer(&out, request_id, Msg::OpResult(result)).await;
+            }
+            Msg::TryTransition(request) => {
+                let response = self.start_trial(request_id, connection_id, &out, request);
+                answer(&out, request_id, response).await;
+            }
+            Msg::FinishTransition(request) => {
+                match self.finish_trial(connection_id, request).await {
+                    Ok(Some(handled)) => self.reply_handled(request_id, out, handled).await,
+                    result => {
+                        let outcome = ipc::OpResult {
+                            ok: result.is_ok(),
+                            error_code: result.err().unwrap_or_default().into(),
+                        };
+                        answer(&out, request_id, Msg::OpResult(outcome)).await;
+                    }
+                }
             }
             Msg::UpdateTopology(update) => {
                 let text = match String::from_utf8(update.layout_toml) {

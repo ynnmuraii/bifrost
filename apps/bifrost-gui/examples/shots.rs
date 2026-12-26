@@ -339,6 +339,58 @@ fn main() -> std::process::ExitCode {
             }
         } else {
             states.push((format!("{prefix}-main-{tag}"), mockup(theme, None, lang)));
+            for vertical in [false, true] {
+                let mut align = mockup(theme, None, lang);
+                let mut status = align.status.take().unwrap();
+                status.focus = "LOCAL".into();
+                status.active_peer.clear();
+                status.active_peer_node_id.clear();
+                align.apply(event(Msg::Status(status)));
+                let mut doc = ipc::TopologyDoc {
+                    revision: align.editor.revision + 1,
+                    author_node_id: WORKSTATION.to_owned(),
+                    ..Default::default()
+                };
+                for (id, name, size, dims) in [
+                    (
+                        &*WORKSTATION,
+                        "WORKSTATION",
+                        "DISPLAY1",
+                        (2560.0, 1440.0, 27.0),
+                    ),
+                    (&*LAPTOP, "LAPTOP", "eDP-1", (1920.0, 1080.0, 16.0)),
+                ] {
+                    let mut monitor = display(size, 0.0, 0.0, dims.0, dims.1, true, true);
+                    let height = dims.2 * 25.4 / (16.0_f64 / 9.0).hypot(1.0);
+                    monitor.physical_size = Some(wire::PhysicalSize {
+                        width_mm: height * 16.0 / 9.0,
+                        height_mm: height,
+                        source: "edid".into(),
+                    });
+                    doc.members.push(ipc::MemberTopology {
+                        node_id: id.clone(),
+                        display_name: name.into(),
+                        online: true,
+                        displays: vec![monitor],
+                        ..Default::default()
+                    });
+                }
+                doc.links.push(ipc::LinkView {
+                    id: "desk".into(),
+                    from: auto(&WORKSTATION, if vertical { "BOTTOM" } else { "RIGHT" }),
+                    to: auto(&LAPTOP, if vertical { "TOP" } else { "LEFT" }),
+                    bidirectional: true,
+                    active: true,
+                    ..Default::default()
+                });
+                align.apply(event(Msg::TopologyDoc(doc)));
+                use view_model::alignment::Edit;
+                align.local(&Action::Align(Edit::Open("desk".into())));
+                align.local(&Action::Align(Edit::Mark(0, 0.73)));
+                align.local(&Action::Align(Edit::Mark(1, 0.32)));
+                let axis = if vertical { "stacked" } else { "side" };
+                states.push((format!("{prefix}-align-{axis}-{tag}"), align));
+            }
             let mut rename = mockup(theme, None, lang);
             rename.local(&Action::EditName(Some("WORKSTATION".into())));
             states.push((format!("{prefix}-rename-{tag}"), rename));
@@ -1813,6 +1865,10 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         clipboard_images: false,
         clipboard_images_supported: true,
         allow_unclassified_portal_text: None,
+        features: vec![
+            ipc::GuiFeature::Rename as i32,
+            ipc::GuiFeature::Alignment as i32,
+        ],
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,
         emergency_hotkey: "Ctrl+Alt+Shift+F12".to_owned(),

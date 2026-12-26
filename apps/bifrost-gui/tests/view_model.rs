@@ -990,6 +990,103 @@ fn linked_doc(revision: u64) -> protocol::ipc::TopologyDoc {
 }
 
 #[test]
+fn alignment_uses_real_panel_lengths_without_reapplying_dpi_or_editing_the_saved_map() {
+    use bifrost_gui::view_model::alignment::{Edit, Phase};
+    use protocol::ipc::{TransitionProgress, TrialStage};
+    let mut vm = view();
+    vm.on_connected("endpoint");
+    vm.apply(event(Msg::Status(status_with("LOCAL"))));
+    let mut doc = linked_doc(7);
+    for (node, diagonal) in doc.members.iter_mut().zip([27.0, 16.0]) {
+        let display = &mut node.displays[0];
+        let h = diagonal * 25.4 / (16.0_f64 / 9.0).hypot(1.0);
+        display.physical_size = Some(protocol::wire::PhysicalSize {
+            width_mm: h * 16.0 / 9.0,
+            height_mm: h,
+            source: "edid".into(),
+        });
+        display.scale = if diagonal == 16.0 { 2.0 } else { 1.25 };
+    }
+    vm.apply(event(Msg::TopologyDoc(doc.clone())));
+    let initial = vm.layout_toml();
+    vm.local(&Action::Align(Edit::Open("link-0".into())));
+    vm.local(&Action::Align(Edit::Mark(0, 0.75)));
+    vm.local(&Action::Align(Edit::Mark(1, 0.25)));
+    let spans = vm.alignment.as_ref().unwrap().spans().unwrap();
+    // Display 2 is lower. The same millimetres on both sides of the line
+    // correspond to different logical pixels; the left edge ends first.
+    assert!((spans[0].0 - 650.0).abs() < 1e-6);
+    assert!((spans[0].1 - 1080.0).abs() < 1e-6);
+    assert!(spans[1].0.abs() < 1e-6);
+    assert!((spans[1].1 - 604.6875).abs() < 1e-6);
+    vm.local(&Action::Align(Edit::Try));
+    let outgoing = vm.take_outgoing();
+    let [(id, Msg::TryTransition(request))] = &outgoing[..] else {
+        panic!("expected exactly one trial")
+    };
+    assert_eq!(request.expected_revision, 7);
+    assert_eq!(request.to.as_ref().unwrap().display_id, "eDP-1");
+    assert_eq!(vm.layout_toml(), initial);
+    let progress = |id, stage: TrialStage| {
+        Msg::TransitionProgress(TransitionProgress {
+            trial_id: id,
+            stage: stage as i32,
+            remaining_ms: 10_000,
+        })
+    };
+    vm.apply(answer(*id, progress(*id, TrialStage::Ready)));
+    vm.apply(event(progress(*id + 1, TrialStage::Returned)));
+    vm.local(&Action::Align(Edit::Keep));
+    assert!(
+        vm.take_outgoing().is_empty(),
+        "a stale success cannot confirm a different trial"
+    );
+    vm.apply(event(progress(*id, TrialStage::Expired)));
+    assert_eq!(vm.alignment.as_ref().unwrap().phase, Phase::Editing);
+    assert_eq!(vm.layout_toml(), initial);
+    doc.revision += 1;
+    vm.apply(event(Msg::TopologyDoc(doc)));
+    assert!(
+        vm.alignment.is_none(),
+        "a newer document ends the draft, with no CAS retry"
+    );
+    assert!(vm.take_outgoing().is_empty());
+}
+
+#[test]
+fn an_unknown_panel_size_and_a_reversed_stacked_link_use_proportions_and_keep_endpoint_order() {
+    use bifrost_gui::view_model::alignment::Edit;
+    let mut vm = view();
+    vm.on_connected("endpoint");
+    vm.apply(event(Msg::Status(status_with("LOCAL"))));
+    let mut doc = linked_doc(8);
+    let link = &mut doc.links[0];
+    std::mem::swap(&mut link.from, &mut link.to);
+    link.from.as_mut().unwrap().edge = "TOP".into();
+    link.to.as_mut().unwrap().edge = "BOTTOM".into();
+    vm.apply(event(Msg::TopologyDoc(doc)));
+    vm.local(&Action::Align(Edit::Open("link-0".into())));
+    let align = vm.alignment.as_ref().unwrap();
+    assert_eq!(align.order(), [1, 0]);
+    assert!(!align.measured);
+    vm.local(&Action::Align(Edit::Mark(0, 0.25)));
+    vm.local(&Action::Align(Edit::Mark(1, 0.5)));
+    assert_eq!(
+        vm.alignment.as_ref().unwrap().spans(),
+        Some([(0.0, 1200.0), (480.0, 1920.0)])
+    );
+    vm.local(&Action::Align(Edit::Mark(0, 1.0)));
+    vm.local(&Action::Align(Edit::Mark(1, 0.0)));
+    vm.local(&Action::Align(Edit::Try));
+    assert!(
+        vm.take_outgoing().is_empty(),
+        "zero overlap is not a transition"
+    );
+    vm.local(&Action::Align(Edit::Close));
+    assert!(!vm.editor.dirty());
+}
+
+#[test]
 fn a_dragged_computer_becomes_a_document_only_on_drop() {
     let mut vm = view();
     vm.on_connected("endpoint");

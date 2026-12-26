@@ -17,6 +17,7 @@
 //! at rest, no theme sweep and no pairing window open draws when the user does something or the
 //! service says something, and never otherwise.
 
+mod alignment;
 mod appearance;
 pub mod audio_player;
 pub mod audio_settings;
@@ -230,6 +231,19 @@ pub fn draw(ui: &mut egui::Ui, vm: &ViewModel, st: &mut UiState, env: Env) -> Ou
     );
 
     let t = st.t(env.now);
+    if let Some(align) = &vm.alignment {
+        topbar(ui, &pal, vm, top, narrow, &mut out.actions);
+        alignment::show(
+            ui,
+            Rect::from_min_max(top.left_bottom(), full.max),
+            &pal,
+            vm,
+            align,
+            env.now,
+            &mut out.actions,
+        );
+        return out;
+    }
     let mut wants = map_view::draw(ui, &pal, vm, st, map, env, t, &mut out.actions);
     if dock_h > 0.0 {
         dock::draw(ui, &pal, vm, dock_rect, narrow, env.now, &mut out.actions);

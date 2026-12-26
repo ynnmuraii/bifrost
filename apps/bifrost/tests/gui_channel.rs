@@ -276,6 +276,118 @@ fn the_auto_layout_button_arranges_the_desktop_over_the_gui_channel() {
 }
 
 #[test]
+fn a_crossing_is_temporary_until_the_same_window_confirms_a_real_round_trip() {
+    use gui_frame::Msg;
+    use protocol::ipc::{FinishTransition, GetTopology, TrialSpan, TrialStage, TryTransition};
+    let _guard = common::serial();
+    let h = Harness::start_fault_controls(false, false);
+    h.wait_linked();
+    h.a.wait_dry_capture("Observe");
+    let endpoint = gui_endpoint_of(&h.a.root);
+    let mut ui = Window::open(&endpoint);
+    let author = std::cmp::max(&h.a.id, &h.b.id);
+    let doc = match ui.request(Msg::GetTopology(GetTopology {})) {
+        Msg::TopologyDoc(doc) if doc.author_node_id == *author => doc,
+        _ => ui.wait_event("one converged layout", |event| match event {
+            Msg::TopologyDoc(doc) if doc.author_node_id == *author => Some(doc.clone()),
+            _ => None,
+        }),
+    };
+    let link = &doc.links[0];
+    let span = |end: &protocol::ipc::EndpointView| {
+        let (start, end) = if end.node_id == h.a.id {
+            (360.0, 900.0)
+        } else {
+            (90.0, 990.0)
+        };
+        Some(TrialSpan {
+            display_id: "dry-0".into(),
+            start,
+            end,
+        })
+    };
+    let request = TryTransition {
+        link_id: link.id.clone(),
+        expected_revision: doc.revision,
+        expected_author: config::node_id_from_hex(author).unwrap().to_vec(),
+        from: span(link.from.as_ref().unwrap()),
+        to: span(link.to.as_ref().unwrap()),
+    };
+    let finish = |trial_id, keep| Msg::FinishTransition(FinishTransition { trial_id, keep });
+    let mut stale = request.clone();
+    stale.expected_revision += 1;
+    assert!(
+        matches!(ui.request(Msg::TryTransition(stale)), Msg::OpResult(r) if !r.ok && r.error_code=="LAYOUT_CONFLICT")
+    );
+    let mut invalid = request.clone();
+    invalid.to.as_mut().unwrap().start = f64::NAN;
+    assert!(
+        matches!(ui.request(Msg::TryTransition(invalid)), Msg::OpResult(r) if !r.ok && r.error_code=="TRIAL_SPAN")
+    );
+    let start = |ui: &mut Window| {
+        let id = ui.send(Msg::TryTransition(request.clone()));
+        let reply = ui.await_answer(id);
+        assert!(
+            matches!(&reply, Msg::TransitionProgress(p) if p.trial_id==id && p.stage()==TrialStage::Ready),
+            "{reply:?}"
+        );
+        id
+    };
+    let first = start(&mut ui);
+    assert!(
+        matches!(ui.request(finish(first,true)),Msg::OpResult(r) if !r.ok && r.error_code=="TRIAL_NOT_RETURNED")
+    );
+    let mut second = Window::open(&endpoint);
+    assert!(matches!(second.request(finish(first,false)),Msg::OpResult(r) if !r.ok));
+    assert!(matches!(ui.request(finish(first,false)),Msg::OpResult(r) if r.ok));
+    assert!(
+        matches!(ui.request(Msg::GetTopology(GetTopology{})),Msg::TopologyDoc(current) if current.links==doc.links && current.revision==doc.revision)
+    );
+    let id = start(&mut ui);
+    assert!(
+        matches!(ui.request(Msg::GetTopology(GetTopology{})),Msg::TopologyDoc(current) if current.links==doc.links && current.revision==doc.revision)
+    );
+    let stage = |target| {
+        move |event: &Msg| match event {
+            Msg::TransitionProgress(p) if p.trial_id == id && p.stage() == target => Some(()),
+            _ => None,
+        }
+    };
+    h.a.seed_dry_pointer(1600.0, 540.0);
+    h.a.hold_dry_pointer(1960.0, 540.0);
+    ui.wait_event(
+        "committed lease on the tested bridge",
+        stage(TrialStage::Away),
+    );
+    assert_eq!(ui.status().active_peer_node_id, h.b.id);
+    h.a.hold_dry_pointer(1300.0, 540.0);
+    ui.wait_event(
+        "physical return and release acknowledgement",
+        stage(TrialStage::Returned),
+    );
+    assert_eq!(ui.status().focus, "LOCAL");
+    let result = ui.request(finish(id, true));
+    assert!(matches!(&result,Msg::OpResult(r) if r.ok), "{result:?}");
+    let Msg::TopologyDoc(saved) = ui.request(Msg::GetTopology(GetTopology {})) else {
+        panic!("missing document")
+    };
+    assert_eq!(saved.revision, doc.revision + 1);
+    let changed = &saved.links[0];
+    for (side, wanted) in [
+        (changed.from.as_ref(), request.from),
+        (changed.to.as_ref(), request.to),
+    ] {
+        let (side, wanted) = (side.unwrap(), wanted.unwrap());
+        assert_eq!(
+            (side.segment_start, side.segment_end),
+            (wanted.start, wanted.end)
+        );
+    }
+    assert!(matches!(ui.request(finish(id,true)),Msg::OpResult(r) if !r.ok));
+    assert!(h.a.status().unwrap().is_idle());
+}
+
+#[test]
 fn linked_cores_share_agent_displays_with_the_gui_without_a_layout() {
     let _guard = common::serial();
     let harness = Harness::start_with_displays();

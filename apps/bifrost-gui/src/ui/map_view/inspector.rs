@@ -1,7 +1,7 @@
 //! Properties take space next to the map without taking over its pointer or focus.
 
 use eframe::egui::{self, Align, Layout, Rect, Ui, UiBuilder, Vec2};
-use ui_text::{text, Key, Lang};
+use ui_text::{text, Key};
 
 use super::{bridge_description, parse_diagonal};
 use crate::ui::{theme::fam, widgets, Palette, UiState};
@@ -40,7 +40,7 @@ pub(super) fn show(
         .as_ref()
         .and_then(|id| model.links.iter().find(|link| link.bridge_id == *id));
     let key = if display.is_some() {
-        Key::DisplaySize
+        Key::DisplayProperties
     } else {
         Key::BridgeProperties
     };
@@ -133,11 +133,11 @@ pub(super) fn show(
                         })
                     {
                         ui.separator();
-                        bridge_details(ui, pal, lang, model, link, actions);
+                        bridge_details(ui, pal, vm, model, link, actions);
                     }
                 }
             } else if let Some(link) = bridge {
-                bridge_details(ui, pal, lang, model, link, actions);
+                bridge_details(ui, pal, vm, model, link, actions);
                 widgets::hint(ui, pal, text(lang, Key::BridgeAllSegments));
             }
             ui.add_space(12.0);
@@ -241,11 +241,12 @@ fn display_details(
 fn bridge_details(
     ui: &mut Ui,
     pal: &Palette,
-    lang: Lang,
+    vm: &ViewModel,
     model: &MapModel,
     link: &MapLink,
     actions: &mut Vec<Action>,
 ) {
+    let lang = vm.look.language;
     ui.push_id(&link.id, |ui| {
         widgets::wrapped(
             ui,
@@ -254,6 +255,20 @@ fn bridge_details(
             fam::sans(),
             pal.ink,
         );
+        if !link.disabled && vm.gui_has(protocol::ipc::GuiFeature::Alignment) {
+            let start = widgets::button(
+                ui,
+                pal,
+                text(lang, Key::AlignTransition),
+                widgets::Kind::Solid,
+                true,
+            );
+            if start.clicked() {
+                actions.push(Action::Align(crate::view_model::alignment::Edit::Open(
+                    link.id.clone(),
+                )));
+            }
+        }
         let action = if link.disabled {
             Key::EnableBridge
         } else {

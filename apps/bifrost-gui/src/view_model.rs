@@ -37,6 +37,7 @@ use protocol::ipc::gui_frame::Msg;
 use protocol::ipc::GuiFrame;
 use ui_text::{fill, fill_named, text, Key, Lang};
 
+pub mod alignment;
 pub mod hotkeys;
 pub mod layout;
 
@@ -241,6 +242,8 @@ pub enum Request {
     GetStatus,
     /// `GetTopology`.
     GetTopology,
+    TryTransition,
+    FinishTransition,
     RenameComputer,
     /// `ClaimOwnership`.
     Claim,
@@ -307,6 +310,7 @@ impl Request {
             Request::Audio(_) => text(lang, Key::AudioSettings),
             Request::GetStatus => text(lang, Key::State),
             Request::GetTopology => text(lang, Key::Layout),
+            Request::TryTransition | Request::FinishTransition => text(lang, Key::AlignTransition),
             Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Claim => text(lang, Key::TakeControl),
             Request::ReturnInput => text(lang, Key::ReturnInput),
@@ -942,6 +946,7 @@ pub struct ViewModel {
     pub hotkeys_error: Option<String>,
     /// The editor's model.
     pub editor: LayoutEditor,
+    pub alignment: Option<Box<alignment::Alignment>>,
     /// The pairing screen's state.
     pub pairing: Pairing,
     pub incoming_pair_request: Option<ipc::IncomingPairingRequest>,
@@ -1037,6 +1042,7 @@ impl ViewModel {
             status: None,
             hotkeys_error: None,
             editor: LayoutEditor::default(),
+            alignment: None,
             pairing: Pairing::default(),
             incoming_pair_request: None,
             outgoing_pair_request: None,
@@ -1123,6 +1129,9 @@ impl ViewModel {
         self.outcome = None;
         // The save in flight died with the link, and a draft nobody can send is not kept.
         self.editor.save = Save::default();
+        if self.alignment.take().is_some() {
+            self.set_outcome(Outcome::info(text(lang, Key::TrialEnded)));
+        }
         self.settings.clipboard_pending = None;
         self.settings.clipboard_images_pending = None;
         self.settings.discovery_pending = None;
@@ -1243,6 +1252,16 @@ impl ViewModel {
             .find(|entry| entry.id == id)
             .and_then(|entry| entry.pairing_attempt);
         let request = self.take_inflight(id);
+        if let Some(request @ (Request::TryTransition | Request::FinishTransition)) = request {
+            self.alignment_result(
+                request,
+                &ipc::OpResult {
+                    ok: false,
+                    error_code: "TRIAL_ENDED".into(),
+                },
+            );
+            return;
+        }
         if let Some(Request::Audio(kind)) = request {
             self.audio_result(
                 id,
@@ -1521,6 +1540,7 @@ impl ViewModel {
                 }
                 self.audio.accept_artwork(artwork);
             }
+            Msg::TransitionProgress(progress) => self.alignment_progress(progress),
             Msg::Status(status) => self.apply_status(status),
             Msg::TopologyDoc(doc) => self.apply_topology(doc),
             Msg::PairingWindow(window) => self.apply_pairing_window(window),
@@ -1784,6 +1804,7 @@ impl ViewModel {
         }
         let reloaded = std::mem::take(&mut self.editor.save.reloading);
         self.fold_topology(doc);
+        self.reconcile_alignment();
         if reloaded {
             // The conflict's retry: the latest draft, on top of the document just read.
             self.apply_draft();
@@ -1988,6 +2009,10 @@ impl ViewModel {
             ));
             return;
         };
+        if matches!(request, Request::TryTransition | Request::FinishTransition) {
+            self.alignment_result(request, &result);
+            return;
+        }
         if let Request::Audio(kind) = request {
             self.audio_result(request_id, kind, result);
             return;
@@ -2671,6 +2696,7 @@ impl ViewModel {
                 self.appearance_open = !self.appearance_open;
                 self.modal = None;
             }
+            Action::Align(edit) => self.edit_alignment(edit),
             Action::EditName(draft) => self.settings.rename_draft.clone_from(draft),
             Action::RenameComputer(name) => self.settings.rename_draft = Some(name.clone()),
             Action::ToggleDock => self.pairing.expanded = !self.pairing.expanded,
@@ -2911,6 +2937,7 @@ pub enum Action {
     RegisterUpdateCoordinator(u32),
     /// Ask the core for its state and the document again.
     Refresh,
+    Align(alignment::Edit),
     /// Begin, revise or dismiss the inline name editor.
     EditName(Option<String>),
     /// Change this node's public label, not its identity.
@@ -4455,6 +4482,9 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::PairingResult(_) => "PairingResult",
         Msg::UpdateTopology(_) => "UpdateTopology",
         Msg::SetClipboard(_) => "SetClipboard",
+        Msg::TryTransition(_) => "TryTransition",
+        Msg::FinishTransition(_) => "FinishTransition",
+        Msg::TransitionProgress(_) => "TransitionProgress",
         Msg::RenameComputer(_) => "RenameComputer",
         Msg::SetClipboardImages(_) => "SetClipboardImages",
         Msg::SetPortalClipboardText(_) => "SetPortalClipboardText",
@@ -4531,6 +4561,12 @@ fn code_label(lang: Lang, code: &str) -> String {
         "SWITCH_REFUSED" => text(lang, Key::TheSwitchDidNotWork).to_owned(),
         "PORTAL_STORE" => text(lang, Key::ThePortalsDidNotAnswer).to_owned(),
         "AGENT_LOST" => text(lang, Key::TheInputAgentIsGone).to_owned(),
+        "TRIAL_SPAN" => text(lang, Key::TrialSpan).to_owned(),
+        "TRIAL_BUSY" => text(lang, Key::TrialBusy).to_owned(),
+        "TRIAL_BLOCKED" => text(lang, Key::TrialBlocked).to_owned(),
+        "TRIAL_ENDED" => text(lang, Key::TrialEnded).to_owned(),
+        "TRIAL_NO_LINK" => text(lang, Key::TrialNoLink).to_owned(),
+        "TRIAL_NOT_RETURNED" => text(lang, Key::TrialReady).to_owned(),
         "INVALID_DISPLAY_NAME" => text(lang, Key::InvalidComputerName).to_owned(),
         "RENAME_WRITE" => text(lang, Key::RenameNotSaved).to_owned(),
         "RENAME_BUSY" => text(lang, Key::RenameBusy).to_owned(),
@@ -4553,6 +4589,9 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::SetRemoteUpdate => text(lang, Key::AllowRemoteUpdates).to_owned(),
         Request::RegisterUpdateCoordinator => text(lang, Key::TheCoreAnswered).to_owned(),
         Request::SetClipboard => text(lang, Key::TheClipboardWasSwitched).to_owned(),
+        Request::TryTransition | Request::FinishTransition => {
+            text(lang, Key::AlignTransition).to_owned()
+        }
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::SetClipboardImages => text(lang, Key::Images).to_owned(),
         Request::SetPortalClipboardText => text(lang, Key::PortalClipboardText).to_owned(),

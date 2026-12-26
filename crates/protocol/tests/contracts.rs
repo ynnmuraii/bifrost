@@ -1001,6 +1001,58 @@ fn application_version_comparison_is_semantic_not_lexical() {
 }
 
 #[test]
+fn local_trial_features_are_absent_on_old_cores_and_progress_is_correlated() {
+    use ipc::gui_frame::Msg;
+    use prost::Message;
+    let legacy = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
+    assert!(legacy.connected && legacy.features.is_empty());
+    let current = ipc::Status {
+        features: vec![
+            ipc::GuiFeature::Rename as i32,
+            ipc::GuiFeature::Alignment as i32,
+        ],
+        ..Default::default()
+    };
+    assert_eq!(current.encode_to_vec(), [0x92, 3, 2, 1, 2]);
+    for (tag, message) in [
+        (
+            0xf2,
+            Msg::TryTransition(ipc::TryTransition {
+                link_id: "edge".into(),
+                expected_revision: 2,
+                expected_author: vec![7; 32],
+                ..Default::default()
+            }),
+        ),
+        (
+            0xfa,
+            Msg::FinishTransition(ipc::FinishTransition {
+                trial_id: 99,
+                keep: false,
+            }),
+        ),
+        (
+            0x82,
+            Msg::TransitionProgress(ipc::TransitionProgress {
+                trial_id: 99,
+                stage: ipc::TrialStage::Returned as i32,
+                remaining_ms: 10,
+            }),
+        ),
+    ] {
+        let frame = ipc::GuiFrame {
+            msg: Some(message),
+            ..Default::default()
+        };
+        assert_eq!(
+            &frame.encode_to_vec()[..2],
+            &[tag, if tag == 0x82 { 5 } else { 4 }]
+        );
+        round_trip(Channel::Ipc, frame);
+    }
+}
+
+#[test]
 fn live_names_have_no_identity_field_and_old_peers_report_unknown_clipboard() {
     use prost::Message;
     use wire::envelope::Payload;

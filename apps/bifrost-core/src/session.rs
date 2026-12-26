@@ -34,6 +34,7 @@ use crate::persistence::{Completion, CompletionError};
 use crate::routing::{self, AgentSignal, Effect};
 use ipc::clock::{Clock, SuspendDetector, SystemClock};
 
+mod alignment;
 #[cfg(feature = "audio")]
 mod audio;
 mod clipboard_follow;
@@ -636,6 +637,7 @@ pub struct Session {
     /// The assembled layout document. `None` means edge-triggered transitions are
     /// disabled: a document that breaks «Правила целостности» is never half-applied.
     topology: Option<geometry::Topology>,
+    trial: Option<Box<alignment::Trial>>,
     /// The configured links the last rebuild left out because an endpoint display is not in
     /// any member's manifest. They are not an error: the link comes back on the next rebuild
     /// once the monitor is reported. Only the GUI and the log read this.
@@ -882,6 +884,7 @@ impl Session {
             portal_failure: false,
             agent_lost_reported: false,
             topology: None,
+            trial: None,
             inactive_links: Vec::new(),
             topology_error: None,
             display_id_migration: None,
@@ -1070,6 +1073,9 @@ impl Session {
                         }
                     }
                 }
+                if self.trial.is_some() && self.topology.as_ref() != Some(&document) {
+                    self.interrupt_trial();
+                }
                 self.topology = Some(document);
                 self.inactive_links = built.inactive;
                 self.topology_error = None;
@@ -1094,6 +1100,7 @@ impl Session {
                     error = %error,
                     "layout document unusable; edge-triggered transitions are disabled"
                 );
+                self.interrupt_trial();
                 self.topology = None;
                 self.inactive_links = Vec::new();
                 self.topology_error = Some(error.to_string());
@@ -1474,6 +1481,7 @@ impl Session {
             self.sync_display_ids().await;
             // And a workspace with no layout at all gets its one default link, once.
             self.publish_default_layout().await;
+            self.service_trial();
             // Once per turn, and only what changed: the GUI's `Status` and, on a new revision,
             // the document its editor works on.
             self.publish_gui_state().await;
@@ -1567,6 +1575,9 @@ impl Session {
     /// When the loop must wake next, in `now_ms` millis.
     fn next_deadline(&self, now_ms: u64) -> u64 {
         let mut deadline = now_ms.saturating_add(IDLE_TICK.as_millis() as u64);
+        if let Some(trial) = &self.trial {
+            deadline = deadline.min(trial.until);
+        }
         if let Some(hold) = &self.clipboard_follow.hold {
             deadline = deadline.min(hold.deadline);
         }
@@ -1620,6 +1631,9 @@ impl Session {
             | fr::Input::Agent(fr::AgentEvent::Error { code, .. }) => format!("{code:?}"),
             _ => "переход не завершён".to_owned(),
         });
+        if self.trial.is_some() {
+            self.observe_trial_input(&input, now);
+        }
         let outputs = self.router.handle(now, input);
         if let Some((peer, lease_id)) = previous_source {
             let normal_leave = outputs.iter().any(|output| {
@@ -4105,7 +4119,7 @@ impl Session {
             return;
         }
         match portal_activation_plan(
-            self.topology.as_ref(),
+            self.routing_topology(),
             &self.node_id,
             self.router.is_owner(),
             self.router.focus(),
@@ -4134,6 +4148,7 @@ impl Session {
                     topology_revision: self.router.topology_revision(),
                 }))
                 .await;
+                self.trial_departure(transition.link);
                 // The FSM can reject a crossing (held buttons, missing capabilities,
                 // offline target). Native activation still needs a local return.
                 if self.router.lease().source().is_none() {
@@ -4171,9 +4186,12 @@ impl Session {
     /// worth resolving; a sample that ends an approach is never dropped by the rate limit.
     async fn sample_edgefx(&mut self, position: &geometry::Position) {
         let now = self.now_ms();
-        let frame = self
-            .edgefx
-            .sample(self.topology.as_ref(), &self.node_id, position, now);
+        let topology = self
+            .trial
+            .as_ref()
+            .map(|trial| &trial.topology)
+            .or(self.topology.as_ref());
+        let frame = self.edgefx.sample(topology, &self.node_id, position, now);
         self.send_edgefx(frame).await;
     }
 
@@ -4328,7 +4346,7 @@ impl Session {
             return;
         }
         self.sample_edgefx(position).await;
-        let step = match self.topology.as_ref() {
+        let step = match self.routing_topology() {
             Some(topology) => geometry::resolve_motion(topology, &self.node_id, position, motion),
             None => None,
         };
@@ -4375,6 +4393,7 @@ impl Session {
             topology_revision,
         }))
         .await;
+        self.trial_departure(transition.link);
         if self.router.focus() != fr::FocusState::Preparing {
             self.edge_guard = self.pending_edge_guard.take().or(self.edge_guard.take());
         }
@@ -4391,7 +4410,7 @@ impl Session {
         let (Some(node), Some(position), Some(topology)) = (
             self.remote_node,
             self.remote_pointer.clone(),
-            self.topology.as_ref(),
+            self.routing_topology(),
         ) else {
             return;
         };
@@ -4448,7 +4467,7 @@ impl Session {
             // pointer that came home sitting on the edge would otherwise resolve a fresh
             // crossing on the next sample (see `arm_return_guard`).
             self.arm_return_guard(transition.target.edge, &entry_position);
-            return_effect = self.topology.as_ref().and_then(|topology| {
+            return_effect = self.routing_topology().and_then(|topology| {
                 crate::edgefx::entry(
                     topology,
                     &self.node_id,
@@ -4480,6 +4499,9 @@ impl Session {
             topology_revision,
         }))
         .await;
+        if target == self.node_id {
+            self.trial_return(transition.link);
+        }
         if let Some((update, display)) = return_effect {
             let frame = self.edgefx.push(update, &display, self.now_ms());
             self.send_edgefx(frame).await;

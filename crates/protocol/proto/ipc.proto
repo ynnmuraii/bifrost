@@ -360,6 +360,9 @@ message GuiFrame {
     ClosePairingWindow close_pairing_window = 75;
     SetPortalClipboardText set_portal_clipboard_text = 76;
     RenameComputer rename_computer = 77;
+    TryTransition try_transition = 78;
+    FinishTransition finish_transition = 79;
+    TransitionProgress transition_progress = 80;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -395,6 +398,33 @@ message SetClipboard { bool enabled = 1; }
 message SetClipboardImages { bool enabled = 1; }
 message SetPortalClipboardText { bool allow_unclassified = 1; }
 message RenameComputer { string display_name = 1; }
+
+// GUI capabilities are local to the running core, independent of the network Hello.
+enum GuiFeature {
+  GUI_FEATURE_UNSPECIFIED = 0;
+  GUI_FEATURE_RENAME = 1;
+  GUI_FEATURE_ALIGNMENT = 2;
+}
+// A trial adjusts only the two spans of a live bidirectional link. Document order,
+// display-local logical coordinates. The request id identifies this connection's trial.
+message TrialSpan { string display_id = 1; double start = 2; double end = 3; }
+message TryTransition {
+  string link_id = 1;
+  uint64 expected_revision = 2;
+  bytes expected_author = 3;
+  TrialSpan from = 4;
+  TrialSpan to = 5;
+}
+message FinishTransition { uint64 trial_id = 1; bool keep = 2; }
+enum TrialStage {
+  TRIAL_STAGE_UNSPECIFIED = 0;
+  TRIAL_STAGE_READY = 1;
+  TRIAL_STAGE_AWAY = 2;
+  TRIAL_STAGE_RETURNED = 3;
+  TRIAL_STAGE_EXPIRED = 4;
+  TRIAL_STAGE_INTERRUPTED = 5;
+}
+message TransitionProgress { uint64 trial_id = 1; TrialStage stage = 2; uint32 remaining_ms = 3; }
 message SetClipboardPolicy { string policy = 1; uint32 settle_ms = 2; }
 message SetAppearance { bool edge_effects = 1; bool hide_remote_cursor = 2; } // core saves `[appearance]` under the config lock and pushes SetEffects to the agent at once
 message SetDiscovery { bool enabled = 1; } // core saves under the config lock and updates live discovery
@@ -487,6 +517,7 @@ message Status {
   bool clipboard_images = 47; // persisted `[clipboard].images`, not a GUI-local preference
   bool clipboard_images_supported = 48; // this computer's backend reported CLIPBOARD_IMAGE
   optional bool allow_unclassified_portal_text = 49; // absent unless this reader supports the switch
+  repeated GuiFeature features = 50;
 }
 message PendingUnpairNotice {
   string node_id = 1;

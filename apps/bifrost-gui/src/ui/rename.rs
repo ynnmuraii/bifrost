@@ -21,7 +21,11 @@ pub(super) fn show(
     actions: &mut Vec<Action>,
 ) {
     let lang = vm.look.language;
-    let enabled = vm.connection.is_connected() && !vm.silent;
+    if !vm.gui_has(protocol::ipc::GuiFeature::Rename) {
+        widgets::wrapped(ui, name, 17.0, fam::sans_semibold(), pal.ink);
+        return;
+    }
+    let enabled = !vm.silent;
     let Some(draft) = vm.settings.rename_draft.as_ref() else {
         let title = ui
             .add(
