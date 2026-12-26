@@ -2,6 +2,16 @@
 
 Each release is described in English and Russian. / Каждый выпуск описан на английском и русском.
 
+## 0.6.0 — 2026-12-27
+
+### English
+
+- This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
+
+### Русский
+
+- В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
+
 ## 0.5.3 — 2026-12-11
 
 ### English

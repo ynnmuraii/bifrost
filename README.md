@@ -326,6 +326,8 @@ Run CLI commands from cmd/PowerShell (also inside Windows Terminal), or use `cmd
 
 ## Development
 
+The **0.6.0 development branch** focuses on arranging and moving between screens, understanding where input goes, and everyday controls without editing configuration files. The download links above refer to the published version, not a 0.6.0 release. See the [changelog](CHANGELOG.md) for implemented changes.
+
 Use [Rust via rustup](https://rustup.rs/) with the repository's toolchain (Rust 1.99 or newer). Windows needs the MSVC C++ build tools and Windows SDK.
 
 The default-enabled `audio` feature builds bundled, statically linked libopus and needs CMake

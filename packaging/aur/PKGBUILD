@@ -11,7 +11,7 @@
 # `share/icons/hicolor/…`. Every `install` below therefore reads from those paths; the source
 # variant (`PKGBUILD.source`) reads from the repository tree and is a different layout.
 pkgname=bifrost
-pkgver=0.5.2
+pkgver=0.6.0
 pkgrel=1
 pkgdesc="Share one keyboard, mouse and clipboard across a trusted LAN"
 arch=('x86_64')

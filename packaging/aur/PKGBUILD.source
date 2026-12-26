@@ -5,7 +5,7 @@
 # whose only build dependency is CMake (system libopus is not needed). Without audio, build
 # with `--no-default-features` and drop CMake from makedepends.
 pkgname=bifrost
-pkgver=0.5.2
+pkgver=0.6.0
 pkgrel=1
 pkgdesc="Share one keyboard, mouse and clipboard across a trusted LAN"
 arch=('x86_64')
