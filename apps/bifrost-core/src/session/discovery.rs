@@ -41,6 +41,7 @@ pub(super) struct Discovery {
     pub enabled: bool,
     advertise: bool,
     network: Option<config::NetworkConfig>,
+    follow_dhcp: bool,
     adapters: Vec<config::first_run::Candidate>,
     next_adapter_scan: Option<Instant>,
     next_service: Option<Instant>,
@@ -57,7 +58,9 @@ impl Session {
         &mut self,
         settings: config::DiscoveryConfig,
         network: config::NetworkConfig,
+        follow_dhcp: bool,
     ) {
+        self.discovery.follow_dhcp = follow_dhcp;
         self.discovery.enabled = settings.enabled;
         self.discovery.advertise = settings.advertise;
         self.discovery.adapters = config::discoverable_interfaces(&network);
@@ -119,18 +122,30 @@ impl Session {
         }
     }
 
-    /// Follow DHCP on the already selected adapter, never choose a different LAN or VPN.
+    /// Follow the pinned adapter, or another LAN only when the user chose Auto.
     async fn refresh_discovery_adapters(&mut self) {
-        let Some(network) = self.discovery.network.clone() else {
+        let Some(network) = self.discovery.network.as_ref() else {
             return;
         };
-        let available = config::first_run::lan_interfaces();
-        let adapters: Vec<_> = if self.listen.ip().is_unspecified() {
-            config::discoverable_interfaces(&network)
+        if self.listen.ip().is_loopback() || self.listen.is_ipv6() {
+            return;
+        }
+        let adapters = if self.listen.ip().is_unspecified() || !self.discovery.follow_dhcp {
+            config::discoverable_interfaces(network)
         } else {
-            follow_selected_adapters(&self.discovery.adapters, &available)
+            let available = config::first_run::lan_interfaces();
+            follow_selected_adapters(
+                &self.discovery.adapters,
+                &available,
+                network.listen_adapter.as_deref(),
+            )
         };
-        if adapters.is_empty() || adapters == self.discovery.adapters {
+        if adapters.is_empty() {
+            // Retain the last selected adapter for reconnection, not its stale beacon.
+            self.discovery.runtime = None;
+            return;
+        }
+        if adapters == self.discovery.adapters && self.discovery.runtime.is_some() {
             return;
         }
         if !self.listen.ip().is_unspecified() {
@@ -147,20 +162,24 @@ impl Session {
                         return;
                     }
                 }
-                let value = selected.address.to_string();
-                let path = self.paths.config_file();
-                let persisted = value.clone();
+                let paths = self.paths.clone();
+                let previous = network.listen_address.clone();
+                let pin = network.listen_adapter.clone();
+                let updated = selected.address;
                 let saved = tokio::task::spawn_blocking(move || {
-                    config::lock::update_locked(&path, |config| {
-                        config.network.listen_address = persisted
-                    })
+                    config::first_run::save_listener(
+                        &paths,
+                        updated,
+                        pin.as_deref(),
+                        Some((&previous, pin.as_deref())),
+                    )
                 })
                 .await;
                 if !matches!(saved, Ok(Ok(()))) {
                     tracing::warn!("cannot persist selected adapter DHCP address");
                 }
                 if let Some(network) = self.discovery.network.as_mut() {
-                    network.listen_address = value;
+                    network.listen_address = updated.to_string();
                 }
             }
             if clipboard_address != self.clipboard_listen {
@@ -342,24 +361,18 @@ fn selected_listener_addresses(
 fn follow_selected_adapters(
     selected: &[config::Candidate],
     available: &[config::Candidate],
+    pin: Option<&str>,
 ) -> Vec<config::Candidate> {
-    selected
+    let [old] = selected else { return Vec::new() };
+    let address = match config::heal_listen_address(old.address, pin, available) {
+        config::ListenHeal::BindAsConfigured => old.address,
+        config::ListenHeal::Adopted(address) => address,
+        config::ListenHeal::Unavailable => return Vec::new(),
+    };
+    available
         .iter()
-        .filter_map(|old| {
-            available
-                .iter()
-                .find(|candidate| {
-                    candidate.index == old.index
-                        && candidate.name == old.name
-                        && candidate.address == old.address
-                })
-                .or_else(|| {
-                    available.iter().find(|candidate| {
-                        candidate.index == old.index && candidate.name == old.name
-                    })
-                })
-                .cloned()
-        })
+        .filter(|c| c.address == address)
+        .cloned()
         .collect()
 }
 
@@ -391,6 +404,7 @@ mod tests {
         let candidate = |index, name: &str, address: &str| config::Candidate {
             index,
             name: name.into(),
+            adapter_id: Some(name.into()),
             address: address.parse().unwrap(),
             prefix_len: 24,
             is_up: true,
@@ -400,13 +414,36 @@ mod tests {
         let new = candidate(2, "Ethernet", "192.168.1.6");
         let vpn = candidate(3, "WireGuard", "10.0.0.2");
         assert_eq!(
-            follow_selected_adapters(std::slice::from_ref(&old), &[vpn.clone(), new.clone()]),
+            follow_selected_adapters(
+                std::slice::from_ref(&old),
+                &[vpn.clone(), new.clone()],
+                Some("Ethernet")
+            ),
             vec![new.clone()]
         );
         assert_eq!(
-            follow_selected_adapters(std::slice::from_ref(&old), &[new, old.clone()]),
+            follow_selected_adapters(
+                std::slice::from_ref(&old),
+                &[new, old.clone()],
+                Some("Ethernet")
+            ),
             vec![old.clone()]
         );
-        assert!(follow_selected_adapters(&[old], &[vpn]).is_empty());
+        let wifi = candidate(2, "Wi-Fi", "192.168.1.7");
+        assert!(follow_selected_adapters(
+            std::slice::from_ref(&old),
+            std::slice::from_ref(&wifi),
+            Some("Ethernet")
+        )
+        .is_empty());
+        assert_eq!(
+            follow_selected_adapters(
+                std::slice::from_ref(&old),
+                std::slice::from_ref(&wifi),
+                Some(config::first_run::AUTO_ADAPTER)
+            ),
+            vec![wifi.clone()]
+        );
+        assert!(follow_selected_adapters(&[old], &[vpn], Some("Ethernet")).is_empty());
     }
 }

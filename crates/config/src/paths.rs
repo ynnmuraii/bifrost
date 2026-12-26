@@ -224,12 +224,18 @@ pub fn default_paths() -> Result<Paths, ConfigError> {
     if let Some(paths) = crate::relocate::startup_paths() {
         return Ok(paths.clone());
     }
-    resolve()
+    resolve(RuntimeMode::Prepare)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeMode {
+    Prepare,
+    Inspect,
 }
 
 /// The raw platform defaults, ignoring any startup relocation.
 #[cfg(windows)]
-pub(crate) fn resolve() -> Result<Paths, ConfigError> {
+pub(crate) fn resolve(_mode: RuntimeMode) -> Result<Paths, ConfigError> {
     let roaming = var("APPDATA", "the roaming application-data directory")?;
     let local = var("LOCALAPPDATA", "the local application-data directory")?;
     let config_dir = PathBuf::from(roaming).join(APP_DIR);
@@ -242,7 +248,7 @@ pub(crate) fn resolve() -> Result<Paths, ConfigError> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn resolve() -> Result<Paths, ConfigError> {
+pub(crate) fn resolve(mode: RuntimeMode) -> Result<Paths, ConfigError> {
     let home = var("HOME", "the user home directory")?;
     let home = PathBuf::from(home);
     let config_dir = xdg("XDG_CONFIG_HOME", home.join(".config")).join(APP_DIR);
@@ -250,7 +256,7 @@ pub(crate) fn resolve() -> Result<Paths, ConfigError> {
     let state_dir = xdg("XDG_STATE_HOME", home.join(".local").join("state")).join(APP_DIR);
     // The documented socket directory is `<runtime base>/bifrost`; the base itself comes
     // from the one resolver, so every consumer of `runtime_dir()` agrees on it.
-    let runtime_dir = resolve_runtime_dir();
+    let runtime_dir = runtime_base(mode).map(|base| socket_dir(&base));
     Ok(Paths {
         config_dir,
         data_dir,
@@ -294,21 +300,17 @@ fn trusted_existing_dir(path: &Path, uid: u32, mask: u32) -> bool {
 /// mode are checked on the same metadata, so a group- or world-writable directory is
 /// never used either.
 #[cfg(not(windows))]
-fn private_tmp_base(tmp_root: &Path, uid: u32) -> Option<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+fn private_tmp_base(tmp_root: &Path, uid: u32, mode: RuntimeMode) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
     let path = tmp_root.join(format!("{APP_DIR}-{uid}"));
-    let mut builder = std::fs::DirBuilder::new();
-    builder.mode(0o700);
-    match builder.create(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
+    if mode == RuntimeMode::Prepare {
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
     }
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
-        return None;
-    }
-    Some(path)
+    trusted_existing_dir(&path, uid, 0o077).then_some(path)
 }
 
 /// The runtime base directory for one user, resolved through the documented chain.
@@ -328,6 +330,11 @@ fn private_tmp_base(tmp_root: &Path, uid: u32) -> Option<PathBuf> {
 #[cfg(not(windows))]
 #[must_use]
 pub fn runtime_base_from(candidates: &RuntimeCandidates<'_>) -> Option<PathBuf> {
+    resolve_base(candidates, RuntimeMode::Prepare)
+}
+
+#[cfg(not(windows))]
+fn resolve_base(candidates: &RuntimeCandidates<'_>, mode: RuntimeMode) -> Option<PathBuf> {
     if let Some(xdg) = candidates
         .xdg_runtime_dir
         .filter(|path| !path.as_os_str().is_empty())
@@ -338,7 +345,7 @@ pub fn runtime_base_from(candidates: &RuntimeCandidates<'_>) -> Option<PathBuf> 
     if trusted_existing_dir(&run_user, candidates.uid, 0o022) {
         return Some(run_user);
     }
-    private_tmp_base(candidates.tmp_root, candidates.uid)
+    private_tmp_base(candidates.tmp_root, candidates.uid, mode)
 }
 
 /// The effective uid of this process.
@@ -358,13 +365,39 @@ pub fn effective_uid() -> u32 {
 #[cfg(not(windows))]
 #[must_use]
 pub fn runtime_base_dir() -> Option<PathBuf> {
+    runtime_base(RuntimeMode::Prepare)
+}
+
+#[cfg(not(windows))]
+fn runtime_base(mode: RuntimeMode) -> Option<PathBuf> {
     let xdg_runtime_dir = optional_var("XDG_RUNTIME_DIR").map(PathBuf::from);
-    runtime_base_from(&RuntimeCandidates {
-        xdg_runtime_dir: xdg_runtime_dir.as_deref(),
-        run_user_root: Path::new("/run/user"),
-        tmp_root: Path::new("/tmp"),
+    resolve_base(
+        &RuntimeCandidates {
+            xdg_runtime_dir: xdg_runtime_dir.as_deref(),
+            run_user_root: Path::new("/run/user"),
+            tmp_root: Path::new("/tmp"),
+            uid: effective_uid(),
+        },
+        mode,
+    )
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn inspection_uses_an_existing_private_fallback_but_never_creates_one() {
+    let root = std::env::temp_dir().join(format!("bf-inspect-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let candidates = RuntimeCandidates {
+        xdg_runtime_dir: None,
+        run_user_root: &root.join("missing"),
+        tmp_root: &root,
         uid: effective_uid(),
-    })
+    };
+    assert_eq!(resolve_base(&candidates, RuntimeMode::Inspect), None);
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+    let path = runtime_base_from(&candidates).unwrap();
+    assert_eq!(resolve_base(&candidates, RuntimeMode::Inspect), Some(path));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// `<runtime base>/bifrost`: the directory every local socket of this user lives in.

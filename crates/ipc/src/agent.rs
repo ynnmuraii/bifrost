@@ -22,6 +22,12 @@ use crate::error::IpcError;
 /// Length of `AgentAttach.launch_token` (32 random bytes).
 pub const LAUNCH_TOKEN_LEN: usize = 32;
 
+/// Local AgentReady capability. Never advertised to a network peer.
+pub const PORTAL_CLIPBOARD_POLICY: &str = "PORTAL_CLIPBOARD_POLICY";
+
+/// The EIS sender ended, as opposed to a transient capture deactivation.
+pub const PORTAL_INJECTION_LOST: &str = "PORTAL_INJECTION_LOST";
+
 /// Compare two tokens without an early exit, so the comparison time does not
 /// depend on where the first difference is.
 ///

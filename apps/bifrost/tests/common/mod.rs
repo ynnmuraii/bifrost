@@ -725,10 +725,23 @@ impl Node {
         self.pid = self.child.id();
     }
 
-    /// Stops the core the documented way (`quit`), falling back to a kill.
+    /// `OK stopping` acknowledges the request, not the final persistence write.
     pub fn stop(&mut self) {
-        let _ = self.ctl("quit");
-        std::thread::sleep(Duration::from_millis(200));
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if self.ctl("quit").is_ok() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => break,
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -893,7 +906,14 @@ fn bridge(mut from: TcpStream, mut to: TcpStream, mode: Arc<Mutex<Mode>>) {
             return;
         }
         match from.read(&mut buffer) {
-            Ok(0) => return,
+            Ok(0) => {
+                // The reverse bridge and the reset list still own socket clones.
+                // Propagate the FIN or a restarted peer collides with its old link.
+                if *mode.lock().expect("proxy") == Mode::Forward {
+                    let _ = to.shutdown(Shutdown::Write);
+                }
+                return;
+            }
             Ok(read) => {
                 // A read may have begun before blackhole() changed the mode. Check
                 // after it returns, and keep the lock through forwarding so a

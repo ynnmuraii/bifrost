@@ -181,7 +181,6 @@ mod tests {
     fn enabled() -> Policy {
         Policy {
             enabled: true,
-            skip_secret_marked: true,
             max_bytes: MAX_BYTES,
             ..Policy::default()
         }

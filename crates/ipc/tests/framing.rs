@@ -84,6 +84,46 @@ async fn round_trips_every_frame_shape_used_by_the_channels() {
 }
 
 #[tokio::test]
+async fn portal_consent_is_local_and_absent_in_legacy_agent_ready() {
+    use ipc::{agent::PORTAL_CLIPBOARD_POLICY, AgentLink};
+    use protocol::ipc::PortalClipboardPolicy;
+
+    let (a, b) = tokio::io::duplex(1024);
+    let mut core = AgentLink::new(a, 1, 0);
+    let mut agent = AgentLink::new(b, 1, 0);
+    // AgentFrame major 1, seq 1, tag 40: legacy Ready without the new capability.
+    agent
+        .framed()
+        .send_bytes(&[8, 1, 24, 1, 0xc2, 2, 0])
+        .await
+        .unwrap();
+    let Some(agent_frame::Msg::Ready(legacy)) = core.recv().await.unwrap().msg else {
+        panic!("legacy Ready was not decoded")
+    };
+    assert!(!legacy
+        .capabilities
+        .iter()
+        .any(|c| c == PORTAL_CLIPBOARD_POLICY));
+
+    for enabled in [true, false] {
+        let policy = PortalClipboardPolicy {
+            enabled,
+            allow_unclassified_text: enabled,
+            generation: if enabled { 1 } else { 2 },
+        };
+        core.send(agent_frame::Msg::PortalClipboardPolicy(policy))
+            .await
+            .unwrap();
+        let Some(agent_frame::Msg::PortalClipboardPolicy(received)) =
+            agent.recv().await.unwrap().msg
+        else {
+            panic!("missing local policy")
+        };
+        assert_eq!(received, policy);
+    }
+}
+
+#[tokio::test]
 async fn the_channel_limit_is_the_documented_maximum_frame() {
     assert_eq!(FrameChannel::Ipc.max_frame_len(), 65_536);
 

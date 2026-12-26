@@ -20,12 +20,8 @@
 //!   asks the control channel first ([`core_running`]) and only probes ports when no core
 //!   answered, and even then **without** `SO_REUSEADDR`, so the probe can never stand in
 //!   for a real listener.
-//! * **No directory is created.** A diagnostic that repairs what it was asked to diagnose
-//!   reports a lie, so doctor never calls `prepare_dirs` and never creates a path. The one
-//!   thing it cannot control is the path resolver itself: `config::CliPaths::resolve`
-//!   reaches `config::paths::runtime_base_from`, whose third step creates the private
-//!   `/tmp/bifrost-<uid>` fallback. That happens for every command of the binary, before
-//!   the command word is looked at.
+//! * **No directory is created.** `CliPaths::inspect` reads legacy profiles in place and
+//!   only uses an existing trusted runtime fallback. Tray lookup is read-only as well.
 //! * **Nothing secret reaches the output.** The report is a support artifact a user pastes
 //!   into an issue: no key bytes, no DPAPI blob, no portal restore token, no SAS code, no
 //!   keystroke, no clipboard content, no pointer coordinate, no window name, no peer
@@ -39,9 +35,7 @@
 //! * **Tray readiness is reported as observed, not guessed.** `bifrost_desktop::tray_is_ready`
 //!   reads a published marker; whether a `StatusNotifierWatcher` exists is only knowable
 //!   inside the tray process (`apps/bifrost-tray/src/linux.rs`), so the report says so
-//!   instead of pretending. The reader creates its own instance directory when it is
-//!   missing, which doctor must not do, so the marker is only read when that directory is
-//!   already there ([`tray_facts`]).
+//!   instead of pretending. Probing a missing marker never creates its directory.
 //!
 //! # Output contract
 //!
@@ -772,7 +766,11 @@ fn session_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
     out.push(match (session.kind.as_deref(), &session.portals) {
         (Some("wayland"), Some((versions, implementation))) => portals.done(
             lang,
-            Status::Pass,
+            if versions[1] >= platform_probe::MIN_REMOTE_DESKTOP_VERSION {
+                Status::Pass
+            } else {
+                Status::Fail
+            },
             fill(
                 lang,
                 Key::DoctorSessionPortalsDetail,
@@ -819,12 +817,17 @@ fn session_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
             [],
         )
     } else {
+        let wayland = session.kind.as_deref() == Some("wayland");
         capabilities.done(
             lang,
-            Status::Pass,
+            if wayland { Status::Warn } else { Status::Pass },
             fill(
                 lang,
-                Key::DoctorSessionCapabilitiesDetail,
+                if wayland {
+                    Key::DoctorWaylandCapabilities
+                } else {
+                    Key::DoctorSessionCapabilitiesDetail
+                },
                 &[
                     &or_none(session.advertised.join(", ")),
                     &or_none(session.unavailable.join(", ")),
@@ -1558,20 +1561,28 @@ pub fn report(paths: &config::Paths, options: Options) -> u8 {
 /// Nothing here creates a path, opens a network socket before [`core_running`] has answered,
 /// or reads a file's content beyond `config.toml` and the packaged signing key.
 pub fn collect(paths: &config::Paths) -> Environment {
-    let session = session_facts(paths);
-    let config = config_facts(paths);
+    let (config, backend, address) = config_facts(paths);
+    let session = session_facts(backend);
     let core = core_running(paths);
-    // The rule of the module: no core answered, so and only so may a port be probed.
-    let probe = core == CoreFacts::NotRunning;
-    let (input_port, clipboard_port, discovery_port) = if probe {
-        let (input, clipboard) = configured_ports(&config);
+    // Probe only configured, enabled listeners when the control endpoint is absent.
+    // The concrete IP stays here; it must never be serialized into the report.
+    let (input_port, clipboard_port, discovery_port) = match (&config, address, core) {
         (
-            Some(probe_tcp(input)),
-            Some(probe_tcp(clipboard)),
-            Some(probe_udp(protocol::limits::PORT_CLIPBOARD)),
-        )
-    } else {
-        (None, None, None)
+            ConfigFacts::Valid {
+                port_input,
+                port_clipboard,
+                clipboard_enabled,
+                discovery_enabled,
+                ..
+            },
+            Some(ip),
+            CoreFacts::NotRunning,
+        ) if port_input != port_clipboard => (
+            Some(probe_tcp(ip, *port_input)),
+            clipboard_enabled.then(|| probe_tcp(ip, *port_clipboard)),
+            discovery_enabled.then(|| probe_udp(protocol::limits::PORT_CLIPBOARD)),
+        ),
+        _ => (None, None, None),
     };
     Environment {
         app_version: protocol::app_version(),
@@ -1593,21 +1604,7 @@ pub fn collect(paths: &config::Paths) -> Environment {
                 .unwrap_or(0),
         },
         release_key: release_key_facts(),
-        tray: tray_facts(),
-    }
-}
-
-fn configured_ports(config: &ConfigFacts) -> (u16, u16) {
-    match config {
-        ConfigFacts::Valid {
-            port_input,
-            port_clipboard,
-            ..
-        } => (*port_input, *port_clipboard),
-        _ => (
-            protocol::limits::PORT_INPUT_CONTROL,
-            protocol::limits::PORT_CLIPBOARD,
-        ),
+        tray: Some(bifrost_desktop::tray_is_ready()),
     }
 }
 
@@ -1639,7 +1636,15 @@ pub fn core_running(paths: &config::Paths) -> CoreFacts {
         tokio::time::timeout(CONTROL_TIMEOUT, crate::ctl::request(&endpoint, "ping")).await
     }) {
         // Nobody is listening: the endpoint is missing or refused the connection.
-        Ok(Err(_)) => CoreFacts::NotRunning,
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            CoreFacts::NotRunning
+        }
+        Ok(Err(_)) => CoreFacts::Unknown(CoreUncertainty::UnexpectedReply),
         Ok(Ok(reply)) if reply.trim() == "OK pong" => CoreFacts::Running,
         // The reply is matched and dropped: it is a `status`-shaped line that names node ids
         // and display names, so it never becomes part of a check's detail.
@@ -1648,30 +1653,25 @@ pub fn core_running(paths: &config::Paths) -> CoreFacts {
     }
 }
 
-/// Binds `port` on every address and drops it at once.
-///
-/// **No `SO_REUSEADDR`**: the probe must fail when a listener holds the port, exactly as a
-/// second `bifrost-core run` would. With the option the probe could succeed beside a live
-/// core on Linux and report a port as free while it is not.
-fn probe_tcp(port: u16) -> ProbeFacts {
-    match std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)) {
-        Ok(listener) => {
-            drop(listener);
-            ProbeFacts::Free
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            ProbeFacts::Busy(error.to_string())
-        }
-        Err(error) => ProbeFacts::Unavailable(error.to_string()),
-    }
+/// Bind the configured IP without listening or enabling address reuse. On
+/// Windows a wildcard bind can succeed alongside a busy specific address.
+fn probe_tcp(ip: std::net::IpAddr, port: u16) -> ProbeFacts {
+    let address = std::net::SocketAddr::new(ip, port);
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    );
+    probe_result(socket.and_then(|socket| socket.bind(&address.into())))
 }
 
 fn probe_udp(port: u16) -> ProbeFacts {
-    match std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)) {
-        Ok(socket) => {
-            drop(socket);
-            ProbeFacts::Free
-        }
+    probe_result(std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).map(drop))
+}
+
+fn probe_result(result: std::io::Result<()>) -> ProbeFacts {
+    match result {
+        Ok(()) => ProbeFacts::Free,
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
             ProbeFacts::Busy(error.to_string())
         }
@@ -1679,50 +1679,35 @@ fn probe_udp(port: u16) -> ProbeFacts {
     }
 }
 
-/// Whether a tray of this user has its icon on screen — without creating anything.
-///
-/// `bifrost_desktop::tray_is_ready` resolves its own instance directory and **creates** it
-/// when it is missing (`instance::platform::directory_in`). A diagnostic must not, so the
-/// marker is only read when the directory that reader would create is already there.
-fn tray_facts() -> Option<bool> {
-    #[cfg(unix)]
-    {
-        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from)
-        else {
-            // Without `XDG_RUNTIME_DIR` the reader falls back to `/run/user/<uid>` and then
-            // to a `/tmp` directory it creates; doctor cannot know which without guessing,
-            // so it does not read the marker at all.
-            return None;
-        };
-        if !runtime.join(config::paths::APP_DIR).is_dir() {
-            return None;
-        }
-        Some(bifrost_desktop::tray_is_ready())
-    }
-    #[cfg(not(unix))]
-    {
-        // Windows opens a named event and creates nothing, so it may always be read.
-        Some(bifrost_desktop::tray_is_ready())
-    }
-}
-
-fn session_facts(paths: &config::Paths) -> SessionFacts {
+fn session_facts(requested: platform_probe::BackendOverride) -> SessionFacts {
     #[cfg(target_os = "linux")]
     let snapshot = platform_probe::read_snapshot();
     #[cfg(not(target_os = "linux"))]
     let snapshot = platform_probe::EnvSnapshot::new(platform_probe::HostOs::Windows);
 
-    let requested = match config::Config::load(paths.config_file()) {
-        Ok(config) => match config.platform.backend {
-            config::Backend::X11 => platform_probe::BackendOverride::X11,
-            config::Backend::Wayland => platform_probe::BackendOverride::Wayland,
-            config::Backend::Auto => platform_probe::BackendOverride::Auto,
-        },
-        // An unreadable configuration is reported by its own check; the session decision
-        // then runs with the documented default instead of refusing to answer at all.
-        Err(_) => platform_probe::BackendOverride::Auto,
-    };
+    session_from_snapshot(snapshot, requested)
+}
 
+fn session_from_snapshot(
+    mut snapshot: platform_probe::EnvSnapshot,
+    requested: platform_probe::BackendOverride,
+) -> SessionFacts {
+    // Refusal messages can quote these values. Doctor publishes only their presence.
+    for value in [&mut snapshot.wayland_display, &mut snapshot.display]
+        .into_iter()
+        .flatten()
+    {
+        value.clear();
+        value.push_str("<set>");
+    }
+    if let Some(kind) = &mut snapshot.xdg_session_type {
+        if !matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "wayland" | "x11" | "tty"
+        ) {
+            *kind = "unknown".into();
+        }
+    }
     let x11 = snapshot
         .x11
         .map(|extensions| (extensions.xtest, extensions.xi2, extensions.randr));
@@ -1739,18 +1724,26 @@ fn session_facts(paths: &config::Paths) -> SessionFacts {
     });
 
     match platform_probe::decide(&snapshot, requested) {
-        Ok(session) => SessionFacts {
-            decided: Some((
-                session.session_kind.as_str().to_owned(),
-                session.backend.name().to_owned(),
-            )),
-            refusal: None,
-            x11,
-            portals,
-            advertised: session.capabilities.advertised(),
-            unavailable: session.capabilities.unavailable(),
-            kind: Some(session.session_kind.as_str().to_owned()),
-        },
+        Ok(session) => {
+            let mut capabilities = session.capabilities;
+            capabilities.capture = session.supports_outgoing_input();
+            let mut unavailable = capabilities.unavailable();
+            if !capabilities.capture {
+                unavailable.push("CAPTURE");
+            }
+            SessionFacts {
+                decided: Some((
+                    session.session_kind.as_str().to_owned(),
+                    session.backend.name().to_owned(),
+                )),
+                refusal: None,
+                x11,
+                portals,
+                advertised: capabilities.advertised(),
+                unavailable,
+                kind: Some(session.session_kind.as_str().to_owned()),
+            }
+        }
         Err(unsupported) => SessionFacts {
             decided: None,
             refusal: Some(unsupported.reason),
@@ -1758,7 +1751,13 @@ fn session_facts(paths: &config::Paths) -> SessionFacts {
             portals,
             advertised: Vec::new(),
             unavailable: Vec::new(),
-            kind: None,
+            kind: if snapshot.wayland_display.is_some() {
+                Some("wayland".into())
+            } else if snapshot.display.is_some() {
+                Some("x11".into())
+            } else {
+                None
+            },
         },
     }
 }
@@ -1865,25 +1864,38 @@ fn trust_facts(paths: &config::Paths) -> TrustFacts {
     }
 }
 
-fn config_facts(paths: &config::Paths) -> ConfigFacts {
+fn config_facts(
+    paths: &config::Paths,
+) -> (
+    ConfigFacts,
+    platform_probe::BackendOverride,
+    Option<std::net::IpAddr>,
+) {
+    use platform_probe::BackendOverride;
     let path = paths.config_file();
-    if !path.exists() {
-        return ConfigFacts::Missing;
-    }
-    let backup = paths.config_backup_file();
-    let backup_present = backup.exists();
-    // The primary is read on its own first: `Config::load` falls back to `.bak` silently, and
-    // a report that cannot tell the two apart would hide exactly the damage it exists to show.
-    let (document, recovered) = match config::Config::load(&path) {
-        Ok(document) => (Ok(document), false),
-        Err(primary_error) if backup_present => match config::Config::load(&backup) {
-            Ok(document) => (Ok(document), true),
-            Err(_) => (Err(primary_error), false),
-        },
-        Err(primary_error) => (Err(primary_error), false),
+    let backup_present = paths.config_backup_file().exists();
+    let (document, recovered) = match config::Config::load_with_recovery(&path) {
+        Ok(value) => value,
+        Err(config::ConfigError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound && !backup_present =>
+        {
+            return (ConfigFacts::Missing, BackendOverride::Auto, None);
+        }
+        Err(error) => {
+            return (
+                ConfigFacts::Invalid(classify(&error)),
+                BackendOverride::Auto,
+                None,
+            )
+        }
     };
-    match document {
-        Ok(document) => ConfigFacts::Valid {
+    let requested = match document.platform.backend {
+        config::Backend::X11 => BackendOverride::X11,
+        config::Backend::Wayland => BackendOverride::Wayland,
+        config::Backend::Auto => BackendOverride::Auto,
+    };
+    (
+        ConfigFacts::Valid {
             config_version: document.config_version,
             backup_present,
             recovered,
@@ -1895,8 +1907,9 @@ fn config_facts(paths: &config::Paths) -> ConfigFacts {
             audio_role: audio_role_name(document.audio.role),
             audio_media_port: document.audio.media_port,
         },
-        Err(error) => ConfigFacts::Invalid(classify(&error)),
-    }
+        requested,
+        document.network.listen_address.parse().ok(),
+    )
 }
 
 /// The configured audio role, as the document writes it.
@@ -1914,9 +1927,11 @@ fn classify(error: &config::ConfigError) -> ConfigFault {
         config::ConfigError::Parse { .. } => ConfigFault::Parse,
         config::ConfigError::Io { source, .. } => ConfigFault::Io(source.to_string()),
         config::ConfigError::MissingVersion => ConfigFault::MissingVersion,
-        config::ConfigError::UnsupportedVersion { found } => {
-            ConfigFault::UnsupportedVersion(found.clone())
-        }
+        config::ConfigError::UnsupportedVersion { found } => ConfigFault::UnsupportedVersion(
+            found
+                .parse::<u64>()
+                .map_or_else(|_| "?".into(), |n| n.to_string()),
+        ),
         config::ConfigError::Invalid { key, expected, .. } => ConfigFault::Invalid {
             key: (*key).to_owned(),
             expected: expected.clone(),
@@ -2321,6 +2336,46 @@ mod tests {
         let report = checks(Lang::En, &environment);
         // A node that has never paired is not broken.
         assert_eq!(check(&report, "paths.trust_store").status, Status::Skipped);
+    }
+
+    #[test]
+    fn wayland_reports_versions_without_promising_outgoing_input_or_a_grant() {
+        use platform_probe::{BackendOverride, EnvSnapshot, HostOs, PortalVersions};
+        for (desktop, capture, shortcuts) in [("GNOME", 1, 0), ("KDE", 2, 2), ("Sway", 0, 0)] {
+            let mut environment = facts();
+            let snapshot = EnvSnapshot::from_vars(
+                HostOs::Linux,
+                [
+                    ("XDG_SESSION_TYPE", "wayland"),
+                    ("WAYLAND_DISPLAY", "/private/wayland-socket"),
+                    ("XDG_CURRENT_DESKTOP", desktop),
+                ],
+            )
+            .with_portals(
+                PortalVersions {
+                    input_capture: capture,
+                    remote_desktop: 2,
+                    clipboard: 1,
+                    global_shortcuts: shortcuts,
+                },
+                None,
+            );
+            environment.session = session_from_snapshot(snapshot.clone(), BackendOverride::Auto);
+            assert!(!environment.session.advertised.contains(&"CAPTURE"));
+            assert!(environment.session.advertised.contains(&"INJECT"));
+            assert!(environment.session.unavailable.contains(&"CAPTURE"));
+            let report = checks(Lang::En, &environment);
+            assert_eq!(check(&report, "session.capabilities").status, Status::Warn);
+            let mut missing = snapshot;
+            missing.portals.remote_desktop = 1;
+            environment.session = session_from_snapshot(missing, BackendOverride::Auto);
+            let report = checks(Lang::En, &environment);
+            assert_eq!(check(&report, "session.portals").status, Status::Fail);
+            assert_eq!(
+                check(&report, "session.portals").data["remote_desktop"],
+                Fact::Number(1)
+            );
+        }
     }
 
     #[test]

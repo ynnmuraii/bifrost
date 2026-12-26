@@ -170,6 +170,12 @@ struct PendingRequest {
     event: usize,
 }
 
+struct Confirmation {
+    accepted: usize,
+    failure: Option<(usize, String)>,
+    actual: Option<Position>,
+}
+
 /// XTest-backed input injector.
 pub struct X11Injector {
     conn: RustConnection,
@@ -294,20 +300,15 @@ impl X11Injector {
                 }
             }
         }
-        let (_, failure) = self.confirm_batch();
-        if let Some((index, error)) = failure {
+        let confirmation = self.confirm_batch(moved && os_error.is_none());
+        if let Some((index, error)) = confirmation.failure {
             applied_count = applied_count.min(index);
             os_error.get_or_insert(error);
         }
-        let actual = if moved && os_error.is_none() {
-            self.pointer_position().ok()
-        } else {
-            None
-        };
         InjectResult {
             applied_count,
             os_error,
-            actual,
+            actual: confirmation.actual,
         }
     }
 
@@ -358,12 +359,12 @@ impl X11Injector {
                 os_error.get_or_insert_with(|| error.to_string());
             }
         }
-        let (applied_count, failure) = self.confirm_batch();
-        if let Some((_, error)) = failure {
+        let confirmation = self.confirm_batch(false);
+        if let Some((_, error)) = confirmation.failure {
             os_error.get_or_insert(error);
         }
         InjectResult {
-            applied_count,
+            applied_count: confirmation.accepted,
             os_error,
             actual: None,
         }
@@ -375,12 +376,8 @@ impl X11Injector {
         match *event {
             InputEvent::PointerAbsolute(position) => self.fake_absolute_motion(position),
             InputEvent::Key { key, state } => {
-                let keycode = hid_key_to_x11_keycode(key).ok_or_else(|| {
-                    X11Error::Internal(format!(
-                        "no X11 keycode for HID usage 0x{:02X} on page 0x{:02X}",
-                        key.usage, key.page
-                    ))
-                })?;
+                let keycode = hid_key_to_x11_keycode(key)
+                    .ok_or_else(|| X11Error::Internal("the key has no X11 mapping".to_owned()))?;
                 self.fake_key(keycode, state)
             }
             InputEvent::Button { button, state } => {
@@ -508,28 +505,40 @@ impl X11Injector {
         }
     }
 
-    fn confirm_batch(&mut self) -> (usize, Option<(usize, String)>) {
-        let synchronized = if self.pending.is_empty() {
-            self.flush()
-        } else {
-            // One reply covers all earlier XTest requests; checks below add no round trips.
-            (|| -> Result<(), X11Error> {
-                self.conn.get_input_focus()?.reply()?;
-                Ok(())
-            })()
-        };
-        if let Err(error) = synchronized {
-            for request in self.pending.drain(..) {
-                if let Ok(sequence) = request.sequence {
-                    self.conn.discard_reply(
-                        sequence,
-                        RequestKind::IsVoid,
-                        DiscardMode::DiscardReplyAndError,
-                    );
-                }
-            }
-            return (0, Some((0, error.to_string())));
+    /// The pointer readback is itself a barrier for the preceding XTest
+    /// requests. Non-motion batches only need the smaller GetInputFocus reply.
+    fn synchronize(&mut self, read_pointer: bool) -> Result<Option<Position>, X11Error> {
+        if read_pointer {
+            return self.pointer_position().map(Some);
         }
+        if self.pending.is_empty() {
+            self.flush()?;
+        } else {
+            self.conn.get_input_focus()?.reply()?;
+        }
+        Ok(None)
+    }
+
+    fn confirm_batch(&mut self, read_pointer: bool) -> Confirmation {
+        let actual = match self.synchronize(read_pointer) {
+            Ok(actual) => actual,
+            Err(error) => {
+                for request in self.pending.drain(..) {
+                    if let Ok(sequence) = request.sequence {
+                        self.conn.discard_reply(
+                            sequence,
+                            RequestKind::IsVoid,
+                            DiscardMode::DiscardReplyAndError,
+                        );
+                    }
+                }
+                return Confirmation {
+                    accepted: 0,
+                    failure: Some((0, error.to_string())),
+                    actual: None,
+                };
+            }
+        };
         let mut applied = 0;
         let mut failure = None;
         for request in self.pending.drain(..) {
@@ -546,7 +555,11 @@ impl X11Injector {
                 }
             }
         }
-        (applied, failure)
+        Confirmation {
+            accepted: applied,
+            actual: if failure.is_none() { actual } else { None },
+            failure,
+        }
     }
 }
 
@@ -682,6 +695,32 @@ mod tests {
     }
 
     #[test]
+    fn pointer_readback_confirms_motion_and_rejects_an_invalid_prefix() {
+        let Some(_native) = crate::capture::isolated_native_test() else {
+            return;
+        };
+        let mut injector = super::X11Injector::new().unwrap();
+        let point = input_model::Position::new(37.0, 51.0);
+        let result = injector.inject(&[input_model::InputEvent::PointerAbsolute(point)]);
+        assert_eq!(result.applied_count, 1);
+        assert!(result.os_error.is_none());
+        assert_eq!(result.actual, Some(point));
+
+        injector
+            .queue_input(u8::MAX, 0, x11rb::NONE, 0, 0, None)
+            .unwrap();
+        injector.pending_event = 1;
+        injector.fake_absolute_motion(point).unwrap();
+        let result = injector.confirm_batch(true);
+        assert_eq!(result.failure.unwrap().0, 0);
+        assert_eq!(result.accepted, 1);
+        assert_eq!(
+            result.actual, None,
+            "a partial batch cannot confirm a position"
+        );
+    }
+
+    #[test]
     fn checked_xtest_failure_retires_only_proven_releases() {
         let Some(_native) = crate::capture::isolated_native_test() else {
             return;
@@ -702,9 +741,9 @@ mod tests {
                 Some(super::LedgerEdge::Key(39, Up)),
             )
             .unwrap();
-        let (applied, error) = injector.confirm_batch();
-        assert_eq!(applied, 1);
-        assert_eq!(error.unwrap().0, 1);
+        let confirmation = injector.confirm_batch(false);
+        assert_eq!(confirmation.accepted, 1);
+        assert_eq!(confirmation.failure.unwrap().0, 1);
         assert_eq!(injector.pressed_keys(), [39]);
         assert!(injector.inject(&[]).os_error.is_none());
         assert_eq!(injector.pressed_keys(), [39]);
@@ -746,8 +785,7 @@ mod tests {
         injector.fake_key(38, Up).unwrap();
         let (killer, _) = x11rb::connect(None).unwrap();
         killer.kill_client(window).unwrap().check().unwrap();
-        let (_, failure) = injector.confirm_batch();
-        assert!(failure.is_some());
+        assert!(injector.confirm_batch(false).failure.is_some());
         assert_eq!(injector.pressed_keys(), [38]);
         let released = injector.release_all();
         assert!(released.os_error.is_some());

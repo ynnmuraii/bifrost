@@ -814,14 +814,16 @@ mod glue {
                 .spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
                         match receiver.recv_timeout(POLL_INTERVAL) {
-                            Ok(transfer) => serve(
-                                transfer.fd,
-                                transfer.content.as_bytes(),
-                                &stop,
-                                &current,
-                                transfer.generation,
-                                Instant::now() + TRANSFER_TIMEOUT,
-                            ),
+                            Ok(transfer) => {
+                                serve(
+                                    transfer.fd,
+                                    transfer.content.as_bytes(),
+                                    &stop,
+                                    &current,
+                                    transfer.generation,
+                                    Instant::now() + TRANSFER_TIMEOUT,
+                                );
+                            }
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
@@ -871,11 +873,11 @@ mod glue {
         current: &AtomicU64,
         generation: u64,
         deadline: Instant,
-    ) {
+    ) -> bool {
         let flags = rustix::fs::fcntl_getfl(&fd)
             .and_then(|flags| rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK));
         if flags.is_err() {
-            return;
+            return false;
         }
         let mut file = std::fs::File::from(fd);
         let mut offset = 0;
@@ -884,7 +886,7 @@ mod glue {
                 || current.load(Ordering::SeqCst) != generation
                 || Instant::now() >= deadline
             {
-                return;
+                return false;
             }
             match file.write(&bytes[offset..]) {
                 Ok(0) => break,
@@ -895,7 +897,7 @@ mod glue {
                     let mut fds = [PollFd::new(&file, PollFlags::OUT)];
                     match poll(&mut fds, Some(&to_timespec(remaining.min(POLL_INTERVAL)))) {
                         Ok(_) | Err(Errno::INTR) => {}
-                        Err(_) => return,
+                        Err(_) => return false,
                     }
                 }
                 Err(error) => {
@@ -904,6 +906,7 @@ mod glue {
                 }
             }
         }
+        offset == bytes.len()
     }
 
     /// Blocks on the compositor socket for at most [`POLL_INTERVAL`].
@@ -1099,14 +1102,14 @@ mod glue {
             rustix::pipe::fcntl_setpipe_size(&write, 4096).unwrap();
             rustix::io::write(&write, &[0u8; 4096]).unwrap();
             let started = Instant::now();
-            serve(
+            assert!(!serve(
                 write,
                 b"pending",
                 &AtomicBool::new(false),
                 &AtomicU64::new(0),
                 0,
                 started + Duration::from_millis(30),
-            );
+            ));
             assert!(started.elapsed() < Duration::from_millis(500));
         }
 

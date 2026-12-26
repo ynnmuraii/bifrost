@@ -11,13 +11,13 @@ description = "Bifrost Wayland backend: portal InputCapture/RemoteDesktop + EIS 
 workspace = true
 
 [dependencies]
-input-model = { path = "../input-model" }
-edgefx = { path = "../edgefx" }
 # The marker vocabulary the adapter translates Linux's secret hints into; the crate is pure,
 # so it is fine on every host (KVM-041).
 clipboard = { path = "../clipboard" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+input-model = { path = "../input-model" }
+edgefx = { path = "../edgefx" }
 # ashpd: XDG desktop portal client (pure Rust, MIT). Chosen runtime: tokio, because
 # reis' `tokio` feature gives the EIS event streams directly (see ADR-002/report).
 # `clipboard` is only used to read the Clipboard portal's version (KVM-017 records it);

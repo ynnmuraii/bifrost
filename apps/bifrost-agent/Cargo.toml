@@ -18,9 +18,6 @@ input-model = { path = "../../crates/input-model" }
 ipc = { path = "../../crates/ipc" }
 logging = { path = "../../crates/logging" }
 platform-probe = { path = "../../crates/platform-probe" }
-platform-wayland = { path = "../../crates/platform-wayland" }
-platform-win = { path = "../../crates/platform-win" }
-platform-x11 = { path = "../../crates/platform-x11" }
 protocol = { path = "../../crates/protocol" }
 tokio = { version = "1", features = [
     "io-std",
@@ -45,6 +42,8 @@ workspace = true
 # interface name. The crate is already in the tree through `platform-wayland`, and it
 # is Linux-only (`std::os::unix`), so it must not be an unconditional dependency.
 [target.'cfg(target_os = "linux")'.dependencies]
+platform-wayland = { path = "../../crates/platform-wayland" }
+platform-x11 = { path = "../../crates/platform-x11" }
 ashpd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -56,6 +55,7 @@ windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 # The network guard (`src/netguard.rs`) reads this process's own TCP/UDP tables to prove rule 1
 # at run time; it creates no socket and does not touch Winsock.
 [target.'cfg(windows)'.dependencies]
+platform-win = { path = "../../crates/platform-win" }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

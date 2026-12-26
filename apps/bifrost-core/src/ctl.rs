@@ -398,9 +398,13 @@ impl Server {
 /// reply write fail, and what made a `status` come back as «core closed the control channel
 /// without an answer».
 pub async fn request(endpoint: &Endpoint, line: &str) -> std::io::Result<String> {
-    let mut stream = transport::connect(endpoint)
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let mut stream = transport::connect(endpoint).await.map_err(|error| {
+        let kind = match &error {
+            ipc::IpcError::Io { source, .. } => source.kind(),
+            _ => std::io::ErrorKind::Other,
+        };
+        std::io::Error::new(kind, error)
+    })?;
     write_line(&mut stream, line).await?;
     let reply = read_line(&mut stream).await?;
     // Half-close the write side now that the request is complete: the reply is already in

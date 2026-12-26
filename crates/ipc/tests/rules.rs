@@ -97,6 +97,11 @@ fn recovery_accepts_only_release_keys_and_shutdown() {
             agent_frame::Msg::Shutdown(AgentShutdown {}),
             agent_frame::Msg::Ping(Ping { nonce: 1 }),
             agent_frame::Msg::ForgetPortalGrants(ForgetPortalGrants {}),
+            agent_frame::Msg::PortalClipboardPolicy(protocol::ipc::PortalClipboardPolicy {
+                enabled: true,
+                allow_unclassified_text: true,
+                generation: 1,
+            }),
         ]
     };
 

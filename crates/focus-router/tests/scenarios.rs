@@ -71,6 +71,30 @@ fn abandon_releases_receiver_and_renew_cannot_resurrect_it() {
 }
 
 #[test]
+fn explicit_old_ttl_and_default_share_cadence_but_not_expiry() {
+    for (timing, expiry) in [
+        (
+            Timing {
+                lease_ttl_ms: 500,
+                ..Timing::default()
+            },
+            600,
+        ),
+        (Timing::default(), 1100),
+    ] {
+        let mut receiver = ReceiverLease::new(L, PEER, 0, 0);
+        receiver.state = ReceiverState::Active;
+        let (nonce, _) = receiver.issue_challenge(&mut SequentialIds::default(), 100);
+        assert_eq!(timing.challenge_interval_ms(), 100);
+        assert_eq!(
+            receiver.apply_renew(&nonce, timing.lease_ttl_ms),
+            Some(expiry)
+        );
+        assert_eq!(receiver.apply_renew(&nonce, timing.lease_ttl_ms), None);
+    }
+}
+
+#[test]
 fn nonce_window_covers_every_legal_ttl_and_both_cadence_endpoints() {
     for ttl_ms in Timing::LEASE_TTL_MIN_MS..=Timing::LEASE_TTL_MAX_MS {
         let timing = Timing {

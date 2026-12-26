@@ -1,9 +1,9 @@
 //! What may leave the machine at all.
 //!
 //! ADR-008: the clipboard is opt-in on **both** sides, off by default, and content a
-//! password manager marked as a secret is not sent while `skip_secret_marked = true`
-//! (`AC-15`). The markers themselves are platform vocabulary — Win32's clipboard formats,
-//! X11's `x-kde-passwordManagerHint`, the portal's flag — so the adapters translate into
+//! password manager marked as a secret is never sent (`AC-15`). The markers themselves
+//! are platform vocabulary — Win32's clipboard formats, X11's `x-kde-passwordManagerHint`,
+//! or a portal refusal — so the adapters translate into
 //! [`Marker`] and this module makes the decision.
 
 use crate::{ClipboardError, ContentKind, DEFAULT_MAX_IMAGE_BYTES, MAX_BYTES};
@@ -13,8 +13,6 @@ use crate::{ClipboardError, ContentKind, DEFAULT_MAX_IMAGE_BYTES, MAX_BYTES};
 pub struct Policy {
     /// Opt-in on both sides.
     pub enabled: bool,
-    /// Skip content marked as a secret by password managers.
-    pub skip_secret_marked: bool,
     /// Maximum transfer size; `docs/config.example.toml` allows at most the protocol limit.
     pub max_bytes: u64,
     pub images: bool,
@@ -26,7 +24,6 @@ impl Default for Policy {
         // The configuration's own defaults: off, secrets skipped, 1 MiB.
         Policy {
             enabled: false,
-            skip_secret_marked: true,
             max_bytes: MAX_BYTES,
             images: false,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
@@ -52,7 +49,7 @@ pub enum Marker {
     ViewerIgnore,
     /// X11 `x-kde-passwordManagerHint` with the value `secret` (KeePassXC, KWallet).
     KdeSecret,
-    /// The Wayland portal's own secret flag, when the compositor sets one.
+    /// A portal copy for which the source cannot establish permission to read.
     PortalSecret,
 }
 
@@ -117,7 +114,7 @@ impl Policy {
         if content.bytes > configured_max || content.bytes > content.kind.hard_max_bytes() {
             return Decision::Refuse(ClipboardError::TooLarge);
         }
-        if self.skip_secret_marked && !content.markers.is_empty() {
+        if !content.markers.is_empty() {
             return Decision::Refuse(ClipboardError::Secret);
         }
         Decision::Send
@@ -185,7 +182,6 @@ mod tests {
     fn enabled() -> Policy {
         Policy {
             enabled: true,
-            skip_secret_marked: true,
             max_bytes: MAX_BYTES,
             ..Policy::default()
         }
@@ -197,7 +193,6 @@ mod tests {
             !Policy::default().enabled,
             "the clipboard is off by default"
         );
-        assert!(Policy::default().skip_secret_marked);
         assert_eq!(
             Policy::default().decide(&Content::text(10)),
             Decision::Refuse(ClipboardError::Disabled)
@@ -250,15 +245,6 @@ mod tests {
                 "{marker:?}"
             );
         }
-        // With the filter off the same content is sent: the setting is what decides.
-        let permissive = Policy {
-            skip_secret_marked: false,
-            ..enabled()
-        };
-        assert_eq!(
-            permissive.decide(&Content::marked(11, Marker::KdeSecret)),
-            Decision::Send
-        );
     }
 
     #[test]

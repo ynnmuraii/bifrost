@@ -269,6 +269,12 @@ pub struct SessionInfo {
 }
 
 impl SessionInfo {
+    /// Portal availability is not permission to own input. Wayland InputCapture
+    /// cannot produce a complete physical pressed snapshot for source admission.
+    pub fn supports_outgoing_input(&self) -> bool {
+        self.capabilities.capture && self.session_kind != SessionKind::Wayland
+    }
+
     /// Shapes the info like `docs/ipc.proto` `BackendInfo`.
     pub fn to_backend_info(&self) -> BackendInfo {
         BackendInfo {
@@ -534,14 +540,14 @@ pub fn compositor_from_desktop_string(value: &str) -> Option<Compositor> {
 
 /// What the session type variables say, before validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Detected {
+pub(crate) enum Detected {
     X11,
     Wayland,
     Tty,
     OtherType(String),
 }
 
-fn classify(snapshot: &EnvSnapshot) -> Detected {
+pub(crate) fn classify(snapshot: &EnvSnapshot) -> Detected {
     let session_type = snapshot
         .xdg_session_type
         .as_deref()

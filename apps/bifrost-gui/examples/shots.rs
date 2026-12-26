@@ -417,6 +417,8 @@ fn clipboard_routing_shots(dir: &Path) -> std::process::ExitCode {
                 "policy-follow",
                 "policy-broadcast",
                 "images-on",
+                "portal-restricted",
+                "portal-allowed",
             ] {
                 let settings = scene.starts_with("policy-");
                 let mut vm = mockup(
@@ -439,7 +441,11 @@ fn clipboard_routing_shots(dir: &Path) -> std::process::ExitCode {
                     .to_owned();
                     status.clipboard_settle_ms = 700;
                     status.clipboard_images = scene == "images-on";
-                    status.clipboard_images_supported = true;
+                    if scene.starts_with("portal-") {
+                        status.backend = "platform-wayland".to_owned();
+                        status.clipboard_images_supported = false;
+                        status.allow_unclassified_portal_text = Some(scene == "portal-allowed");
+                    }
                 }
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1769,6 +1775,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         clipboard_settle_ms: 700,
         clipboard_images: false,
         clipboard_images_supported: true,
+        allow_unclassified_portal_text: None,
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,
         emergency_hotkey: "Ctrl+Alt+Shift+F12".to_owned(),

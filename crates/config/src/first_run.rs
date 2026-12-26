@@ -16,29 +16,18 @@
 //! | `node.display_name` | the hostname, trimmed |
 //! | `node.can_own` | `true` |
 //! | `node.claim_on_startup` | `true` on Windows, `false` elsewhere — the example's own comment, «Windows: true, ноутбуки: false» |
-//! | `network.listen_address` | the first of [`lan_addresses`]; see below when that is empty |
-//! | everything else | the schema defaults ([`Config::default`]), the clipboard off with them (ADR-008: the channel is opt-in) |
+//! | `network.listen_address` | best active non-overlay LAN address, or loopback until one is selected |
+//! | `network.listen_adapter` | local OS identity of that adapter, when available |
+//! | everything else | the schema defaults, with clipboard sharing off |
 //!
-//! The empty-list fallback is written down here and in
-//! `docs/03-architecture.md`, «Валидация при загрузке»: a concrete private LAN
-//! address is the rule, and «`0.0.0.0` только с явным `allow_any_interface =
-//! true`» is the named exception — which [`NetworkConfig::validate`] enforces by
-//! refusing an unspecified address without the flag. A first run with no
-//! discoverable interface still has to be pairable, so that combination is the
-//! fallback, with a warning on stderr: the listener binds every interface, a peer
-//! reaches it no matter which one it is on, and the settings screen then pins a
-//! concrete address. `127.0.0.1` was rejected as the fallback because it would
-//! put every peer on the LAN out of reach, which is the one thing the first run
-//! must not do.
+//! VPNs remain available for explicit selection. An empty LAN list is not
+//! permission to listen on every interface.
 //!
 //! The chooser is pure ([`choose`], [`Candidate`]); only the enumeration knows a
 //! platform. `bifrost-gui` calls [`lan_addresses`] and [`set_listen_address`];
 //! `bifrost-core` calls [`ensure_config`].
 //! A DHCP lease can also change while the app is off. [`heal_listen_address`] is the
-//! pure decision for that restart: adopt a replacement only when it is the sole
-//! non-overlay adapter in the stored address's /24; any other case is reported to
-//! the caller instead of guessing. `bifrost-core` calls it before binding and
-//! persists an adoption through [`set_listen_address`].
+//! pure restart decision: a matching subnet is not proof of adapter identity.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -46,12 +35,17 @@ use std::path::{Path, PathBuf};
 use crate::schema::{Config, NetworkConfig, NodeConfig};
 use crate::Paths;
 
+/// Explicitly allow a change of LAN adapter, never automatic VPN selection.
+pub const AUTO_ADAPTER: &str = "auto";
+
 /// One address the platform offered, with what is known about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// The adapter name as the platform reports it: `Ethernet`, `wlan0`,
     /// `vEthernet (Default Switch)`, `VirtualBox Host-Only Network`.
     pub name: String,
+    /// Local only. Interface indices may be reused across boots.
+    pub adapter_id: Option<String>,
     /// The IPv4 address that adapter carries.
     pub address: Ipv4Addr,
     /// OS interface index for multicast membership and outgoing-interface selection.
@@ -164,72 +158,100 @@ pub fn lan_interfaces() -> Vec<Candidate> {
 pub enum ListenHeal {
     /// The stored address is still usable: bind it without changing the config.
     BindAsConfigured,
-    /// The lease moved inside the same LAN: bind and persist this address.
+    /// One safe replacement under the configured policy: bind and persist it.
     Adopted(Ipv4Addr),
-    /// No safe replacement: refuse to start and show `available` in the settings screen.
-    Unavailable { available: Vec<Candidate> },
+    /// No safe replacement: report the candidates to the user rather than guessing.
+    Unavailable,
 }
 
-/// Decides whether a stored listen address needs healing after a DHCP renewal.
-///
-/// Pure — the caller supplies [`lan_interfaces`]'s list, so no platform call or
-/// clock is involved. Unspecified and loopback listeners always bind as
-/// configured (the integration suite listens on `127.0.0.1`, and discovery already
-/// no-ops there), as does any stored address still present in `candidates`.
-///
-/// # Security invariant
-///
-/// Automatic adoption happens **only** within the same `/24` of a non-overlay
-/// adapter — a lease renewal on the same LAN. A subnet change, a move to an overlay
-/// interface or an ambiguous pair of physical adapters in the same subnet is never
-/// guessed at: it is an explicit failure for the settings screen, which must make
-/// the adapter choice («Respect selected adapters and explicit VPN selection»).
-pub fn heal_listen_address(stored: Ipv4Addr, candidates: &[Candidate]) -> ListenHeal {
+/// Never pick a VPN implicitly, even on a machine with no other interface.
+/// `lan_interfaces` is already ranked, with the default route first.
+pub fn automatic_address(interfaces: &[Candidate]) -> Option<Ipv4Addr> {
+    interfaces
+        .iter()
+        .find(|c| {
+            !is_overlay(&c.name)
+                && unique(interfaces.iter().filter(|other| other.address == c.address)).is_some()
+        })
+        .map(|c| c.address)
+}
+
+fn unique<'a>(mut candidates: impl Iterator<Item = &'a Candidate>) -> Option<&'a Candidate> {
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
+}
+
+/// A legacy profile can learn its pin only while the original address exists.
+pub fn adapter_for(address: Ipv4Addr, candidates: &[Candidate]) -> Option<&str> {
+    unique(candidates.iter().filter(|c| c.address == address))?
+        .adapter_id
+        .as_deref()
+}
+
+/// `candidates` comes from `lan_interfaces`. Without a pin, a stale address is
+/// ambiguous even if exactly one other computer interface shares its /24.
+pub fn heal_listen_address(
+    stored: Ipv4Addr,
+    adapter: Option<&str>,
+    candidates: &[Candidate],
+) -> ListenHeal {
     if stored.is_unspecified() || stored.is_loopback() {
         return ListenHeal::BindAsConfigured;
     }
-    if candidates
-        .iter()
-        .any(|candidate| candidate.address == stored)
-    {
-        return ListenHeal::BindAsConfigured;
+    let mut current = candidates.iter().filter(|c| c.address == stored);
+    if let Some(live) = current.next() {
+        if current.next().is_some() {
+            return ListenHeal::Unavailable;
+        }
+        let matches = match adapter {
+            None => true,
+            Some(AUTO_ADAPTER) => !is_overlay(&live.name),
+            Some(pin) => live.adapter_id.as_deref() == Some(pin),
+        };
+        return if matches {
+            ListenHeal::BindAsConfigured
+        } else {
+            ListenHeal::Unavailable
+        };
     }
-
-    let prefix = stored.octets();
-    let adoptions: Vec<Ipv4Addr> = candidates
-        .iter()
-        .filter(|candidate| {
-            let address = candidate.address.octets();
-            address[..3] == prefix[..3] && !is_overlay(&candidate.name)
-        })
-        .map(|candidate| candidate.address)
-        .collect();
-    match adoptions.as_slice() {
-        [healed] => ListenHeal::Adopted(*healed),
-        _ => ListenHeal::Unavailable {
-            available: candidates.to_vec(),
-        },
+    let replacement = match adapter {
+        Some(AUTO_ADAPTER) => automatic_address(candidates),
+        Some(pin) => unique(candidates.iter().filter(|c| {
+            c.adapter_id.as_deref() == Some(pin)
+                && c.address.octets()[..3] == stored.octets()[..3]
+                && !is_overlay(&c.name)
+        }))
+        .map(|c| c.address),
+        None => None,
+    };
+    match replacement {
+        Some(ip) if unique(candidates.iter().filter(|c| c.address == ip)).is_some() => {
+            ListenHeal::Adopted(ip)
+        }
+        _ => ListenHeal::Unavailable,
     }
 }
 
-/// Discovery interfaces restricted to the configured input/control listener.
-///
-/// An explicit IPv4 address selects only that address; an unspecified listener
-/// selects all eligible LAN interfaces only when `allow_any_interface` permits it.
-/// IPv6 listeners do not participate in IPv4 multicast discovery.
+/// Discovery is restricted to the same selection as the input/control listener.
 pub fn discoverable_interfaces(network: &NetworkConfig) -> Vec<Candidate> {
     let Ok(listen) = network.listen_address.parse::<Ipv4Addr>() else {
         return Vec::new();
     };
-    if listen.is_unspecified() && !network.allow_any_interface {
+    if listen.is_loopback() || (listen.is_unspecified() && !network.allow_any_interface) {
         return Vec::new();
     }
     let mut interfaces = lan_interfaces();
-    if !listen.is_unspecified() {
-        interfaces.retain(|candidate| candidate.address == listen);
-    } else {
-        interfaces.retain(|candidate| !is_overlay(&candidate.name));
-    }
+    interfaces.retain(|candidate| {
+        if listen.is_unspecified() {
+            return !is_overlay(&candidate.name);
+        }
+        candidate.address == listen
+            && match network.listen_adapter.as_deref() {
+                Some(AUTO_ADAPTER) => !is_overlay(&candidate.name),
+                Some(pin) => candidate.adapter_id.as_deref() == Some(pin),
+                None => true,
+            }
+    });
     interfaces
 }
 
@@ -238,14 +260,16 @@ pub fn discoverable_interfaces(network: &NetworkConfig) -> Vec<Candidate> {
 /// The same list the settings screen offers, so a test can assert the order — and that an
 /// overlay is still on it — without a network.
 pub fn ranked_addresses(candidates: &[Candidate]) -> Vec<Ipv4Addr> {
-    let mut ranked = ranked(candidates);
+    let ranked = ranked(candidates);
     // The same address on two adapters (a reconnected VPN, a stale tunnel) is one
     // address; the better position of the two wins.
-    ranked.dedup_by(|first, second| first.address == second.address);
-    ranked
-        .into_iter()
-        .map(|candidate| candidate.address)
-        .collect()
+    let mut addresses = Vec::with_capacity(ranked.len());
+    for candidate in ranked {
+        if !addresses.contains(&candidate.address) {
+            addresses.push(candidate.address);
+        }
+    }
+    addresses
 }
 
 /// The best LAN address of `candidates`, or `None` when none qualifies.
@@ -264,8 +288,10 @@ pub fn ranked_addresses(candidates: &[Candidate]) -> Vec<Ipv4Addr> {
 ///    kernel already uses for the default route is the one the peers can reach — and the
 ///    first of the highest rank wins.
 pub fn choose(candidates: &[Candidate]) -> Option<Ipv4Addr> {
-    ranked(candidates)
-        .first()
+    candidates
+        .iter()
+        .filter(qualifies)
+        .min_by_key(|candidate| core::cmp::Reverse(rank(candidate)))
         .map(|candidate| candidate.address)
 }
 
@@ -282,15 +308,10 @@ pub fn ensure_config(paths: &Paths) -> Result<bool, String> {
     if path.exists() {
         return Ok(false);
     }
-    let listen = lan_addresses().into_iter().next();
+    let interfaces = lan_interfaces();
+    let listen = automatic_address(&interfaces);
     if listen.is_none() {
-        // The written pair (see the module docs) is the one validation accepts, and
-        // a person has to be able to see why the file does not name an interface.
-        eprintln!(
-            "warning: no LAN address found on this host; writing config.toml with \
-             listen_address = 0.0.0.0 and allow_any_interface = true — \
-             pick a concrete address in the settings screen"
-        );
+        eprintln!("warning: no active LAN adapter; listening locally until an address is selected");
     }
     // The directory first (the lock file lives in it, and the permission policy is this
     // function's job), then the lock: two first runs (two CLIs, a CLI racing a core's first
@@ -309,7 +330,10 @@ pub fn ensure_config(paths: &Paths) -> Result<bool, String> {
         recovered.save(&path).map_err(|error| error.to_string())?;
         return Ok(false);
     }
-    let config = default_config(listen);
+    let mut config = default_config(listen);
+    config.network.listen_adapter = listen
+        .and_then(|ip| adapter_for(ip, &interfaces))
+        .map(str::to_owned);
     config
         .save(&path)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
@@ -322,11 +346,36 @@ pub fn ensure_config(paths: &Paths) -> Result<bool, String> {
 /// A missing or damaged configuration is an error, not a silent reset — only
 /// [`ensure_config`] creates one.
 pub fn set_listen_address(paths: &Paths, address: Ipv4Addr) -> Result<(), String> {
+    let candidates = lan_interfaces();
+    save_listener(paths, address, adapter_for(address, &candidates), None)
+}
+
+/// Saves explicit consent to choose another physical LAN at startup.
+pub fn set_automatic_listener(paths: &Paths) -> Result<Ipv4Addr, String> {
+    let address = automatic_address(&lan_interfaces()).ok_or("no active LAN adapter")?;
+    save_listener(paths, address, Some(AUTO_ADAPTER), None)?;
+    Ok(address)
+}
+
+/// An automatic refresh must not overwrite a concurrent manual selection.
+pub fn save_listener(
+    paths: &Paths,
+    address: Ipv4Addr,
+    adapter: Option<&str>,
+    expected: Option<(&str, Option<&str>)>,
+) -> Result<(), String> {
     let path = paths.config_file();
-    // The whole read-modify-write, under the same lock every other writer takes (audit F17).
     let _lock = crate::lock::FileLock::acquire(&path).map_err(|error| error.to_string())?;
     let mut config = Config::load(&path).map_err(|error| error.to_string())?;
+    if let Some((old_address, old_adapter)) = expected {
+        if config.network.listen_address != old_address
+            || config.network.listen_adapter.as_deref() != old_adapter
+        {
+            return Err("listener selection changed while refreshing the adapter".to_owned());
+        }
+    }
     config.network.listen_address = address.to_string();
+    config.network.listen_adapter = adapter.map(str::to_owned);
     if address.is_unspecified() {
         // `NetworkConfig::validate` refuses an unspecified address without the
         // explicit flag («только с явным `allow_any_interface = true`»); a flag the
@@ -405,23 +454,26 @@ fn is_virtual(name: &str) -> bool {
 
 /// Whether `name` is a VPN or overlay interface: kept, but ranked below physical ones.
 fn is_overlay(name: &str) -> bool {
-    let lowered = name.trim().to_lowercase();
+    let name = name.trim();
     OVERLAY_PREFIXES
         .iter()
-        .any(|prefix| starts_with_token(&lowered, prefix))
+        .any(|prefix| starts_with_token(name, prefix))
 }
 
-/// Whether `lowered` starts with `token` as a whole word.
+/// Whether `name` starts with the ASCII `token` as a whole word.
 ///
 /// The substring rule this replaces matched `tun` inside `Ethernet (Tuning)` and `wg`
 /// inside `enp3s0_wg`. A token is the word itself (`Tailscale`), the word and a number
 /// (`wg0`, `tun0`, `utun3`, `tailscale0`), ZeroTier's `zt` followed by its hex network id,
 /// or the word and a separator (`WireGuard Tunnel`, `ZeroTier One [<node id>]`). Anything
 /// else is a different word: `tuning` is not `tun`.
-fn starts_with_token(lowered: &str, token: &str) -> bool {
-    let Some(rest) = lowered.strip_prefix(token) else {
+fn starts_with_token(name: &str, token: &str) -> bool {
+    let Some((prefix, rest)) = name.split_at_checked(token.len()) else {
         return false;
     };
+    if !prefix.eq_ignore_ascii_case(token) {
+        return false;
+    }
     match rest.chars().next() {
         None => true,
         Some(c) if c.is_ascii_digit() => true,
@@ -433,15 +485,6 @@ fn starts_with_token(lowered: &str, token: &str) -> bool {
 /// The first-run document: the documented ownership defaults and the schema
 /// defaults everywhere else.
 fn default_config(listen: Option<Ipv4Addr>) -> Config {
-    let (listen_address, allow_any_interface) = match listen {
-        Some(address) => (address.to_string(), false),
-        None => (
-            Ipv4Addr::UNSPECIFIED.to_string(),
-            // The one combination the validation table names for an unspecified
-            // address; the fallback rule is written down in the module docs.
-            true,
-        ),
-    };
     Config {
         config_version: crate::SUPPORTED_CONFIG_VERSION,
         node: NodeConfig {
@@ -453,8 +496,7 @@ fn default_config(listen: Option<Ipv4Addr>) -> Config {
             claim_on_startup: cfg!(windows),
         },
         network: NetworkConfig {
-            listen_address,
-            allow_any_interface,
+            listen_address: listen.unwrap_or(Ipv4Addr::LOCALHOST).to_string(),
             ..Default::default()
         },
         ..Default::default()
@@ -631,12 +673,25 @@ mod win32 {
             let mut adapter = adapters.ptr;
             while !adapter.is_null() {
                 let name = wide_text((*adapter).FriendlyName);
+                // GetAdaptersAddresses supplies a stable, NUL-terminated adapter name
+                // independent of the translatable FriendlyName and transient IfIndex.
+                let id = (*adapter).AdapterName;
+                let adapter_id = if id.is_null() {
+                    None
+                } else {
+                    std::ffi::CStr::from_ptr(id.cast())
+                        .to_str()
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                        .map(|value| format!("win:{value}"))
+                };
                 let is_up = (*adapter).OperStatus == Ndis::IfOperStatusUp;
                 let mut address = (*adapter).FirstUnicastAddress;
                 while !address.is_null() {
                     if let Some(ipv4) = sockaddr_ipv4((*address).Address) {
                         found.push(Candidate {
                             name: name.clone(),
+                            adapter_id: adapter_id.clone(),
                             address: ipv4,
                             index: (*adapter).Anonymous1.Anonymous.IfIndex,
                             prefix_len: (*address).OnLinkPrefixLength,
@@ -788,6 +843,8 @@ mod posix {
             return Vec::new();
         }
         let mut found = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut links = std::collections::BTreeMap::new();
         // SAFETY: the call above succeeded, so `head` starts a `Next`-terminated list
         // that nothing mutates and that `freeifaddrs`, at the end of this block,
         // releases as the list the API allocated.
@@ -797,10 +854,20 @@ mod posix {
                 // `ifa_flags` is `c_uint` on Linux and `c_int` on the BSDs, so the
                 // comparison is made in one unsigned type.
                 let is_up = ((*adapter).ifa_flags as u32 & libc::IFF_UP as u32) != 0;
-                let name = name_of((*adapter).ifa_name);
-                if let Some(ipv4) = sockaddr_ipv4((*adapter).ifa_addr) {
+                let address = (*adapter).ifa_addr;
+                #[cfg(target_os = "linux")]
+                if !address.is_null() && (*address).sa_family == libc::AF_PACKET as _ {
+                    // Linux getifaddrs supplies a sockaddr_ll for each link. A changed
+                    // or randomized address requires explicit reselection, never a guess.
+                    let link = &*address.cast::<libc::sockaddr_ll>();
+                    if link.sll_halen == 6 && link.sll_ifindex > 0 && link.sll_addr[..6] != [0; 6] {
+                        links.insert(link.sll_ifindex as u32, link.sll_addr);
+                    }
+                }
+                if let Some(ipv4) = sockaddr_ipv4(address) {
                     found.push(Candidate {
-                        name,
+                        name: name_of((*adapter).ifa_name),
+                        adapter_id: None,
                         address: ipv4,
                         prefix_len: sockaddr_ipv4((*adapter).ifa_netmask)
                             .and_then(|mask| {
@@ -819,6 +886,13 @@ mod posix {
                 adapter = (*adapter).ifa_next;
             }
             libc::freeifaddrs(head);
+        }
+        #[cfg(target_os = "linux")]
+        for candidate in &mut found {
+            if let Some([a, b, c, d, e, f, _, _]) = links.get(&candidate.index) {
+                candidate.adapter_id =
+                    Some(format!("linux:{a:02x}{b:02x}{c:02x}{d:02x}{e:02x}{f:02x}"));
+            }
         }
         found
     }
@@ -864,6 +938,7 @@ mod tests {
     fn candidate(name: &str, address: Ipv4Addr) -> Candidate {
         Candidate {
             name: name.to_owned(),
+            adapter_id: Some(name.to_owned()),
             address,
             index: 1,
             prefix_len: 24,
@@ -882,7 +957,7 @@ mod tests {
         ];
 
         assert_eq!(
-            heal_listen_address(stored, &candidates),
+            heal_listen_address(stored, Some("Ethernet 6"), &candidates),
             ListenHeal::Adopted(replacement)
         );
     }
@@ -896,7 +971,7 @@ mod tests {
         ];
 
         assert_eq!(
-            heal_listen_address(stored, &candidates),
+            heal_listen_address(stored, Some("Ethernet 6"), &candidates),
             ListenHeal::BindAsConfigured
         );
     }
@@ -906,7 +981,7 @@ mod tests {
         let candidates = [candidate("Ethernet", Ipv4Addr::new(192, 168, 31, 38))];
 
         assert_eq!(
-            heal_listen_address(Ipv4Addr::UNSPECIFIED, &candidates),
+            heal_listen_address(Ipv4Addr::UNSPECIFIED, None, &candidates),
             ListenHeal::BindAsConfigured
         );
     }
@@ -917,7 +992,7 @@ mod tests {
         let candidates = [candidate("Ethernet", Ipv4Addr::new(127, 0, 0, 2))];
 
         assert_eq!(
-            heal_listen_address(Ipv4Addr::LOCALHOST, &candidates),
+            heal_listen_address(Ipv4Addr::LOCALHOST, None, &candidates),
             ListenHeal::BindAsConfigured
         );
     }
@@ -928,26 +1003,65 @@ mod tests {
         let candidates = [candidate("tailscale0", Ipv4Addr::new(192, 168, 31, 38))];
 
         assert_eq!(
-            heal_listen_address(stored, &candidates),
-            ListenHeal::Unavailable {
-                available: candidates.to_vec()
-            }
+            heal_listen_address(stored, Some("Ethernet 6"), &candidates),
+            ListenHeal::Unavailable
         );
     }
 
     #[test]
-    fn two_physical_replacements_on_the_same_subnet_are_ambiguous() {
+    fn two_replacements_on_the_same_pinned_adapter_are_ambiguous() {
         let stored = Ipv4Addr::new(192, 168, 31, 37);
         let candidates = [
             candidate("Ethernet 6", Ipv4Addr::new(192, 168, 31, 38)),
-            candidate("Ethernet 7", Ipv4Addr::new(192, 168, 31, 39)),
+            candidate("Ethernet 6", Ipv4Addr::new(192, 168, 31, 39)),
         ];
 
         assert_eq!(
-            heal_listen_address(stored, &candidates),
-            ListenHeal::Unavailable {
-                available: candidates.to_vec()
-            }
+            heal_listen_address(stored, Some("Ethernet 6"), &candidates),
+            ListenHeal::Unavailable
+        );
+    }
+
+    #[test]
+    fn only_explicit_auto_can_switch_adapters_and_never_chooses_a_vpn() {
+        let old = Ipv4Addr::new(192, 168, 1, 10);
+        let other = candidate("Wi-Fi", Ipv4Addr::new(192, 168, 1, 11));
+        let vpn = candidate("wg0", Ipv4Addr::new(192, 168, 1, 12));
+        let available = [vpn, other.clone()];
+        for pin in [None, Some("Ethernet")] {
+            assert_eq!(
+                heal_listen_address(old, pin, &available),
+                ListenHeal::Unavailable
+            );
+        }
+        assert_eq!(
+            heal_listen_address(other.address, Some("Ethernet"), &available),
+            ListenHeal::Unavailable
+        );
+        assert_eq!(
+            heal_listen_address(old, Some(AUTO_ADAPTER), &available),
+            ListenHeal::Adopted(other.address)
+        );
+        assert_eq!(automatic_address(&available[..1]), None);
+        let offline = default_config(None);
+        assert_eq!(offline.network.listen_address, "127.0.0.1");
+        assert!(!offline.network.allow_any_interface);
+    }
+
+    #[test]
+    fn dhcp_uses_identity_not_interface_name_index_or_subnet_alone() {
+        let old = Ipv4Addr::new(192, 168, 1, 10);
+        let mut renamed = candidate("renamed", Ipv4Addr::new(192, 168, 1, 11));
+        renamed.index = 9;
+        renamed.adapter_id = Some("original".into());
+        let impostor = candidate("Ethernet", Ipv4Addr::new(192, 168, 1, 12));
+        assert_eq!(
+            heal_listen_address(old, Some("original"), &[impostor, renamed.clone()]),
+            ListenHeal::Adopted(renamed.address)
+        );
+        assert_eq!(
+            heal_listen_address(old, Some("original"), &[renamed.clone(), renamed]),
+            ListenHeal::Unavailable
         );
     }
 
@@ -960,10 +1074,8 @@ mod tests {
         ];
 
         assert_eq!(
-            heal_listen_address(stored, &candidates),
-            ListenHeal::Unavailable {
-                available: candidates.to_vec()
-            }
+            heal_listen_address(stored, Some("Ethernet 6"), &candidates),
+            ListenHeal::Unavailable
         );
     }
 }

@@ -14,7 +14,9 @@ use zbus::blocking::fdo::DBusProxy;
 use zbus::blocking::{Connection, Proxy};
 use zbus::names::BusName;
 
-use crate::decision::{decide, BackendOverride, SessionInfo, UnsupportedSession};
+use crate::decision::{
+    classify, decide, BackendOverride, Detected, SessionInfo, UnsupportedSession,
+};
 use crate::env::{EnvSnapshot, HostOs, PortalVersions, X11Extensions};
 
 /// Portal object path on the session bus.
@@ -40,19 +42,34 @@ const IMPL_PORTALS: [(&str, &str); 7] = [
 /// complete picture, or chain [`EnvSnapshot::with_portals`] / `with_x11` yourself
 /// from a test.
 pub fn read_env_snapshot() -> EnvSnapshot {
-    EnvSnapshot::from_vars(HostOs::Linux, std::env::vars())
+    let keys = [
+        "XDG_SESSION_TYPE",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+    ];
+    EnvSnapshot::from_vars(
+        HostOs::Linux,
+        keys.into_iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (key, value))),
+    )
 }
 
-/// Builds a complete snapshot: environment, X11 extensions and portal versions.
+/// Probe only the selected backend. In particular, never open Xwayland to
+/// inspect an unused X server, or activate desktop portals in an X11 session.
 pub fn read_snapshot() -> EnvSnapshot {
     let mut snapshot = read_env_snapshot();
-    if snapshot.display.is_some() {
-        if let Some(extensions) = read_x11_extensions() {
-            snapshot = snapshot.with_x11(extensions);
+    match classify(&snapshot) {
+        Detected::X11 if snapshot.display.is_some() && snapshot.wayland_display.is_none() => {
+            snapshot.x11 = read_x11_extensions();
         }
-    }
-    if let Ok((portals, impl_backend)) = read_portals() {
-        snapshot = snapshot.with_portals(portals, impl_backend);
+        Detected::Wayland if snapshot.wayland_display.is_some() => {
+            if let Ok((portals, impl_backend)) = read_portals() {
+                snapshot = snapshot.with_portals(portals, impl_backend);
+            }
+        }
+        _ => {}
     }
     snapshot
 }

@@ -2137,19 +2137,13 @@ fn the_address_list_keeps_the_value_from_the_file_and_adds_what_this_computer_ha
         vec!["192.168.1.10", "10.0.0.7", "10.0.0.5"]
     );
     assert_eq!(
-        vm.settings
-            .lan
-            .selected(&vm.config.listen_address)
-            .as_deref(),
+        vm.settings.lan.selected(&vm.config.listen_address),
         Some("10.0.0.5"),
         "the dropdown shows the file's own value until the user picks another"
     );
     vm.local(&Action::SelectLanAddress("192.168.1.10".to_owned()));
     assert_eq!(
-        vm.settings
-            .lan
-            .selected(&vm.config.listen_address)
-            .as_deref(),
+        vm.settings.lan.selected(&vm.config.listen_address),
         Some("192.168.1.10")
     );
 
@@ -2183,13 +2177,30 @@ fn a_loopback_config_value_is_neither_offered_nor_selected() {
         "the LAN picker must never offer loopback, even from a stale config"
     );
     assert_eq!(
-        vm.settings
-            .lan
-            .selected(&vm.config.listen_address)
-            .as_deref(),
+        vm.settings.lan.selected(&vm.config.listen_address),
         Some("192.168.1.10"),
         "a valid adapter address replaces a stale loopback selection"
     );
+}
+
+#[test]
+fn automatic_lan_preserves_the_actual_address_and_an_explicit_choice_replaces_it() {
+    let dir = settings_dir("192.168.1.10");
+    let paths = paths_of(&dir);
+    config::lock::update_locked(&paths.config_file(), |config| {
+        config.network.listen_adapter = Some("auto".into());
+    })
+    .unwrap();
+    let mut vm = view();
+    vm.config = bifrost_gui::view_model::LocalConfig::load(&paths);
+    assert_eq!(vm.selected_listener(), Some("auto"));
+    assert_eq!(vm.config.listen_address, "192.168.1.10");
+    vm.local(&Action::SelectLanAddress("192.168.1.10".into()));
+    vm.local(&Action::ApplyLanAddress);
+    let saved = config::Config::load(paths.config_file()).unwrap();
+    assert_ne!(saved.network.listen_adapter.as_deref(), Some("auto"));
+    assert_eq!(vm.selected_listener(), Some("192.168.1.10"));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -2271,6 +2282,12 @@ fn degraded_agent_status_exposes_its_reason_and_retry_state() {
     let (request, message) = Action::RetryAgent.wire().expect("a retry request");
     assert_eq!(request, Request::RetryAgent);
     assert!(matches!(message, Msg::RetryAgent(_)));
+
+    let mut lost = status_with("LOCAL");
+    lost.agent_degraded_reason = ::ipc::agent::PORTAL_INJECTION_LOST.to_owned();
+    vm.apply(event(Msg::Status(lost)));
+    assert!(vm.agent_degraded_reason().unwrap().contains("Wayland"));
+    assert!(!vm.agent_degraded_reason().unwrap().contains("PORTAL_"));
 
     let mut open = status_with("BLOCKED");
     open.agent_restart_circuit_open = true;

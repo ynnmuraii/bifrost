@@ -700,6 +700,8 @@ pub struct Session {
     clipboard_events: mpsc::Receiver<crate::clipboard::Inbound>,
     /// Startup policy and bind address, retained while the opt-in runtime is absent.
     clipboard_settings: crate::clipboard::Settings,
+    /// Present only on the portal route. Retire queued IPC chunks whenever permission changes.
+    portal_policy_generation: Option<u64>,
     clipboard_listen: std::net::SocketAddr,
     /// Preserve per-origin versions and echo history while the network runtime is off.
     clipboard_source: Option<clipboard::Source>,
@@ -902,6 +904,7 @@ impl Session {
             clipboard,
             clipboard_events,
             clipboard_settings,
+            portal_policy_generation: None,
             clipboard_listen,
             clipboard_source: None,
             clipboard_links: BTreeMap::new(),
@@ -3317,15 +3320,27 @@ impl Session {
         }
     }
 
-    /// Takes `TEXT_CLIPBOARD` from the agent's report.
-    ///
-    /// The capability is not a preference: it is what a *peer* reads before offering this node
-    /// a payload (`clipboard::Peer::text_clipboard` in `apps/bifrost-core/src/clipboard.rs`), and
-    /// it is also what `Status.capabilities_unavailable` subtracts for the GUI. The probe can
-    /// only answer for the session kind, and on Wayland the honest answer is "the adapter
-    /// knows": a KWin session has the clipboard through `ext-data-control-v1`, a Mutter one has
-    /// none at all. Publish the answer on live links too: a fast peer can complete its
-    /// handshake before this adapter has finished opening its portal or clipboard.
+    /// Only a live portal reader advertises this local command. Do not send an
+    /// unknown oneof to older agents, or grant access from sharing alone.
+    async fn sync_portal_policy(&mut self) -> Result<(), String> {
+        if let Some(generation) = &mut self.portal_policy_generation {
+            *generation = generation.wrapping_add(1).max(1);
+            let enabled = self.clipboard.is_some();
+            self.agent
+                .send(Msg::PortalClipboardPolicy(
+                    protocol::ipc::PortalClipboardPolicy {
+                        enabled,
+                        generation: *generation,
+                        allow_unclassified_text: enabled
+                            && self.clipboard_settings.allow_unclassified_portal_text,
+                    },
+                ))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The adapter's answer supersedes the probe, including on already live links.
     async fn adopt_agent_capabilities(&mut self, capabilities: &[String]) {
         routing::adopt_capabilities(&mut self.capabilities, capabilities);
         let out = match self.clipboard.as_mut() {
@@ -3337,6 +3352,10 @@ impl Session {
             None => Vec::new(),
         };
         self.apply_clipboard(out).await;
+        self.publish_input_capabilities().await;
+    }
+
+    async fn publish_input_capabilities(&mut self) {
         self.router.set_capabilities(fr::Capabilities {
             capture: self.capabilities.capture,
             inject: self.capabilities.inject,
@@ -3723,7 +3742,7 @@ impl Session {
             self.disarm_observation();
             if matches!(&message, Msg::Emergency(_) | Msg::LocalInput(_))
                 || matches!(&message, Msg::Error(error) if matches!(error.code.as_str(),
-                    "CAPTURE_FAILED" | "QUEUE_OVERFLOW" | "PORTAL_SESSION_LOST" | "INJECTION_FAILED" | "AGENT_LOST"))
+                    "CAPTURE_FAILED" | "QUEUE_OVERFLOW" | "PORTAL_SESSION_LOST" | ipc::agent::PORTAL_INJECTION_LOST | "INJECTION_FAILED" | "AGENT_LOST"))
             {
                 self.discard_clipboard_input();
             }
@@ -3736,7 +3755,12 @@ impl Session {
             if error.code.starts_with("PORTAL_") {
                 self.portal_failure = true;
                 self.agent.set_portal_sessions_allowed(false);
-                if self.agent_degraded_reason.is_empty() {
+                if error.code == ipc::agent::PORTAL_INJECTION_LOST {
+                    self.capabilities.inject = false;
+                    self.capabilities.absolute_pointer = false;
+                    self.agent_degraded_reason = error.code.clone();
+                    self.publish_input_capabilities().await;
+                } else if self.agent_degraded_reason.is_empty() {
                     self.agent_degraded_reason = format!("{}: {}", error.code, error.detail.trim());
                 }
             }
@@ -3759,15 +3783,26 @@ impl Session {
             }
         }
         if let Msg::Ready(ready) = &message {
-            // The adapter is the only thing that can answer for the clipboard: ADR-008 puts
-            // the capability after the *platform's* answer, and the session probe cannot know
-            // one (on Wayland the clipboard exists only when the compositor implements
-            // `ext-data-control-v1`). The agent reports what its backend really holds, so this
-            // is where a node stops claiming a clipboard it does not have, and starts claiming
-            // one it does.
             self.adopt_agent_capabilities(&ready.capabilities).await;
+            let supported = ready
+                .capabilities
+                .iter()
+                .any(|name| name == ipc::agent::PORTAL_CLIPBOARD_POLICY);
+            if supported != self.portal_policy_generation.is_some()
+                || self.agent.state() != crate::command::AgentState::Ready
+            {
+                self.portal_policy_generation = supported.then_some(0);
+                if let Err(error) = self.sync_portal_policy().await {
+                    tracing::warn!(%error, "cannot configure portal clipboard");
+                    self.on_agent_lost().await;
+                    return Ok(());
+                }
+            }
         }
         if let Msg::ClipboardChanged(changed) = &message {
+            if changed.portal_generation != self.portal_policy_generation.unwrap_or_default() {
+                return Ok(());
+            }
             // The clipboard never drives the focus FSM: a copy is core's own business, so it is
             // handled here and does not reach `routing::agent_signal`.
             let out = match self.clipboard.as_mut() {
@@ -4525,6 +4560,7 @@ impl Session {
 
     /// Core's half of scenarios S3/S4: report the loss and restart in `RECOVERY`.
     async fn on_agent_lost(&mut self) {
+        self.portal_policy_generation = None;
         if self.agent_lost_reported {
             return;
         }
@@ -7368,6 +7404,54 @@ mod startup_ready_tests {
             })),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn injection_loss_withdraws_receiver_capabilities_without_disabling_clipboard() {
+        let mut fixture = test_support::build_live("eis-lost").await;
+        let session = &mut fixture.session;
+        session
+            .adopt_agent_capabilities(&[
+                "INJECT".into(),
+                "ABSOLUTE_POINTER".into(),
+                "TEXT_CLIPBOARD".into(),
+            ])
+            .await;
+        let before = session.gui_status().await;
+        assert!(!before
+            .capabilities_unavailable
+            .iter()
+            .any(|name| name == "INJECT"));
+        session
+            .on_agent_frame(protocol::ipc::AgentFrame {
+                msg: Some(Msg::Error(protocol::ipc::AgentError {
+                    code: ipc::agent::PORTAL_INJECTION_LOST.to_owned(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let status = session.gui_status().await;
+        assert_eq!(
+            status.agent_degraded_reason,
+            ipc::agent::PORTAL_INJECTION_LOST
+        );
+        for name in ["INJECT", "ABSOLUTE_POINTER"] {
+            assert!(status
+                .capabilities_unavailable
+                .iter()
+                .any(|absent| absent == name));
+        }
+        assert!(!status
+            .capabilities_unavailable
+            .iter()
+            .any(|name| name == "TEXT_CLIPBOARD"));
+        assert!(!session
+            .local_hello
+            .capabilities
+            .contains(&(protocol::wire::Capability::Inject as i32)));
+        fixture.close().await;
     }
 
     fn startup_router(node: NodeId, enabled: bool) -> crate::ids::Router {

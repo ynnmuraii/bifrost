@@ -147,14 +147,11 @@ fn the_first_run_writes_a_configuration_and_reaches_the_control_channel() {
     );
     // ADR-008: the channel is opt-in, so a first run leaves it off.
     assert!(!config.clipboard.enabled);
-    match config::first_run::lan_addresses().first().copied() {
-        Some(best) => assert_eq!(config.network.listen_address, best.to_string()),
-        None => {
-            // The documented escape hatch, and the only one validation accepts.
-            assert_eq!(config.network.listen_address, "0.0.0.0");
-            assert!(config.network.allow_any_interface);
-        }
-    }
+    let interfaces = config::first_run::lan_interfaces();
+    let best =
+        config::first_run::automatic_address(&interfaces).unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+    assert_eq!(config.network.listen_address, best.to_string());
+    assert!(!config.network.allow_any_interface);
 
     // The daemon is alive and answers its control channel with the file it just wrote.
     let status = wait_for("a status answer", Duration::from_secs(30), || {

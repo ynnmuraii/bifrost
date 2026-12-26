@@ -63,6 +63,7 @@ pub fn find_network_socket() -> Result<Option<String>, String> {
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::HashSet;
+    use std::io::{BufRead, BufReader};
 
     /// The `/proc/net` tables whose rows carry a socket inode.
     const TABLES: [&str; 6] = ["tcp", "tcp6", "udp", "udp6", "raw", "raw6"];
@@ -88,14 +89,22 @@ mod imp {
         if inodes.is_empty() {
             return Ok(None);
         }
+        // Stream system-wide tables instead of retaining a copy of every row.
+        let mut row = String::new();
         for table in TABLES {
             let path = format!("/proc/self/net/{table}");
-            let text = std::fs::read_to_string(&path)
-                .map_err(|error| format!("cannot read {path}: {error}"))?;
-            // Header line, then `sl local rem st tx:rx tr:when retrnsmt uid timeout inode …`.
-            for row in text.lines().skip(1) {
+            let read_error = |error| format!("cannot read {path}: {error}");
+            let file = std::fs::File::open(&path).map_err(read_error)?;
+            let mut reader = BufReader::with_capacity(4096, file);
+            reader.skip_until(b'\n').map_err(read_error)?;
+            loop {
+                row.clear();
+                if reader.read_line(&mut row).map_err(read_error)? == 0 {
+                    break;
+                }
+                // `sl local rem st tx:rx tr:when retrnsmt uid timeout inode …`.
                 let inode = row
-                    .split_whitespace()
+                    .split_ascii_whitespace()
                     .nth(9)
                     .and_then(|field| field.parse::<u64>().ok());
                 if let Some(inode) = inode.filter(|inode| inodes.contains(inode)) {
@@ -154,24 +163,26 @@ mod imp {
                 tcp: false,
             },
         ];
-        let pid = std::process::id();
+        let pid = std::process::id().to_ne_bytes();
+        // One growing scratch buffer for all four tables. Subsequent queries
+        // usually fit without another trip through the OS size probe.
+        let mut buffer = vec![0u8; 4096];
         for table in &tables {
-            let buffer = query(table)?;
-            // `dwNumEntries`, then that many fixed-width rows; the owning pid is the last
-            // field of every row layout.
-            let Some(count) = buffer.get(..4) else {
-                continue;
+            let bytes = query(table, &mut buffer)?;
+            let Some((count, rows)) = bytes.split_first_chunk::<4>() else {
+                return Err(format!("missing {} socket table header", table.name));
             };
-            let count = u32::from_ne_bytes([count[0], count[1], count[2], count[3]]) as usize;
-            for index in 0..count {
-                let end = 4 + (index + 1) * table.row_size;
-                let Some(owner) = buffer.get(end - 4..end) else {
-                    break;
-                };
-                let owner = u32::from_ne_bytes([owner[0], owner[1], owner[2], owner[3]]);
-                if owner == pid {
-                    return Ok(Some(format!("a {} socket", table.name)));
-                }
+            let count = u32::from_ne_bytes(*count) as usize;
+            if count > rows.len() / table.row_size {
+                return Err(format!("incomplete {} socket table", table.name));
+            }
+            // The PID is the final DWORD of every OWNER_PID row.
+            if rows
+                .chunks_exact(table.row_size)
+                .take(count)
+                .any(|row| row.ends_with(&pid))
+            {
+                return Ok(Some(format!("a {} socket", table.name)));
             }
         }
         Ok(None)
@@ -179,17 +190,11 @@ mod imp {
 
     /// The raw table, grown until the OS stops asking for more room (sockets come and go
     /// between the size probe and the read).
-    fn query(table: &Table) -> Result<Vec<u8>, String> {
-        let mut size = 0u32;
-        let mut buffer: Vec<u8> = Vec::new();
+    fn query<'a>(table: &Table, buffer: &'a mut Vec<u8>) -> Result<&'a [u8], String> {
         for _ in 0..8 {
-            let data = if buffer.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                buffer.as_mut_ptr().cast()
-            };
-            // SAFETY: `data` is null with `size == 0` (a size probe) or points at `size`
-            // writable bytes owned by `buffer`; the call writes at most `size` bytes.
+            let mut size = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+            let data = buffer.as_mut_ptr().cast();
+            // SAFETY: the initialized scratch buffer owns at least `size` writable bytes.
             let status = unsafe {
                 if table.tcp {
                     GetExtendedTcpTable(
@@ -205,8 +210,12 @@ mod imp {
                 }
             };
             match status {
-                NO_ERROR => return Ok(buffer),
-                ERROR_INSUFFICIENT_BUFFER => buffer.resize(size as usize + 4096, 0),
+                NO_ERROR => {
+                    return buffer
+                        .get(..size as usize)
+                        .ok_or_else(|| format!("invalid {} socket table length", table.name))
+                }
+                ERROR_INSUFFICIENT_BUFFER => buffer.resize(size.saturating_add(4096) as usize, 0),
                 other => {
                     return Err(format!(
                         "cannot read the {} socket table (error {other})",

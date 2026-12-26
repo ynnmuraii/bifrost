@@ -67,6 +67,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
         clipboard_settle_ms: 700,
         clipboard_images: false,
         clipboard_images_supported: true,
+        allow_unclassified_portal_text: None,
         discovery_enabled: true,
         accept_pairing_requests: true,
         discovered_peers: Vec::new(),

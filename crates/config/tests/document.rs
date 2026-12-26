@@ -82,6 +82,7 @@ fn a_bare_version_line_fills_every_section_with_its_defaults() {
 
     assert!(!minimal.clipboard.enabled);
     assert!(minimal.clipboard.skip_secret_marked);
+    assert!(!minimal.clipboard.allow_unclassified_portal_text);
     assert_eq!(minimal.clipboard.max_bytes, 1_048_576);
     assert_eq!(minimal.clipboard.rate_bytes_per_s, 262_144);
     assert_eq!(minimal.clipboard.transfer, ClipboardTransfer::OnOffer);
@@ -99,6 +100,17 @@ fn a_bare_version_line_fills_every_section_with_its_defaults() {
     assert_eq!(minimal.topology.max_seen_author, "");
     assert!(minimal.topology.links.is_empty());
     assert!(minimal.topology.displays.is_empty());
+}
+
+#[test]
+fn an_old_secret_filter_setting_does_not_grant_portal_read_consent() {
+    let legacy = "config_version = 2\n[network]\nlisten_address = '127.0.0.1'\n[clipboard]\nenabled = true\nskip_secret_marked = false\n";
+    let config = config::Config::from_str(legacy).unwrap();
+    assert!(!config.clipboard.allow_unclassified_portal_text);
+    let allowed =
+        config::Config::from_str(&format!("{legacy}allow_unclassified_portal_text = true\n"))
+            .unwrap();
+    assert!(allowed.clipboard.allow_unclassified_portal_text);
 }
 
 #[test]

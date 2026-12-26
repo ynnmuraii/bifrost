@@ -44,14 +44,8 @@
 //! The portal's selection model is MIME-only: `SelectionOwnerChanged` carries `mime_types`
 //! and `session_is_owner`, and nothing else. There is **no** concealed/transient hint in the
 //! interface, so a portal reading cannot establish that the content is not a password.
-//! [`crate::clipboard::portal_markers`] therefore marks such a reading
-//! [`clipboard::Marker::PortalSecret`] unless the selection carries the one documented hint
-//! (`x-kde-passwordManagerHint`), which is classified by its value exactly as the
-//! data-control and X11 adapters classify it.
-//!
-//! **A marked reading is never read.** The payload is not transferred at all — not even
-//! inside this process — and only the marker-carrying invalidation is reported, so a
-//! password that the portal cannot identify never reaches the agent, let alone the wire.
+//! Only explicit local opt-in permits reading unclassified text. A secret or unreadable
+//! hint always blocks the payload, even with that permission.
 //!
 //! # Runtime
 //!
@@ -60,22 +54,22 @@
 //! because a source may never answer and a peer may never read — run on `spawn_blocking`
 //! with the same bounded reader and cancellable writer the data-control adapter uses.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::os::fd::OwnedFd;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ashpd::desktop::clipboard::{
-    Clipboard, IsClipboardSession, RequestClipboardOptions, SelectionOwnerChanged,
-    SetSelectionOptions,
+    Clipboard, IsClipboardSession, RequestClipboardOptions, SetSelectionOptions,
 };
 use ashpd::desktop::remote_desktop::RemoteDesktop;
 use ashpd::desktop::Session;
+use ashpd::zbus::{proxy::SignalStream, Message};
+use ashpd::zvariant::{ObjectPath, Value};
 use clipboard::{ClipboardContent, ContentKind};
 use futures_util::stream::StreamExt;
-use futures_util::Stream;
 use tokio::sync::{mpsc, oneshot, OnceCell};
 
 use crate::clipboard::portal_markers;
@@ -86,21 +80,10 @@ use crate::selection::{
     offers_kde_hint, swallow_echo, text_only_mime_of, text_only_offer_mime, KDE_PASSWORD_HINT,
 };
 
-/// The one `Clipboard` proxy of this process.
-///
-/// ashpd 0.13's `receive_selection_owner_changed` / `receive_selection_transfer` return
-/// `impl Stream` *without* a `use<>` capturing bound, so the stream type borrows the portal
-/// value it was created from; the stream outlives the call that made it, so the portal it
-/// borrows has to outlive it too. A portal proxy is a stateless handle to the D-Bus interface
-/// (all state lives in the session object), so one process-wide instance is enough — the same
-/// arrangement `crate::capture` uses for `InputCapture`.
-fn shared_portal() -> &'static OnceCell<Clipboard> {
-    static PORTAL: OnceCell<Clipboard> = OnceCell::const_new();
-    &PORTAL
-}
-
+/// Request, subscription and transfer must address the same portal connection.
 async fn clipboard_portal() -> Result<&'static Clipboard, ashpd::Error> {
-    shared_portal().get_or_try_init(Clipboard::new).await
+    static PORTAL: OnceCell<Clipboard> = OnceCell::const_new();
+    PORTAL.get_or_try_init(Clipboard::new).await
 }
 
 /// Asks the portal for clipboard access on `session`, **before** that session is started.
@@ -142,9 +125,118 @@ enum Command {
     },
 }
 
-type OwnerStream =
-    Pin<Box<dyn Stream<Item = (Session<RemoteDesktop>, SelectionOwnerChanged)> + Send>>;
-type TransferStream = Pin<Box<dyn Stream<Item = (Session<RemoteDesktop>, String, u32)> + Send>>;
+/// Mutter may keep just one text MIME when the offering application exits,
+/// discarding the password hint. Never read a possible restore of a refused
+/// item, even if unclassified text is allowed. No secret bytes or hashes here.
+#[derive(Default)]
+enum Reoffer {
+    #[default]
+    None,
+    Block,
+    Compare(Vec<u8>),
+}
+
+enum Reading {
+    Refused(Vec<clipboard::Marker>),
+    Text(ClipboardContent, Vec<u8>),
+}
+
+/// At most one unread local selection. A policy change retires both queued
+/// content and an asynchronous read issued before the change.
+#[derive(Default)]
+struct ReadGate {
+    allow_unclassified: Option<bool>,
+    generation: u64,
+    change: Option<Result<Change, clipboard::ClipboardError>>,
+    reoffer: Reoffer,
+}
+
+impl ReadGate {
+    fn configure(&mut self, policy: Option<bool>) {
+        if self.allow_unclassified != policy {
+            self.generation = self.generation.wrapping_add(1);
+            self.allow_unclassified = policy;
+            self.change = None;
+            if matches!(self.reoffer, Reoffer::Compare(_)) {
+                self.reoffer = Reoffer::Block;
+            }
+        }
+    }
+
+    fn begin(&mut self, single_format: bool) -> Option<(u64, bool)> {
+        if !single_format {
+            // A new multi-format owner starts a new decision. Until its hint is checked,
+            // including while sharing is off, a later bare text offer is not trustworthy.
+            self.reoffer = Reoffer::Block;
+        } else if matches!(self.reoffer, Reoffer::Block) {
+            return None;
+        }
+        Some((self.generation, self.allow_unclassified?))
+    }
+
+    fn publish(
+        &mut self,
+        generation: u64,
+        single_format: bool,
+        reading: Result<Reading, clipboard::ClipboardError>,
+    ) {
+        if self.generation != generation || self.allow_unclassified.is_none() {
+            return;
+        }
+        self.change = Some(match reading {
+            Ok(Reading::Refused(markers)) => Ok(Change {
+                content: ClipboardContent::Text(String::new()),
+                markers,
+            }),
+            Ok(Reading::Text(content, digest)) => {
+                if single_format {
+                    if matches!(std::mem::take(&mut self.reoffer), Reoffer::Compare(previous) if previous == digest)
+                    {
+                        return;
+                    }
+                } else {
+                    self.reoffer = Reoffer::Compare(digest);
+                }
+                Ok(Change {
+                    content,
+                    markers: Vec::new(),
+                })
+            }
+            Err(error) => Err(error),
+        });
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Selection {
+    Own,
+    External(Vec<String>),
+}
+
+/// The portal specifies `as`; GNOME 46 also sends `(as)` inside the variant.
+/// ashpd's typed stream silently drops the entire notification in that case.
+/// Accept only those two shapes, preserving every MIME (including secret hints).
+fn selection_changed(message: &Message, session: &str) -> Option<Selection> {
+    let body = message.body();
+    let (path, mut options): (ObjectPath<'_>, HashMap<&str, Value<'_>>) =
+        body.deserialize().ok()?;
+    if path.as_str() != session {
+        return None;
+    }
+    match options.remove("session_is_owner") {
+        Some(Value::Bool(true)) => return Some(Selection::Own),
+        Some(Value::Bool(false)) | None => {}
+        _ => return None,
+    }
+    let mimes = match options.remove("mime_types")? {
+        Value::Array(array) => Vec::<String>::try_from(array).ok()?,
+        Value::Structure(tuple) if tuple.fields().len() == 1 => {
+            <(Vec<String>,)>::try_from(tuple).ok()?.0
+        }
+        _ => return None,
+    };
+    Some(Selection::External(mimes))
+}
 
 /// The portal clipboard on one `RemoteDesktop` session.
 ///
@@ -152,9 +244,8 @@ type TransferStream = Pin<Box<dyn Stream<Item = (Session<RemoteDesktop>, String,
 /// to, exactly as when a data-control handle is dropped.
 pub struct PortalClipboard {
     commands: mpsc::UnboundedSender<Command>,
-    changes: mpsc::UnboundedReceiver<Result<Change, clipboard::ClipboardError>>,
-    /// The portal's own answer: `clipboard_enabled` from the session's `Start` response.
-    enabled: bool,
+    reads: Arc<Mutex<ReadGate>>,
+    stopping: Arc<AtomicBool>,
     finished: bool,
 }
 
@@ -178,21 +269,20 @@ impl PortalClipboard {
                 return None;
             }
         };
-        // The signals are subscribed before the task starts driving the session, so no
-        // SelectionOwnerChanged emitted in between is missed. The streams borrow the
-        // process-wide proxy, which outlives the task.
-        let owner_changed = match portal
-            .receive_selection_owner_changed::<RemoteDesktop>()
-            .await
-        {
-            Ok(stream) => Box::pin(stream) as OwnerStream,
+        // ashpd exposes the session object path through Serialize, as for shortcuts.
+        let Ok(toml::Value::String(session_path)) = toml::Value::try_from(session.as_ref()) else {
+            tracing::warn!("no portal clipboard: cannot identify the RemoteDesktop session");
+            return None;
+        };
+        let owner_changed = match portal.receive_signal("SelectionOwnerChanged").await {
+            Ok(stream) => stream,
             Err(error) => {
                 tracing::info!(%error, "no portal clipboard: cannot subscribe to SelectionOwnerChanged");
                 return None;
             }
         };
-        let transfer = match portal.receive_selection_transfer::<RemoteDesktop>().await {
-            Ok(stream) => Box::pin(stream) as TransferStream,
+        let transfer = match portal.receive_signal("SelectionTransfer").await {
+            Ok(stream) => stream,
             Err(error) => {
                 tracing::info!(%error, "no portal clipboard: cannot subscribe to SelectionTransfer");
                 return None;
@@ -200,30 +290,33 @@ impl PortalClipboard {
         };
 
         let (commands, command_rx) = mpsc::unbounded_channel();
-        let (change_tx, changes) = mpsc::unbounded_channel();
+        let reads = Arc::new(Mutex::new(ReadGate::default()));
+        let stopping = Arc::new(AtomicBool::new(false));
         let stream = Stream0 {
             portal,
             session,
             commands: command_rx,
-            changes: change_tx,
+            reads: Arc::clone(&reads),
             applied: None,
             owned: None,
             generation: Arc::new(AtomicU64::new(0)),
-            stopping: Arc::new(AtomicBool::new(false)),
+            stopping: Arc::clone(&stopping),
         };
-        tokio::spawn(stream.run(owner_changed, transfer));
+        tokio::spawn(stream.run(session_path, owner_changed, transfer));
         Some(Self {
             commands,
-            changes,
-            enabled,
+            reads,
+            stopping,
             finished: false,
         })
     }
 
-    /// The portal's own `clipboard_enabled` answer for this session.
-    #[must_use]
-    pub fn enabled(&self) -> bool {
-        self.enabled
+    /// No source reads until the core confirms its sharing policy.
+    pub fn set_read_policy(&mut self, enabled: bool, allow_unclassified: bool) {
+        self.reads
+            .lock()
+            .expect("portal read gate")
+            .configure(enabled.then_some(allow_unclassified));
     }
 
     /// The next change the *user* made, if the portal informed us of one.
@@ -234,14 +327,16 @@ impl PortalClipboard {
         if self.finished {
             return Ok(None);
         }
-        match self.changes.try_recv() {
-            Ok(change) => change.map(Some),
-            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                self.finished = true;
-                Err(clipboard::ClipboardError::Invalid)
-            }
+        if self.commands.is_closed() {
+            self.finished = true;
+            return Err(clipboard::ClipboardError::Invalid);
         }
+        self.reads
+            .lock()
+            .expect("portal read gate")
+            .change
+            .take()
+            .transpose()
     }
 
     /// Owns the selection, or gives it up with `None`.
@@ -264,12 +359,19 @@ impl PortalClipboard {
     }
 }
 
-/// What the task owns; nothing here is shared with the agent's loop.
+impl Drop for PortalClipboard {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.set_read_policy(false, false);
+    }
+}
+
+/// The portal task owns both D-Bus subscriptions.
 struct Stream0 {
     portal: &'static Clipboard,
     session: Arc<Session<RemoteDesktop>>,
     commands: mpsc::UnboundedReceiver<Command>,
-    changes: mpsc::UnboundedSender<Result<Change, clipboard::ClipboardError>>,
+    reads: Arc<Mutex<ReadGate>>,
     /// The payload this node applied, so its own selection is not reported back as a copy.
     applied: Option<Arc<ClipboardContent>>,
     /// The content this session currently offers, served on `SelectionTransfer`.
@@ -279,9 +381,12 @@ struct Stream0 {
 }
 
 impl Stream0 {
-    async fn run(mut self, owner_changed: OwnerStream, transfer: TransferStream) {
-        let mut owner_changed = owner_changed;
-        let mut transfer = transfer;
+    async fn run(
+        mut self,
+        session_path: String,
+        mut owner_changed: SignalStream<'static>,
+        mut transfer: SignalStream<'static>,
+    ) {
         loop {
             tokio::select! {
                 biased;
@@ -290,12 +395,24 @@ impl Stream0 {
                     self.apply(command).await;
                 }
                 changed = owner_changed.next() => {
-                    let Some((_, changed)) = changed else { return };
-                    self.read_selection(changed).await;
+                    let Some(message) = changed else { return };
+                    match selection_changed(&message, &session_path) {
+                        Some(Selection::Own) => {
+                            self.applied = None;
+                            self.reads.lock().expect("portal read gate").reoffer = Reoffer::None;
+                        }
+                        Some(Selection::External(mimes)) => self.read_selection(&mimes).await,
+                        None => {}
+                    }
                 }
                 request = transfer.next() => {
-                    let Some((_, mime_type, serial)) = request else { return };
-                    self.serve_transfer(&mime_type, serial).await;
+                    let Some(request) = request else { return };
+                    let body = request.body();
+                    if let Ok((path, mime, serial)) = body.deserialize::<(ObjectPath<'_>, &str, u32)>() {
+                        if path.as_str() == session_path {
+                            self.serve_transfer(mime, serial).await;
+                        }
+                    }
                 }
             }
         }
@@ -371,23 +488,31 @@ impl Stream0 {
     ///
     /// A marked reading is **not** read either: the payload never crosses the portal pipe, so a
     /// password the portal cannot identify stays on the source's side of it.
-    async fn read_selection(&mut self, changed: SelectionOwnerChanged) {
-        let mimes: Vec<String> = changed.mime_types().to_vec();
-        let Some(mime) = text_only_mime_of(&mimes).map(str::to_owned) else {
+    async fn read_selection(&mut self, mimes: &[String]) {
+        let Some(mime) = text_only_mime_of(mimes) else {
             return;
         };
-        let hint = offers_kde_hint(&mimes);
-        let generation = self.generation.load(Ordering::SeqCst);
-        let result = self.transfer_read(&mime, hint).await;
-        if generation != self.generation.load(Ordering::SeqCst) {
+        let single_format = mimes.len() == 1;
+        let Some((generation, allow)) = self
+            .reads
+            .lock()
+            .expect("portal read gate")
+            .begin(single_format)
+        else {
             return;
-        }
-        if let Ok(change) = &result {
-            if change.markers.is_empty() && swallow_echo(&mut self.applied, &change.content) {
+        };
+        let result = self
+            .transfer_read(mime, offers_kde_hint(mimes), allow, generation)
+            .await;
+        if let Ok(Reading::Text(content, _)) = &result {
+            if swallow_echo(&mut self.applied, content) {
                 return;
             }
         }
-        let _ = self.changes.send(result);
+        self.reads
+            .lock()
+            .expect("portal read gate")
+            .publish(generation, single_format, result);
     }
 
     /// The hint first, then the payload — and no payload at all for a marked selection.
@@ -398,7 +523,9 @@ impl Stream0 {
         &self,
         mime: &str,
         hint: bool,
-    ) -> Result<Change, clipboard::ClipboardError> {
+        allow_unclassified: bool,
+        generation: u64,
+    ) -> Result<Reading, clipboard::ClipboardError> {
         let hint_value = if hint {
             match self
                 .portal
@@ -422,16 +549,14 @@ impl Stream0 {
         } else {
             None
         };
-        // The portal gives no concealed/transient vocabulary, so a reading that carries no
-        // hint is marked conservatively; see `crate::clipboard::portal_markers`.
-        let markers = portal_markers(hint, hint_value.as_deref());
+        let markers = portal_markers(hint, hint_value.as_deref(), allow_unclassified);
         if !markers.is_empty() {
             // A marked selection is never read: the payload does not cross the portal pipe at
             // all, and the agent only learns that the copy was refused and why.
-            return Ok(Change {
-                content: ClipboardContent::Text(String::new()),
-                markers,
-            });
+            return Ok(Reading::Refused(markers));
+        }
+        if self.reads.lock().expect("portal read gate").generation != generation {
+            return Err(clipboard::ClipboardError::Superseded);
         }
         let read = self
             .portal
@@ -440,15 +565,13 @@ impl Stream0 {
             .ok()
             .map(|fd| -> OwnedFd { fd.into() });
         // Unmarked by construction here, so the reader is given no markers to re-check.
-        let content = tokio::task::spawn_blocking(move || {
-            read_content(|| read, ContentKind::Text, &[], TRANSFER_TIMEOUT)
+        tokio::task::spawn_blocking(move || {
+            let content = read_content(|| read, ContentKind::Text, &[], TRANSFER_TIMEOUT)?;
+            let digest = clipboard::sha256(content.as_bytes());
+            Ok(Reading::Text(content, digest))
         })
         .await
-        .map_err(|_| clipboard::ClipboardError::Invalid)??;
-        Ok(Change {
-            content,
-            markers: Vec::new(),
-        })
+        .map_err(|_| clipboard::ClipboardError::Invalid)?
     }
 
     /// Answers one `SelectionTransfer` request.
@@ -468,16 +591,22 @@ impl Stream0 {
         let success = match served {
             Ok((content, fd)) => {
                 let fd: OwnedFd = fd.into();
-                let bytes = content.as_bytes().to_vec();
                 let stopping = Arc::clone(&self.stopping);
                 let current = Arc::clone(&self.generation);
                 let generation = self.generation.load(Ordering::SeqCst);
                 let deadline = Instant::now() + TRANSFER_TIMEOUT;
                 tokio::task::spawn_blocking(move || {
-                    serve(fd, &bytes, &stopping, &current, generation, deadline)
+                    serve(
+                        fd,
+                        content.as_bytes(),
+                        &stopping,
+                        &current,
+                        generation,
+                        deadline,
+                    )
                 })
                 .await
-                .is_ok()
+                .unwrap_or(false)
             }
             Err(detail) => {
                 tracing::debug!(%detail, serial, "the portal clipboard transfer was refused");
@@ -491,5 +620,127 @@ impl Stream0 {
         {
             tracing::debug!(%error, serial, "SelectionWriteDone was refused");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner_signal(mimes: Value<'_>, own: Value<'_>) -> Message {
+        let path = ObjectPath::try_from("/test/session").unwrap();
+        let fields = HashMap::from([("mime_types", mimes), ("session_is_owner", own)]);
+        Message::signal(
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Clipboard",
+            "SelectionOwnerChanged",
+        )
+        .unwrap()
+        .build(&(path, fields))
+        .unwrap()
+    }
+
+    #[test]
+    fn standard_and_gnome_clipboard_signals_preserve_text_and_secret_hints() {
+        let offered = ["text/plain;charset=utf-8", KDE_PASSWORD_HINT];
+        for value in [
+            Value::from(offered.to_vec()),
+            Value::from((offered.to_vec(),)),
+        ] {
+            let msg = owner_signal(value, Value::Bool(false));
+            let Some(Selection::External(mimes)) = selection_changed(&msg, "/test/session") else {
+                panic!("external copy was lost");
+            };
+            assert_eq!(text_only_mime_of(&mimes), Some(offered[0]));
+            assert!(offers_kde_hint(&mimes));
+            assert!(!portal_markers(offers_kde_hint(&mimes), Some(b"secret"), true).is_empty());
+            assert_eq!(selection_changed(&msg, "/test/other"), None);
+        }
+    }
+
+    #[test]
+    fn own_and_malformed_portal_notifications_never_start_a_local_read() {
+        let text = vec!["text/plain"];
+        let own = owner_signal(Value::from((text.clone(),)), Value::Bool(true));
+        assert_eq!(
+            selection_changed(&own, "/test/session"),
+            Some(Selection::Own)
+        );
+        for msg in [
+            owner_signal(Value::from((text.clone(), false)), Value::Bool(false)),
+            owner_signal(Value::from("text/plain"), Value::Bool(false)),
+            owner_signal(Value::from(text), Value::U32(0)),
+        ] {
+            assert_eq!(selection_changed(&msg, "/test/session"), None);
+        }
+    }
+
+    fn reading(text: &str) -> Result<Reading, clipboard::ClipboardError> {
+        Ok(Reading::Text(
+            ClipboardContent::Text(text.into()),
+            clipboard::sha256(text.as_bytes()),
+        ))
+    }
+
+    #[test]
+    fn a_stripped_secret_hint_must_not_reopen_the_payload_after_owner_exit() {
+        let mut gate = ReadGate::default();
+        gate.configure(Some(true));
+        let (generation, _) = gate.begin(false).unwrap();
+        gate.publish(
+            generation,
+            false,
+            Ok(Reading::Refused(vec![clipboard::Marker::KdeSecret])),
+        );
+        assert!(
+            gate.begin(true).is_none(),
+            "must not request the restored text"
+        );
+        let refused = gate.change.take().unwrap().unwrap();
+        assert!(refused.content.is_empty());
+        assert_eq!(refused.markers, [clipboard::Marker::KdeSecret]);
+        gate.configure(None);
+        gate.configure(Some(true));
+        assert!(gate.begin(true).is_none(), "there is no new owner evidence");
+        let (generation, _) = gate.begin(false).expect("a new app offers its own formats");
+        gate.publish(generation, false, reading("next copy"));
+        assert_eq!(
+            gate.change.take().unwrap().unwrap().content.as_bytes(),
+            b"next copy"
+        );
+    }
+
+    #[test]
+    fn restored_text_is_not_a_second_copy_but_a_new_selection_still_is() {
+        let mut gate = ReadGate::default();
+        gate.configure(Some(true));
+        for (single, text, expect_copy) in [
+            (false, "one", true),
+            (true, "one", false),
+            (false, "one", true),
+            (true, "two", true),
+            (true, "two", true),
+        ] {
+            let (generation, _) = gate.begin(single).unwrap();
+            gate.publish(generation, single, reading(text));
+            assert_eq!(gate.change.take().is_some(), expect_copy);
+        }
+    }
+
+    #[test]
+    fn disabling_and_reenabling_drops_pending_and_inflight_portal_copies() {
+        let mut reads = ReadGate::default();
+        assert_eq!(reads.allow_unclassified, None);
+        reads.configure(Some(true));
+        let old = reads.generation;
+        reads.publish(old, false, reading("sample"));
+        assert!(reads.change.is_some());
+        reads.configure(None);
+        assert!(reads.change.is_none());
+        reads.configure(Some(false));
+        reads.publish(old, false, reading("sample"));
+        assert!(reads.change.is_none());
+        reads.publish(reads.generation, false, reading("sample"));
+        assert!(reads.change.is_some());
     }
 }

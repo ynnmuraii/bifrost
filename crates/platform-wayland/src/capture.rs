@@ -265,9 +265,11 @@ impl WaylandCapture {
     /// `grant` is a stored token (KVM-017); it is only sent when it belongs to this
     /// compositor and these portal versions. The session is *not* enabled yet — set
     /// barriers first, then call [`WaylandCapture::enable`].
-    pub async fn connect(grant: Option<&PortalGrant>) -> Result<Self, WaylandError> {
-        let compositor = Compositor::detect()?;
-        let versions = portal_versions().await;
+    pub async fn connect(
+        compositor: Compositor,
+        versions: PortalVersions,
+        grant: Option<&PortalGrant>,
+    ) -> Result<Self, WaylandError> {
         let signature = compositor_signature(&compositor, &versions);
 
         let input_capture = input_capture_portal().await?;
@@ -283,6 +285,7 @@ impl WaylandCapture {
         let restore_token = grant
             .filter(|grant| {
                 grant.portal_interface == INPUT_CAPTURE_INTERFACE
+                    && portal_version == versions.input_capture
                     && grant.compositor_signature == signature
             })
             .map(|grant| grant.token().to_owned());

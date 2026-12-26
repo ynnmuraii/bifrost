@@ -12,13 +12,13 @@ workspace = true
 
 [dependencies]
 clipboard = { path = "../clipboard" }
-edgefx = { path = "../edgefx" }
 input-model = { path = "../input-model" }
 
 # The Windows bindings are only needed for the real Windows targets; on any other
 # target the crate compiles to the platform-neutral part only (tables, ledger,
 # injection plan) and pulls in no FFI at all.
 [target.'cfg(windows)'.dependencies]
+edgefx = { path = "../edgefx" }
 png = { version = "0.18", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Devices_DeviceAndDriverInstallation",

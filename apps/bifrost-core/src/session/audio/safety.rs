@@ -524,7 +524,9 @@ mod tests {
             );
             assert!(!blocked_write.is_finished());
             renewing.abort();
-            let Err(error) = renewing.await;
+            let error = renewing
+                .await
+                .expect_err("the renewer must run until aborted");
             assert!(error.is_cancelled(), "renewer failed unexpectedly: {error}");
             // Ordinary observations of the same endpoint must not acknowledge a latch.
             publish_target(

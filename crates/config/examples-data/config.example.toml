@@ -16,6 +16,7 @@ backend = "auto"                    # "auto" | "x11" | "wayland"; выбранн
 
 [network]
 listen_address = "192.168.1.10"     # конкретный LAN-интерфейс, не 0.0.0.0; слушают все узлы
+# listen_adapter запоминается при выборе адреса. Только явный "auto" разрешает смену LAN.
 port_input = 47901
 port_clipboard = 47902
 reconnect_backoff_ms = [500, 5000]
@@ -36,6 +37,7 @@ accept_requests = true              # только запрос разрешен
 
 [workspace]                         # владение вводом и координация layout
 owner_claim_serial = 0              # персистится: последний известный serial владения
+# max_seen_serial записывается отдельно, если ещё не принятая заявка подняла максимум.
 owner_node_id = ""                  # персистится: последний известный owner
 link_ping_ms = 1000                 # Ping по каждому линку в простое
 link_timeout_ms = 3000              # нет Pong -> член считается офлайн
@@ -70,7 +72,9 @@ allow_apps = []                      # приоритет над block_apps в a
 
 [clipboard]
 enabled = false                      # opt-in на обеих сторонах; на Wayland доступен только пока жива портальная сессия
-skip_secret_marked = true            # маркеры менеджеров паролей
+# Метки секретов всегда запрещают передачу. Старый skip_secret_marked не даёт разрешений.
+# Только Wayland-портал: непроверенный текст может содержать пароли и попасть в историю.
+# allow_unclassified_portal_text = false
 max_bytes = 1048576
 rate_bytes_per_s = 262144
 transfer = "on_offer"                # "on_offer" | "on_focus_enter"

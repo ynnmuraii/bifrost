@@ -540,6 +540,8 @@ pub enum Key {
     NoOwner,
     /// «Служба ввода остановлена»
     TheInputServiceIsStopped,
+    /// The Wayland receiver lost its native input session.
+    WaylandInputDisconnected,
     /// «Нет аварийной клавиши: прервать захват клавиатуры на этом компьютере можно только мышью»
     NoEmergencyKeyTheKeyboardCanOnlyBeReleasedWithTheMouseHere,
     /// «Физический ввод на этом компьютере не завершает сеанс автоматически — переключение только с источника»
@@ -768,14 +770,18 @@ pub enum Key {
     TextCanBeCopiedOnOneComputerAndPastedOnTheOther,
     /// «Общий буфер обмена выключен»
     TheSharedClipboardIsOff,
+    /// «Отправка текста»
+    PortalClipboardText,
+    /// «Приём работает. Без метки безопасности текст отсюда не отправляется.»
+    PortalClipboardRestricted,
+    /// «Разрешить»
+    AllowPortalText,
+    /// «Блокировать»
+    BlockPortalText,
+    /// Risk of sharing unclassified clipboard text.
+    PortalClipboardRisk,
     /// «Служба сообщила: общий буфер обмена недоступен»
     TheServiceReportedThatTheSharedClipboardIsUnavailable,
-    /// «Буфер обмена работает только через портал рабочего стола: копирование с этого
-    /// компьютера не передаётся, пока курсор не уйдёт на другой.»
-    TheClipboardGoesThroughTheDesktopPortalAndOnlyWorksWhileTheSessionIsActive,
-    /// «Портал не сообщает, что скопированное не является секретом, поэтому содержимое не
-    /// передаётся. Отключите пропуск секретов, если готовы передавать его.»
-    ThePortalCannotTellWhetherTheCopyIsSecretSoNothingIsSent,
     /// «Что передаётся»
     WhatIsCarried,
     /// «Только текст. Файлы и изображения — нет.»
@@ -812,6 +818,8 @@ pub enum Key {
     Link,
     /// «Адрес в LAN»
     LANAddress,
+    AutomaticLan,
+    AutomaticLanHint,
     /// «Применить»
     Apply,
     /// «После «Применить» служба перезапустится с новым адресом»
@@ -881,8 +889,8 @@ pub enum Key {
     Received,
     /// Local copy, without implying a remote transfer.
     Copied,
-    /// «Последние 30 текстов. Только в памяти; секреты не сохраняются.»
-    TheLast30TextsInMemoryOnlySecretsAreNotKept,
+    /// «До 30 текстов в памяти. Помеченные секреты не сохраняются.»
+    ClipboardHistoryPrivacy,
     /// «История пока пуста»
     TheHistoryIsEmptyForNow,
     /// «Передача»
@@ -1160,6 +1168,7 @@ pub enum Key {
     DoctorSessionCapabilities,
     /// «заявлено: {}; недоступно: {}»
     DoctorSessionCapabilitiesDetail,
+    DoctorWaylandCapabilities,
     /// «{}: доступен только владельцу, запись есть»
     DoctorDirPresentOwnerOnly,
     /// «{}: отсутствует; первый запуск `bifrost run` создаёт его»
@@ -1693,6 +1702,7 @@ const fn ru(key: Key) -> &'static str {
         Key::ThisComputerTitle => "Этот компьютер",
         Key::NoOwner => "нет владельца",
         Key::TheInputServiceIsStopped => "Служба ввода остановлена",
+        Key::WaylandInputDisconnected => "Wayland завершил сеанс ввода. Чтобы снова принимать управление, повторите подключение.",
         Key::NoEmergencyKeyTheKeyboardCanOnlyBeReleasedWithTheMouseHere => "Нет аварийной клавиши: прервать захват клавиатуры на этом компьютере можно только мышью",
         Key::PhysicalInputHereDoesNotEndTheSessionByItselfOnlyTheSourceCanSwitch => "Физический ввод на этом компьютере не завершает сеанс автоматически — переключение только с источника",
         Key::TheSharedClipboardIsUnavailable => "Общий буфер обмена недоступен",
@@ -1807,9 +1817,12 @@ const fn ru(key: Key) -> &'static str {
         Key::ThisSystemCannotCarryTheClipboard => "Эта система не может передавать содержимое буфера обмена",
         Key::TextCanBeCopiedOnOneComputerAndPastedOnTheOther => "Текст можно копировать на одном компьютере и вставлять на другом",
         Key::TheSharedClipboardIsOff => "Общий буфер обмена выключен",
+        Key::PortalClipboardText => "Отправка текста",
+        Key::PortalClipboardRestricted => "Приём работает. Без метки безопасности текст отсюда не отправляется.",
+        Key::AllowPortalText => "Разрешить",
+        Key::BlockPortalText => "Блокировать",
+        Key::PortalClipboardRisk => "Отправлять текст без метки безопасности? Пароли без метки могут попасть на другие компьютеры и в историю. Помеченные секреты всегда блокируются.",
         Key::TheServiceReportedThatTheSharedClipboardIsUnavailable => "Служба сообщила: общий буфер обмена недоступен",
-        Key::TheClipboardGoesThroughTheDesktopPortalAndOnlyWorksWhileTheSessionIsActive => "Буфер обмена работает только через портал рабочего стола: копирование с этого компьютера не передаётся, пока курсор не уйдёт на другой.",
-        Key::ThePortalCannotTellWhetherTheCopyIsSecretSoNothingIsSent => "Портал не сообщает, что скопированное не является секретом, поэтому содержимое не передаётся. Отключите пропуск секретов, если готовы передавать его.",
         Key::WhatIsCarried => "Что передаётся",
         Key::TextOnlyNoFilesNoImages => "Только текст. Файлы и изображения — нет.",
         Key::TextAndImagesNoFiles => "Текст и изображения. Файлы — нет.",
@@ -1828,6 +1841,8 @@ const fn ru(key: Key) -> &'static str {
         Key::State2 => "Состояние",
         Key::Link => "Связь: {}",
         Key::LANAddress => "Адрес в LAN",
+        Key::AutomaticLan => "Авто (без VPN)",
+        Key::AutomaticLanHint => "Служба перезапустится и сможет сама выбирать другую локальную сеть.",
         Key::Apply => "Применить",
         Key::AfterApplyTheServiceRestartsOnTheNewAddress => "После «Применить» служба перезапустится с новым адресом",
         Key::Service => "Служба",
@@ -1876,7 +1891,7 @@ const fn ru(key: Key) -> &'static str {
         Key::Sent => "Отправлено",
         Key::Received => "Получено",
         Key::Copied => "Скопировано",
-        Key::TheLast30TextsInMemoryOnlySecretsAreNotKept => "Последние 30 текстов. Только в памяти; секреты не сохраняются.",
+        Key::ClipboardHistoryPrivacy => "До 30 текстов в памяти. Помеченные секреты не сохраняются.",
         Key::TheHistoryIsEmptyForNow => "История пока пуста",
         Key::Transfer => "Передача",
         Key::HistoryEntryMetadata => "{direction} · {peer_name} · {age} · {size}",
@@ -2029,7 +2044,8 @@ const fn ru(key: Key) -> &'static str {
         Key::DoctorSessionPortalsDetail => "InputCapture {}, RemoteDesktop {}, Clipboard {}, GlobalShortcuts {}; реализация: {}",
         Key::DoctorSessionPortalsSkipped => "шина сеанса недоступна: версии порталов не прочитаны",
         Key::DoctorSessionCapabilities => "Возможности сеанса",
-        Key::DoctorSessionCapabilitiesDetail => "заявлено: {}; недоступно: {}",
+        Key::DoctorSessionCapabilitiesDetail => "по предварительной проверке: {}; недоступно: {}",
+        Key::DoctorWaylandCapabilities => "Возможности сеанса: {}; недоступно: {}. Приём требует разрешения портала. Передача ввода отключена: состояние физических клавиш неизвестно.",
         Key::DoctorDirPresentOwnerOnly => "{}: доступен только владельцу, запись есть",
         Key::DoctorDirMissing => "{}: отсутствует; первый запуск `bifrost run` создаёт его",
         Key::DoctorDirNotADirectory => "{}: существует, но это не каталог",
@@ -2474,6 +2490,7 @@ const fn en(key: Key) -> &'static str {
         Key::ThisComputerTitle => "This computer",
         Key::NoOwner => "no owner",
         Key::TheInputServiceIsStopped => "The input service is stopped",
+        Key::WaylandInputDisconnected => "Wayland ended the input session. Reconnect to receive input again.",
         Key::NoEmergencyKeyTheKeyboardCanOnlyBeReleasedWithTheMouseHere => "No emergency key: the keyboard can only be released with the mouse here",
         Key::PhysicalInputHereDoesNotEndTheSessionByItselfOnlyTheSourceCanSwitch => "Physical input here does not end the session by itself — only the source can switch",
         Key::TheSharedClipboardIsUnavailable => "The shared clipboard is unavailable",
@@ -2588,9 +2605,12 @@ const fn en(key: Key) -> &'static str {
         Key::ThisSystemCannotCarryTheClipboard => "This system cannot carry the clipboard",
         Key::TextCanBeCopiedOnOneComputerAndPastedOnTheOther => "Text can be copied on one computer and pasted on the other",
         Key::TheSharedClipboardIsOff => "The shared clipboard is off",
+        Key::PortalClipboardText => "Sending text",
+        Key::PortalClipboardRestricted => "You can receive text. This computer won’t send text without a security label.",
+        Key::AllowPortalText => "Allow",
+        Key::BlockPortalText => "Block",
+        Key::PortalClipboardRisk => "Send text without a security label? Unmarked passwords may reach other computers and clipboard history. Marked secrets are always blocked.",
         Key::TheServiceReportedThatTheSharedClipboardIsUnavailable => "The service reported that the shared clipboard is unavailable",
-        Key::TheClipboardGoesThroughTheDesktopPortalAndOnlyWorksWhileTheSessionIsActive => "The clipboard goes through the desktop portal only: a copy made here is not carried until the pointer moves to the other computer.",
-        Key::ThePortalCannotTellWhetherTheCopyIsSecretSoNothingIsSent => "The portal cannot tell whether a copy is a secret, so nothing is sent. Turn secret skipping off if you are willing to carry it.",
         Key::WhatIsCarried => "What is carried",
         Key::TextOnlyNoFilesNoImages => "Text only. No files, no images.",
         Key::TextAndImagesNoFiles => "Text and images. No files.",
@@ -2609,6 +2629,8 @@ const fn en(key: Key) -> &'static str {
         Key::State2 => "State",
         Key::Link => "Link: {}",
         Key::LANAddress => "LAN address",
+        Key::AutomaticLan => "Auto (no VPN)",
+        Key::AutomaticLanHint => "The service will restart and may switch to another local network.",
         Key::Apply => "Apply",
         Key::AfterApplyTheServiceRestartsOnTheNewAddress => "After «Apply» the service restarts on the new address",
         Key::Service => "Service",
@@ -2657,7 +2679,7 @@ const fn en(key: Key) -> &'static str {
         Key::Sent => "Sent",
         Key::Received => "Received",
         Key::Copied => "Copied",
-        Key::TheLast30TextsInMemoryOnlySecretsAreNotKept => "The last 30 texts. In memory only; secrets are not kept.",
+        Key::ClipboardHistoryPrivacy => "Up to 30 texts in memory only. Marked secrets are excluded.",
         Key::TheHistoryIsEmptyForNow => "The history is empty for now",
         Key::Transfer => "Transfer",
         Key::HistoryEntryMetadata => "{direction} · {peer_name} · {age} · {size}",
@@ -2812,7 +2834,8 @@ const fn en(key: Key) -> &'static str {
         Key::DoctorSessionPortalsDetail => "InputCapture {}, RemoteDesktop {}, Clipboard {}, GlobalShortcuts {}; implementation: {}",
         Key::DoctorSessionPortalsSkipped => "session bus unreachable: portal versions were not read",
         Key::DoctorSessionCapabilities => "Session capabilities",
-        Key::DoctorSessionCapabilitiesDetail => "advertised: {}; unavailable: {}",
+        Key::DoctorSessionCapabilitiesDetail => "detected: {}; unavailable: {}",
+        Key::DoctorWaylandCapabilities => "Session features: {}; unavailable: {}. Receiving requires portal permission. Outgoing input is disabled because physical key state is unknown.",
         Key::DoctorDirPresentOwnerOnly => "{}: owner-only, writable",
         Key::DoctorDirMissing => "{}: missing; the first `bifrost run` creates it",
         Key::DoctorDirNotADirectory => "{}: exists but is not a directory",
@@ -3431,6 +3454,7 @@ mod tests {
         Key::ThisComputerTitle,
         Key::NoOwner,
         Key::TheInputServiceIsStopped,
+        Key::WaylandInputDisconnected,
         Key::NoEmergencyKeyTheKeyboardCanOnlyBeReleasedWithTheMouseHere,
         Key::PhysicalInputHereDoesNotEndTheSessionByItselfOnlyTheSourceCanSwitch,
         Key::TheSharedClipboardIsUnavailable,
@@ -3545,9 +3569,12 @@ mod tests {
         Key::ThisSystemCannotCarryTheClipboard,
         Key::TextCanBeCopiedOnOneComputerAndPastedOnTheOther,
         Key::TheSharedClipboardIsOff,
+        Key::PortalClipboardText,
+        Key::PortalClipboardRestricted,
+        Key::AllowPortalText,
+        Key::BlockPortalText,
+        Key::PortalClipboardRisk,
         Key::TheServiceReportedThatTheSharedClipboardIsUnavailable,
-        Key::TheClipboardGoesThroughTheDesktopPortalAndOnlyWorksWhileTheSessionIsActive,
-        Key::ThePortalCannotTellWhetherTheCopyIsSecretSoNothingIsSent,
         Key::WhatIsCarried,
         Key::TextOnlyNoFilesNoImages,
         Key::TextAndImagesNoFiles,
@@ -3566,6 +3593,8 @@ mod tests {
         Key::State2,
         Key::Link,
         Key::LANAddress,
+        Key::AutomaticLan,
+        Key::AutomaticLanHint,
         Key::Apply,
         Key::AfterApplyTheServiceRestartsOnTheNewAddress,
         Key::Service,
@@ -3614,7 +3643,7 @@ mod tests {
         Key::Sent,
         Key::Received,
         Key::Copied,
-        Key::TheLast30TextsInMemoryOnlySecretsAreNotKept,
+        Key::ClipboardHistoryPrivacy,
         Key::TheHistoryIsEmptyForNow,
         Key::Transfer,
         Key::HistoryEntryMetadata,
@@ -3747,6 +3776,7 @@ mod tests {
         Key::DoctorSessionPortalsSkipped,
         Key::DoctorSessionCapabilities,
         Key::DoctorSessionCapabilitiesDetail,
+        Key::DoctorWaylandCapabilities,
         Key::DoctorDirPresentOwnerOnly,
         Key::DoctorDirMissing,
         Key::DoctorDirNotADirectory,

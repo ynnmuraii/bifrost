@@ -20,6 +20,7 @@
 use std::os::unix::net::UnixStream;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::remote_desktop::{
@@ -37,6 +38,7 @@ use reis::event::{self, DeviceCapability, EiEvent};
 use crate::capture::portal_versions;
 use crate::compositor::{compositor_signature, portal_interfaces, Compositor, PortalVersions};
 use crate::grant::PortalGrant;
+use crate::relative::RelativeCursor;
 use crate::{map_portal_error, BackendInfo, WaylandError, REMOTE_DESKTOP_INTERFACE};
 
 /// `ConnectToEIS` requires version 2 of the RemoteDesktop interface.
@@ -324,7 +326,7 @@ pub struct WaylandInjector {
     /// The portal's own answer from `Start`: `clipboard_enabled`.
     clipboard_enabled: bool,
     connection: event::Connection,
-    events: EiStream,
+    events: Option<EiStream>,
     devices: Vec<SenderDevice>,
     selection: DeviceSelection,
     active_device: Option<usize>,
@@ -351,16 +353,37 @@ pub struct WaylandInjector {
     applied_edges: input_model::EdgeCounters,
 }
 
+enum PortalUse<'a> {
+    Runtime(Option<&'a PortalGrant>),
+    InputProbe,
+}
+
 impl WaylandInjector {
     /// Opens a `RemoteDesktop` portal session and connects to EIS through it.
     ///
     /// `grant` is a stored token (KVM-017); it is only sent when it belongs to this
     /// compositor and these portal versions.
-    pub async fn connect(grant: Option<&PortalGrant>) -> Result<Self, WaylandError> {
-        let compositor = Compositor::detect()?;
-        let versions = portal_versions().await;
-        let signature = compositor_signature(&compositor, &versions);
+    pub async fn connect(
+        compositor: Option<Compositor>,
+        versions: PortalVersions,
+        grant: Option<&PortalGrant>,
+    ) -> Result<Self, WaylandError> {
+        Self::connect_portal(compositor, versions, PortalUse::Runtime(grant)).await
+    }
 
+    /// Request input for this session only, with no clipboard or stored grant.
+    pub async fn connect_input_probe(
+        compositor: Option<Compositor>,
+        versions: PortalVersions,
+    ) -> Result<Self, WaylandError> {
+        Self::connect_portal(compositor, versions, PortalUse::InputProbe).await
+    }
+
+    async fn connect_portal(
+        compositor: Option<Compositor>,
+        versions: PortalVersions,
+        purpose: PortalUse<'_>,
+    ) -> Result<Self, WaylandError> {
         let remote_desktop = RemoteDesktop::new()
             .await
             .map_err(|error| map_portal_error(REMOTE_DESKTOP_INTERFACE, error))?;
@@ -373,10 +396,17 @@ impl WaylandInjector {
             });
         }
 
+        let (grant, persist, request_clipboard) = match purpose {
+            PortalUse::Runtime(grant) => (grant, PersistMode::ExplicitlyRevoked, true),
+            PortalUse::InputProbe => (None, PersistMode::DoNot, false),
+        };
         let restore_token = grant
             .filter(|grant| {
                 grant.portal_interface == REMOTE_DESKTOP_INTERFACE
-                    && grant.compositor_signature == signature
+                    && portal_version == versions.remote_desktop
+                    && compositor.as_ref().is_some_and(|name| {
+                        grant.compositor_signature == compositor_signature(name, &versions)
+                    })
             })
             .map(|grant| grant.token().to_owned());
 
@@ -386,18 +416,20 @@ impl WaylandInjector {
             .map_err(|error| map_portal_error(REMOTE_DESKTOP_INTERFACE, error))?;
         let select = SelectDevicesOptions::default()
             .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
-            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_persist_mode(persist)
             .set_restore_token(restore_token.as_deref());
         remote_desktop
             .select_devices(&session, select)
             .await
+            .and_then(|request| request.response())
             .map_err(|error| map_portal_error(REMOTE_DESKTOP_INTERFACE, error))?;
         // `org.freedesktop.portal.Clipboard` extends an existing session and «must be made
         // before the session starts», so the request belongs here and nowhere else. It can
         // only ever *add* a capability: a refused or absent clipboard portal leaves the
         // injection session exactly as it was, and the answer that decides the capability is
         // `clipboard_enabled` in the `Start` response below.
-        let clipboard_requested = crate::portal_clipboard::request(&session).await;
+        let clipboard_requested =
+            request_clipboard && crate::portal_clipboard::request(&session).await;
         let selected = remote_desktop
             .start(&session, None, PortalStartOptions::default())
             .await
@@ -420,7 +452,7 @@ impl WaylandInjector {
         let mut injector = Self::attach(
             context,
             InjectSource::Portal,
-            Some(compositor),
+            compositor,
             versions,
             fresh_token,
             Some(session),
@@ -560,7 +592,7 @@ impl WaylandInjector {
             clipboard_requested: false,
             clipboard_enabled: false,
             connection,
-            events: Box::pin(events),
+            events: Some(Box::pin(events)),
             devices,
             selection: DeviceSelection::default(),
             active_device: None,
@@ -598,19 +630,19 @@ impl WaylandInjector {
     /// or a device replacement, is not missed. Returns how many events were handled.
     pub async fn pump(&mut self) -> usize {
         let mut processed = 0;
-        loop {
-            // A zero-length wait still polls the stream once, so this only takes events
-            // that are already on the socket.
-            match tokio::time::timeout(Duration::ZERO, self.events.next()).await {
-                Ok(Some(Ok(event))) => {
+        while let Some(events) = self.events.as_mut() {
+            // Even a zero-duration Tokio timer can wait until the next clock tick.
+            match futures_util::poll!(events.next()) {
+                Poll::Pending => break,
+                Poll::Ready(Some(Ok(event))) => {
                     processed += 1;
                     self.handle_event(event);
                 }
-                Ok(Some(Err(error))) => {
+                Poll::Ready(Some(Err(error))) => {
                     self.ei_error = Some(error);
-                    break;
+                    self.end_stream();
                 }
-                Ok(None) | Err(_) => break,
+                Poll::Ready(None) => self.end_stream(),
             }
         }
         processed
@@ -621,8 +653,51 @@ impl WaylandInjector {
         self.applied_edges
     }
 
-    pub fn reset_applied_edges(&mut self) {
+    /// Check the actual receiver devices before acknowledging a lease. An unrelated
+    /// resumed keyboard is not proof that the absolute pointer can accept motion.
+    pub async fn prepare_inject(&mut self) -> Result<(), WaylandError> {
+        self.pump().await;
+        if self.release_target_lost || !self.is_connected() {
+            return Err(WaylandError::EiDisconnected);
+        }
+        let selected = self.selection;
+        if selected.absolute.is_none() {
+            return Err(WaylandError::NoAbsoluteRegion);
+        }
+        if [
+            selected.absolute,
+            selected.keyboard,
+            selected.button,
+            selected.scroll,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|i| !self.device_ready(i))
+        {
+            return Err(WaylandError::DevicePaused);
+        }
         self.applied_edges = input_model::EdgeCounters::default();
+        Ok(())
+    }
+
+    /// The sender socket has not ended or received a protocol disconnect.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.events.is_some() && self.connection.connection().is_alive()
+    }
+
+    fn end_stream(&mut self) {
+        self.events = None;
+        self.release_target_lost |= !self.ledger.held.is_empty();
+        self.active_device = None;
+        self.cursor = None;
+        self.devices.clear();
+        self.refresh_selection();
+    }
+
+    fn device_ready(&self, index: usize) -> bool {
+        let state = &self.devices[index];
+        state.resumed && state.device.device().is_alive()
     }
 
     /// Emulates a batch of events, each committed in its own `ei_device.frame`.
@@ -634,27 +709,49 @@ impl WaylandInjector {
     /// flush may have delivered a prefix; synthetic holds remain conservative until a
     /// later successful release flush or an observed protocol-neutralizing pause.
     pub fn inject(&mut self, events: &[InputEvent]) -> InjectOutcome {
-        self.inject_with_flush(events, event::Connection::flush)
+        self.inject_with_flush(events, None, event::Connection::flush)
+    }
+
+    /// Convert absolute positions on a relative-only device in queue order.
+    /// The caller must reset its estimate after a failed batch.
+    pub fn inject_relative(
+        &mut self,
+        events: &[InputEvent],
+        cursor: &mut RelativeCursor,
+    ) -> InjectOutcome {
+        self.inject_with_flush(events, Some(cursor), event::Connection::flush)
     }
 
     fn inject_with_flush(
         &mut self,
         events: &[InputEvent],
+        mut cursor: Option<&mut RelativeCursor>,
         flush: impl FnOnce(&event::Connection) -> Result<(), rustix::io::Errno>,
     ) -> InjectOutcome {
         let mut outcome = InjectOutcome::ok();
         self.ledger.remember_releases(events);
-        if self.release_target_lost || !self.connection.connection().is_alive() {
+        if self.release_target_lost || !self.is_connected() {
             outcome.os_error = Some(WaylandError::EiDisconnected);
             return outcome;
         }
-        for event in events {
-            match self.queue_event(*event) {
+        for &event in events {
+            let (mapped, estimate) = match (event, cursor.as_deref_mut()) {
+                (InputEvent::PointerAbsolute(position), Some(cursor)) => {
+                    let motion = cursor.move_to(position);
+                    (
+                        InputEvent::PointerRelative {
+                            dx: motion.dx,
+                            dy: motion.dy,
+                        },
+                        Some(cursor.position()),
+                    )
+                }
+                _ => (event, None),
+            };
+            match self.queue_event(mapped) {
                 Ok(actual) => {
                     outcome.applied_count += 1;
-                    if actual.is_some() {
-                        outcome.actual = actual;
-                    }
+                    outcome.actual = actual.or(estimate).or(outcome.actual);
                 }
                 Err(error) => {
                     outcome.os_error = Some(error);
@@ -671,10 +768,14 @@ impl WaylandInjector {
                 self.applied_edges.record(event);
             }
         }
+        if outcome.os_error.is_some() && cursor.is_some() {
+            outcome.actual = None;
+        }
         let now = Instant::now();
-        if self
-            .last_inject_report
-            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+        if tracing::enabled!(tracing::Level::INFO)
+            && self
+                .last_inject_report
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
         {
             self.last_inject_report = Some(now);
             let mut keys = 0;
@@ -699,7 +800,6 @@ impl WaylandInjector {
                 scrolls,
                 applied = outcome.applied_count,
                 os_error = outcome.os_error.is_some(),
-                actual_position = ?outcome.actual,
                 "EIS injection summary"
             );
         }
@@ -718,13 +818,14 @@ impl WaylandInjector {
         &mut self,
         flush: impl FnOnce(&event::Connection) -> Result<(), rustix::io::Errno>,
     ) -> InjectOutcome {
-        let events = self.ledger.releases();
         let mut outcome = InjectOutcome::ok();
-        if self.release_target_lost || !self.connection.connection().is_alive() {
-            outcome.os_error = Some(WaylandError::EiDisconnected);
+        if self.release_target_lost || !self.is_connected() {
+            if self.release_target_lost || !self.ledger.held.is_empty() {
+                outcome.os_error = Some(WaylandError::EiDisconnected);
+            }
             return outcome;
         }
-        for event in events {
+        for event in self.ledger.releases() {
             match self.queue_event(event) {
                 Ok(_) => {
                     outcome.applied_count += 1;
@@ -767,13 +868,12 @@ impl WaylandInjector {
             }
             device.resumed = false;
         }
-        let _ = self.connection.flush();
-        // Best effort write barrier; the callback is never awaited because the
-        // connection is closed immediately afterwards.
-        let _callback = self.connection.connection().sync(1);
-        let _ = self.connection.flush();
-        self.connection.connection().disconnect();
-        let _ = self.connection.flush();
+        if self.is_connected() {
+            let _ = self.connection.flush();
+            self.connection.connection().disconnect();
+            let _ = self.connection.flush();
+        }
+        self.end_stream();
         if let Some(session) = self.session.take() {
             // The clipboard stream may still hold a clone; closing is the session's own
             // `Close`, which the portal applies to the session, not to one handle.
@@ -876,10 +976,15 @@ impl WaylandInjector {
             .map_or(0, |device| device.last_serial)
     }
 
-    /// Whether a selected EIS device is resumed.
+    /// Whether the selected pointer (or keyboard on a keyboard-only seat) is resumed.
     #[must_use]
     pub fn is_resumed(&self) -> bool {
-        self.devices.iter().any(|device| device.resumed)
+        self.is_connected()
+            && self
+                .selection
+                .pointer
+                .or(self.selection.keyboard)
+                .is_some_and(|index| self.device_ready(index))
     }
 
     /// The last absolute position in a successfully flushed batch.
@@ -915,8 +1020,8 @@ impl WaylandInjector {
     /// The negotiated `ei_connection` protocol version.
     #[must_use]
     pub fn ei_protocol_version(&self) -> Option<u32> {
-        let connection = self.connection.connection();
-        connection.is_alive().then(|| connection.version())
+        self.is_connected()
+            .then(|| self.connection.connection().version())
     }
 
     /// The portal versions observed when the session was created.
@@ -941,11 +1046,10 @@ impl WaylandInjector {
                 .map_or("unknown", |compositor| compositor.as_str())
                 .to_owned(),
             portals: portal_interfaces(&self.versions),
-            has_emergency_hotkey: self.versions.global_shortcuts > 0,
-            has_portal_persistence: self.restore_token.is_some(),
-            // Handing input capture to us is the InputCapture portal's job; the peer's
-            // ability to drive it does not depend on this session.
-            has_receiver_takeover: self.versions.input_capture > 0,
+            // A portal version is neither a registered shortcut nor physical takeover.
+            has_emergency_hotkey: false,
+            has_portal_persistence: self.compositor.is_some() && self.restore_token.is_some(),
+            has_receiver_takeover: false,
             has_absolute_injection: self.capabilities().has_absolute_injection,
         }
     }
@@ -1013,13 +1117,7 @@ impl WaylandInjector {
                 self.refresh_selection();
                 self.log_selection();
             }
-            EiEvent::Disconnected(_) => {
-                self.release_target_lost |= !self.ledger.held.is_empty();
-                for state in &mut self.devices {
-                    state.resumed = false;
-                    state.emulating = false;
-                }
-            }
+            EiEvent::Disconnected(_) => self.end_stream(),
             _ => {}
         }
     }
@@ -1030,7 +1128,11 @@ impl WaylandInjector {
             .iter()
             .map(|state| DeviceOffer {
                 absolute_with_region: state.device.interface::<ei::PointerAbsolute>().is_some()
-                    && !state.device.regions().is_empty(),
+                    && state
+                        .device
+                        .regions()
+                        .iter()
+                        .any(|r| r.width > 0 && r.height > 0),
                 relative_pointer: state.device.interface::<ei::Pointer>().is_some(),
                 keyboard: state.device.interface::<ei::Keyboard>().is_some(),
                 button: state.device.interface::<ei::Button>().is_some(),
@@ -1105,11 +1207,10 @@ impl WaylandInjector {
     }
 
     fn ensure_emulating(&mut self, index: usize) -> bool {
-        let name = self.devices[index].device.name().map(str::to_owned);
-        let state = &mut self.devices[index];
-        if !state.resumed || !state.device.device().is_alive() {
+        if !self.device_ready(index) {
             return false;
         }
+        let state = &mut self.devices[index];
         if !state.emulating {
             state.sequence = state.sequence.wrapping_add(1);
             state
@@ -1119,7 +1220,7 @@ impl WaylandInjector {
             state.emulating = true;
             tracing::info!(
                 device = index,
-                name = ?name,
+                name = ?state.device.name(),
                 sequence = state.sequence,
                 "EIS device emulation started"
             );
@@ -1151,10 +1252,7 @@ impl WaylandInjector {
                 Ok(Some(position))
             }
             InputEvent::Key { key, state } => {
-                let code = hid_key_to_evdev(key).ok_or(WaylandError::UnmappedUsage {
-                    page: key.page,
-                    usage: key.usage,
-                })?;
+                let code = hid_key_to_evdev(key).ok_or(WaylandError::UnmappedUsage)?;
                 let keyboard = self
                     .keyboard
                     .as_ref()
@@ -1540,7 +1638,6 @@ mod tests {
                     | "scrolls"
                     | "applied"
                     | "os_error"
-                    | "actual_position"
             )));
         }
         let output = format!("{captured:?}");
@@ -1615,7 +1712,7 @@ mod tests {
         // A failed client flush may have sent any prefix; retrying release must
         // still queue an Up. `applied_count` stays the queued prefix; only the
         // release counters require a successful flush.
-        let failed = injector.inject_with_flush(&click, |_| Err(rustix::io::Errno::AGAIN));
+        let failed = injector.inject_with_flush(&click, None, |_| Err(rustix::io::Errno::AGAIN));
         assert_eq!(
             failed.applied_count, 2,
             "both edges were queued before flush failed"
@@ -1707,8 +1804,9 @@ mod tests {
             let mut scroll_device = None;
             let mut keys = Vec::new();
             let mut scrolls: Vec<(bool, i32, i32)> = Vec::new();
+            let mut motions = Vec::new();
             let mut frames = 0usize;
-            while scrolls.len() < 4 || keys.len() < 7 || frames < 11 {
+            while scrolls.len() < 4 || keys.len() < 7 || motions.len() < 2 || frames < 13 {
                 context.read().expect("read client requests");
                 while let Some(request) = context.pending_request() {
                     let reis::PendingRequestResult::Request(request) = request else {
@@ -1723,9 +1821,10 @@ mod tests {
                                         Some("test pointer"),
                                         eis::device::DeviceType::Virtual,
                                         DeviceCapability::Pointer
+                                            | DeviceCapability::PointerAbsolute
                                             | DeviceCapability::Button
                                             | DeviceCapability::Scroll,
-                                        |_| {},
+                                        |dev| dev.device().region(0, 0, 100, 80, 1.0),
                                     );
                                     scroll_device = Some(pointer.clone());
                                     pointer.resumed();
@@ -1739,6 +1838,7 @@ mod tests {
                                 }
                                 EisRequest::Ready(ready) => ready.device.resumed(),
                                 EisRequest::KeyboardKey(key) => keys.push((key.key, key.state)),
+                                EisRequest::PointerMotion(motion) => motions.push((motion.dx,motion.dy)),
                                 EisRequest::ScrollDiscrete(scroll) => scrolls.push((
                                     Some(&scroll.device) == scroll_device.as_ref(),
                                     scroll.discrete_dx,
@@ -1758,6 +1858,7 @@ mod tests {
                         let _ = requests.handle().add_seat(
                             Some("test seat"),
                             DeviceCapability::Pointer
+                                | DeviceCapability::PointerAbsolute
                                 | DeviceCapability::Keyboard
                                 | DeviceCapability::Button
                                 | DeviceCapability::Scroll,
@@ -1768,7 +1869,7 @@ mod tests {
                 context.flush().expect("flush server");
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            (scrolls, keys, frames)
+            (scrolls, keys, motions, frames)
         });
         let mut injector = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -1789,6 +1890,19 @@ mod tests {
             Some(0),
             "the scroll-capable pointer device is the one to emulate"
         );
+        assert!(
+            futures_util::poll!(std::pin::pin!(injector.pump())).is_ready(),
+            "idle pumping must not sleep"
+        );
+        injector.prepare_inject().await.expect("active receiver");
+        injector.devices[0].resumed = false;
+        assert!(!injector.is_resumed(), "the keyboard alone is insufficient");
+        assert!(matches!(
+            injector.prepare_inject().await,
+            Err(super::WaylandError::DevicePaused)
+        ));
+        injector.devices[0].resumed = true;
+        injector.prepare_inject().await.expect("pointer resumed");
         // One detent up, then two half detents (one detent), then a detent right, then one
         // detent down: four requests, each in its own frame.
         for event in [
@@ -1814,9 +1928,10 @@ mod tests {
             key: HidKey::keyboard(4),
             state,
         };
-        let failed = injector.inject_with_flush(&[key(KeyState::Down), key(KeyState::Up)], |_| {
-            Err(rustix::io::Errno::AGAIN)
-        });
+        let failed =
+            injector.inject_with_flush(&[key(KeyState::Down), key(KeyState::Up)], None, |_| {
+                Err(rustix::io::Errno::AGAIN)
+            });
         assert_eq!(
             failed.applied_count, 2,
             "edges were queued before flush failed"
@@ -1833,7 +1948,22 @@ mod tests {
         let released = injector.release_all();
         assert!(released.os_error.is_none());
         assert_eq!((released.released_keys, released.released_buttons), (1, 0));
-        let (scrolls, keys, frames) =
+        let (mut cursor, _) = crate::RelativeCursor::enter(crate::RelativeBounds {
+            x: -20,
+            y: 0,
+            width: 100,
+            height: 80,
+        });
+        let result = injector.inject_relative(
+            &[
+                InputEvent::PointerAbsolute(Position::new(0.0, 10.0)),
+                InputEvent::PointerAbsolute(Position::new(110.0, 6.0)),
+            ],
+            &mut cursor,
+        );
+        assert!(result.is_ok());
+        assert_eq!(result.actual, Some(Position::new(79.0, 6.0)));
+        let (scrolls, keys, motions, frames) =
             tokio::time::timeout(std::time::Duration::from_secs(3), server)
                 .await
                 .expect("bounded server observation")
@@ -1863,9 +1993,38 @@ mod tests {
                 (30, Released),
             ]
         );
+        assert_eq!(motions, [(20.0, 10.0), (79.0, -4.0)]);
         assert_eq!(
-            frames, 11,
-            "each emulated scroll and key edge has its own frame"
+            frames, 13,
+            "each emulated scroll, key edge and translated motion has its own frame"
+        );
+        // The socket closed without an explicit Disconnected. Never re-poll its EOF or
+        // acknowledge a new lease on the strength of the last DeviceResumed.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while injector.is_connected() {
+                injector.pump().await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("EIS server closure must reach the sender");
+        assert!(!injector.is_resumed());
+        assert_eq!(injector.ei_protocol_version(), None);
+        assert!(matches!(
+            injector.prepare_inject().await,
+            Err(super::WaylandError::EiDisconnected)
+        ));
+        assert_eq!(injector.pump().await, 0);
+        assert!(injector.release_all().is_ok(), "no holds were outstanding");
+        let attempted = injector.inject(&[key(KeyState::Up)]);
+        assert_eq!(attempted.applied_count, 0);
+        assert!(matches!(
+            attempted.os_error,
+            Some(super::WaylandError::EiDisconnected)
+        ));
+        assert!(
+            !injector.release_all().is_ok(),
+            "unconfirmed recovery must stay failed"
         );
     }
 

@@ -107,14 +107,6 @@ impl Timing {
                 expected: "> 0",
             });
         }
-        // A challenge interval of 0 would issue challenges in a busy loop.
-        if self.challenge_interval_ms() == 0 {
-            return Err(ConfigError {
-                field: "lease_ttl_ms",
-                value: self.lease_ttl_ms,
-                expected: ">= 5 so that lease_ttl/5 is a usable challenge period",
-            });
-        }
         Ok(())
     }
 }

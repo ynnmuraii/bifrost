@@ -835,9 +835,9 @@ pub fn error_code(code: &str) -> fr::ErrorCode {
         "CAPTURE_FAILED" | "QUEUE_OVERFLOW" | "STARTUP_ONLY" | "HOTKEY_UNAVAILABLE" => {
             fr::ErrorCode::CaptureFailed
         }
+        "INJECTION_FAILED" | ::ipc::agent::PORTAL_INJECTION_LOST => fr::ErrorCode::InjectionFailed,
         code if code.starts_with("PORTAL_") => fr::ErrorCode::CaptureFailed,
         "UNSUPPORTED_SESSION" => fr::ErrorCode::UnsupportedSession,
-        "INJECTION_FAILED" => fr::ErrorCode::InjectionFailed,
         "AGENT_LOST" => fr::ErrorCode::AgentLost,
         _ => fr::ErrorCode::InvalidFrame,
     }
@@ -949,6 +949,7 @@ pub fn agent_frame_name(frame: &ipc::agent_frame::Msg) -> &'static str {
         Msg::EdgeFx(_) => "EdgeFx",
         Msg::SetEffects(_) => "SetEffects",
         Msg::SetHotkeys(_) => "SetHotkeys",
+        Msg::PortalClipboardPolicy(_) => "PortalClipboardPolicy",
         Msg::HotkeysResult(_) => "HotkeysResult",
         Msg::HotkeyPressed(_) => "HotkeyPressed",
         Msg::GameGuardSignals(_) => "GameGuardSignals",
@@ -1927,6 +1928,10 @@ mod contract_tests {
         );
         assert_eq!(
             error_code("INJECTION_FAILED"),
+            fr::ErrorCode::InjectionFailed
+        );
+        assert_eq!(
+            error_code(::ipc::agent::PORTAL_INJECTION_LOST),
             fr::ErrorCode::InjectionFailed
         );
         assert_eq!(error_code("AGENT_LOST"), fr::ErrorCode::AgentLost);

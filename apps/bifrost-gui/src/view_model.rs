@@ -292,6 +292,8 @@ pub enum Request {
     SetClipboard,
     /// Persist `[clipboard].images` and apply it live.
     SetClipboardImages,
+    /// Allow or refuse local portal reads without a secrecy hint.
+    SetPortalClipboardText,
     /// Persist LAN discovery through the core.
     SetDiscovery,
     SetGameGuard,
@@ -342,6 +344,7 @@ impl Request {
             Request::RegisterUpdateCoordinator => text(lang, Key::State),
             Request::SetClipboard => text(lang, Key::TheClipboard),
             Request::SetClipboardImages => text(lang, Key::Images),
+            Request::SetPortalClipboardText => text(lang, Key::PortalClipboardText),
             Request::SetDiscovery => text(lang, Key::LanDiscovery),
             Request::SetGameGuard => text(lang, Key::GameMode),
             Request::GetClipboardHistory => text(lang, Key::TheClipboardHistory),
@@ -438,6 +441,7 @@ pub struct LocalConfig {
     pub port_input: u16,
     /// `[network].listen_address` — «Адрес этого компьютера в локальной сети».
     pub listen_address: String,
+    pub automatic_lan: bool,
     /// `[discovery].enabled`, until the core publishes its authoritative status.
     pub discovery_enabled: bool,
     /// `[pairing].accept_requests`, until core publishes authoritative status.
@@ -467,6 +471,7 @@ impl Default for LocalConfig {
             display_name: "Workstation".to_owned(),
             port_input: 47901,
             listen_address: String::new(),
+            automatic_lan: false,
             discovery_enabled: true,
             accept_pairing_requests: true,
             config_file: PathBuf::new(),
@@ -494,7 +499,9 @@ impl LocalConfig {
             Ok(loaded) => {
                 config.display_name = loaded.node.display_name.clone();
                 config.port_input = loaded.network.port_input;
-                config.listen_address = loaded.network.listen_address.clone();
+                config.listen_address = loaded.network.listen_address;
+                config.automatic_lan = loaded.network.listen_adapter.as_deref()
+                    == Some(config::first_run::AUTO_ADAPTER);
                 config.discovery_enabled = loaded.discovery.enabled;
                 config.accept_pairing_requests = loaded.pairing.accept_requests;
             }
@@ -821,21 +828,25 @@ impl Lan {
     }
 
     /// The picked address, or the valid configured address, or a replacement for a bad one.
-    pub fn selected(&self, current: &str) -> Option<String> {
-        let options = self.options(current);
-        if let Some(choice) = self
-            .choice
-            .as_ref()
-            .filter(|choice| options.contains(choice))
-        {
-            return Some(choice.clone());
+    pub fn selected<'a>(&'a self, current: &'a str) -> Option<&'a str> {
+        if let Some(choice) = self.choice.as_deref() {
+            if choice == config::first_run::AUTO_ADAPTER
+                || (is_lan_address(choice)
+                    && (choice == current || self.candidates.iter().any(|c| c == choice)))
+            {
+                return Some(choice);
+            }
         }
-        if options.iter().any(|option| option == current) {
-            return Some(current.to_owned());
+        if current == config::first_run::AUTO_ADAPTER || is_lan_address(current) {
+            return Some(current);
         }
-        (!current.is_empty())
-            .then(|| options.into_iter().next())
-            .flatten()
+        if current.is_empty() {
+            return None;
+        }
+        self.candidates
+            .iter()
+            .find(|c| is_lan_address(c))
+            .map(String::as_str)
     }
 }
 
@@ -2032,6 +2043,7 @@ impl ViewModel {
                 request,
                 Request::SetClipboard
                     | Request::SetClipboardImages
+                    | Request::SetPortalClipboardText
                     | Request::SetClipboardPolicy
                     | Request::SetAppearance
                     | Request::SetDiscovery
@@ -2065,6 +2077,7 @@ impl ViewModel {
                 }
                 Request::SetClipboardPolicy
                 | Request::SetClipboardImages
+                | Request::SetPortalClipboardText
                 | Request::SetAppearance
                 | Request::SetDiscovery
                 | Request::SetPairingRequests
@@ -2468,7 +2481,9 @@ impl ViewModel {
     pub fn agent_degraded_reason(&self) -> Option<&str> {
         let lang = self.look.language;
         let status = self.status.as_ref()?;
-        if !status.agent_degraded_reason.is_empty() {
+        if status.agent_degraded_reason == ::ipc::agent::PORTAL_INJECTION_LOST {
+            Some(text(lang, Key::WaylandInputDisconnected))
+        } else if !status.agent_degraded_reason.is_empty() {
             Some(status.agent_degraded_reason.as_str())
         } else if status.agent_restart_circuit_open {
             Some(text(lang, Key::TheInputServiceIsStopped))
@@ -2834,6 +2849,13 @@ impl ViewModel {
         }
     }
 
+    pub fn selected_listener(&self) -> Option<&str> {
+        if self.config.automatic_lan && self.settings.lan.choice.is_none() {
+            return Some(config::first_run::AUTO_ADAPTER);
+        }
+        self.settings.lan.selected(&self.config.listen_address)
+    }
+
     /// «Применить» on the LAN address: writes `network.listen_address`, says what happened.
     ///
     /// The write goes through the config crate's own writer (`first_run::set_listen_address`),
@@ -2842,26 +2864,32 @@ impl ViewModel {
     /// rather than guessed at, and a failed write is a sentence with the reason in it.
     fn apply_lan_address(&mut self) {
         let lang = self.look.language;
-        let current = self.config.listen_address.clone();
-        let chosen = self.settings.lan.selected(&current).unwrap_or_default();
-        let Some(address) = chosen.parse::<std::net::Ipv4Addr>().ok() else {
+        let chosen = self.selected_listener().unwrap_or_default();
+        let automatic = chosen == config::first_run::AUTO_ADAPTER;
+        let address = chosen.parse::<std::net::Ipv4Addr>().ok();
+        if !automatic && address.is_none() {
             self.settings.lan.applied = Some(Outcome::failed(text(
                 lang,
                 Key::NoAddressIsSelectedPickOneInTheListAndPressApplyAgain,
             )));
             return;
-        };
-        let Some(paths) = self.config.paths.clone() else {
+        }
+        let Some(paths) = self.config.paths.as_ref() else {
             self.settings.lan.applied = Some(Outcome::failed(text(
                 lang,
                 Key::TheSettingsDirectoriesAreUnknownRestartTheWindowWithoutSpecialFlags,
             )));
             return;
         };
-        match config::first_run::set_listen_address(&paths, address) {
-            Ok(()) => {
+        let result = match address {
+            Some(ip) => config::first_run::set_listen_address(paths, ip).map(|()| ip),
+            None => config::first_run::set_automatic_listener(paths),
+        };
+        match result {
+            Ok(address) => {
                 self.push_log(format!("Адрес этого компьютера: {address}"));
                 self.config.listen_address = address.to_string();
+                self.config.automatic_lan = automatic;
                 self.settings.lan.choice = None;
                 self.settings.lan.applied = Some(Outcome::done(text(lang, Key::TheAddressIsSaved)));
             }
@@ -2964,6 +2992,8 @@ pub enum Action {
     SetClipboard(bool),
     /// Allow or refuse PNG images through the shared clipboard.
     SetClipboardImages(bool),
+    /// Allow or refuse text with no secrecy hint on the local portal.
+    SetPortalClipboardText(bool),
     /// Persist routing mode and the current service-owned settling delay.
     SetClipboardPolicy {
         policy: String,
@@ -3225,6 +3255,12 @@ impl Action {
             Action::SetClipboardImages(enabled) => (
                 Request::SetClipboardImages,
                 Msg::SetClipboardImages(ipc::SetClipboardImages { enabled: *enabled }),
+            ),
+            Action::SetPortalClipboardText(allow) => (
+                Request::SetPortalClipboardText,
+                Msg::SetPortalClipboardText(ipc::SetPortalClipboardText {
+                    allow_unclassified: *allow,
+                }),
             ),
             Action::SetClipboardPolicy { policy, settle_ms } => (
                 Request::SetClipboardPolicy,
@@ -4449,6 +4485,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::UpdateTopology(_) => "UpdateTopology",
         Msg::SetClipboard(_) => "SetClipboard",
         Msg::SetClipboardImages(_) => "SetClipboardImages",
+        Msg::SetPortalClipboardText(_) => "SetPortalClipboardText",
         Msg::SetClipboardPolicy(_) => "SetClipboardPolicy",
         Msg::SendClipboardHistoryItem(_) => "SendClipboardHistoryItem",
         Msg::SetDiscovery(_) => "SetDiscovery",
@@ -4542,6 +4579,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::RegisterUpdateCoordinator => text(lang, Key::TheCoreAnswered).to_owned(),
         Request::SetClipboard => text(lang, Key::TheClipboardWasSwitched).to_owned(),
         Request::SetClipboardImages => text(lang, Key::Images).to_owned(),
+        Request::SetPortalClipboardText => text(lang, Key::PortalClipboardText).to_owned(),
         Request::GetClipboardHistory => text(lang, Key::TheClipboardHistoryIsRefreshed).to_owned(),
         Request::CopyClipboardHistory => text(lang, Key::TheTextIsCopied).to_owned(),
         Request::SendClipboardHistory => text(lang, Key::SendClipboardTo).to_owned(),

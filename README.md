@@ -102,14 +102,14 @@ Closing the window does not stop the core or an active session. Use the app's ex
 | Linux X11 | Capture and receive input | Pulse-compatible monitor audio/MPRIS; focused GUI PTT, not native global X11 PTT |
 | KDE Plasma ≥6.1 · Wayland | Portal receiving; outgoing switching unavailable while physical state is unknown | Pulse-compatible audio/MPRIS; current zero portal timestamps cannot prove native PTT freshness; GUI hold-to-talk remains available |
 | GNOME ≥45 · Wayland | Receive where RemoteDesktop is available; outgoing switching unavailable while physical state is unknown | Pulse-compatible audio/MPRIS; native PTT requires a present portal with verifiable fresh timestamps, not GNOME 46 |
-| wlroots-based Wayland desktops | Served by the same portal gates as any other Wayland desktop: receiving needs `RemoteDesktop ≥ 2`, capture needs `InputCapture ≥ 2`; the compositor name is not a gate. Without `RemoteDesktop ≥ 2` the node stays Local and reports the missing portal version | Pulse-compatible audio/MPRIS; native global PTT requires verifiable portal clocks, so GUI hold-to-talk remains available |
+| wlroots-based Wayland desktops | Conditional receiving via `RemoteDesktop ≥ 2` and EIS, not a separate wlroots input driver. Outgoing switching is unavailable while physical state is unknown. | Pulse-compatible audio/MPRIS; native global PTT requires verifiable portal clocks, so GUI hold-to-talk remains available |
 | macOS | Not supported | Not supported |
 
 
 ## Before you rely on it
 
 - Keep a local keyboard available and test Emergency release. On Wayland, check the shortcut status in **Keys**: a running app does not mean the portal supports that shortcut.
-- GNOME Wayland cannot share PNG clipboard images; GNOME 46 can receive input but cannot capture it for another computer. wlroots desktops are not refused by name: they are served when their desktop portal provides `RemoteDesktop ≥ 2` (and `InputCapture ≥ 2` to capture), and report the missing capability otherwise. macOS is unsupported.
+- On Wayland, a portal version is not a permission grant. Receiving needs `RemoteDesktop ≥ 2`, user consent and usable EIS devices. `InputCapture ≥ 2` alone does not establish that all physical keys and buttons are up. The compositor name never grants a capability; Xwayland is not a fallback. macOS is unsupported.
 - This is not a hard-realtime audio link. Linux monitor capture cannot exclude individual apps; microphone mute affects every app using that physical microphone.
 
 ## Technical details
@@ -171,7 +171,7 @@ No `sudo`: this installs `~/.local/bin/bifrost`, an application-menu entry and i
 
 **Settings → Start at login** creates a per-user autostart entry with `gui --login`, so login starts the core; a manual application-menu launch preserves a stopped core. For an entry created by an older version, turn this setting off and on once.
 
-Runtime: X11 works too; Wayland input sharing needs `xdg-desktop-portal` with RemoteDesktop/InputCapture and a compatible backend (KDE Plasma ≥6.1 or GNOME ≥45). The GitHub Linux build targets **glibc 2.35 or newer** (Ubuntu 22.04 baseline); older distributions should build from source. Allow **TCP 47901/47902 + UDP 47902 (discovery)** on your LAN firewall. UDP 47902 is separate from TCP 47902 clipboard; discovery does not require enabling clipboard. Shared audio usually needs no extra UDP rule on stateful LAN firewalls after the pinned TCP link; TCP 47901 must be reachable in at least one direction. If path validation fails, allow **UDP 47903 from the Source's LAN address on the Listener** (or `audio.media_port`). Bifrost adds no firewall rules; AP/client isolation and VPN policy still apply.
+Runtime: X11 needs XTEST, XInput2 and RandR. A Wayland receiver can work without InputCapture when RemoteDesktop and EIS are available. The GitHub Linux build targets **glibc 2.35 or newer** (Ubuntu 22.04 baseline); older distributions should build from source. Allow **TCP 47901/47902 + UDP 47902 (discovery)** on your LAN firewall. UDP 47902 is separate from TCP 47902 clipboard; discovery does not require enabling clipboard. Shared audio usually needs no extra UDP rule on stateful LAN firewalls after the pinned TCP link; TCP 47901 must be reachable in at least one direction. If path validation fails, allow **UDP 47903 from the Source's LAN address on the Listener** (or `audio.media_port`). Bifrost adds no firewall rules; AP/client isolation and VPN policy still apply.
 
 **Local IPC directory on Linux.** The window, the tray and the core talk over Unix sockets in a per-user directory, mode 0700, with the socket at 0600 and a same-user check on every connection. The documented socket path is `<runtime base>/bifrost/gui.sock` — one `bifrost` level, never two — and the runtime base is resolved in this order:
 
@@ -181,6 +181,8 @@ Runtime: X11 works too; Wayland input sharing needs `xdg-desktop-portal` with Re
 4. otherwise Bifrost refuses to start local IPC and says so, instead of guessing another location.
 
 An explicit `--runtime-dir` or `--root DIR` keeps its meaning: the override wins, and `run/` under `--root` gets exactly one `bifrost` level. **Because the socket path changed, a running core and its window/tray must be restarted together** — an old core still binds the previous path and a new window will not find it. Windows is unaffected: it uses a named pipe and has no runtime directory.
+
+`gui.sock` and `ctl.sock` are core endpoints. A second launch contacts `gui-instance.sock` or `tray-instance.sock`, never the core's protobuf socket.
 
 ## Pairing & clipboard
 
@@ -213,13 +215,17 @@ Directory overrides are handled separately: `--state-dir` or `--runtime-dir` doe
 
 **Clipboard destinations:** sharing is opt-in; once enabled, `clipboard.policy = "follow"` is the default. Copying keeps text on its origin until the cursor settles on another computer (first key/button press or `clipboard.settle_ms`, default 700 ms, clamped to 200–3000). Passing through a screen does not overwrite its clipboard. History’s **Send to…** sends only to the chosen online trusted computer; sending the current copied item stops it following until the next copy. Sending an older row leaves the current carry intact. Settings can restore `"broadcast"` for copies made on this computer; the source’s policy applies even when the keyboard is on another computer. Secret-marked text is never carried or stored.
 
-**Secret filtering and the desktop-portal clipboard.** `[clipboard] skip_secret_marked` (default `true`) refuses content a password manager marked as a secret. On GNOME Wayland the clipboard is reachable only through the `org.freedesktop.portal.Clipboard` portal, which has no way to say whether a copy is a secret, so every portal copy is treated as secret and **nothing is sent** while the filter is on — the copy is refused before its bytes are read. Set `skip_secret_marked = false` in `config.toml` on that computer if you accept carrying such content; the default is deliberately conservative and the refusal is not a defect.
+**Receiving text on GNOME but unable to send it?** The Wayland portal often cannot tell whether local text is secret. Bifrost receives text but does not read unclassified copies by default. **Unmarked passwords may reach other computers and clipboard history.** If you accept that risk, on the copying computer open **Clipboard → Sending text → Allow** with sharing on, then copy again. **Block** revokes permission immediately. Neither action requires a restart. The switch is only shown for the portal reader and saves `[clipboard].allow_unclassified_portal_text`. Turning off sharing stops reads. Marked secrets and unreadable hints are always refused; `skip_secret_marked = false` grants no permission. This does not enable PNG or change the Windows, X11 or data-control rules.
+
+GNOME can offer the same text again without its security label when an app closes. After a blocked copy, Bifrost ignores plain text offered in a single format until an app supplies a new set of formats or Bifrost receives another item. This prevents a restored password from being sent as a new copy. A real copy from a single-format app may also be skipped in this case.
 
 For routed input, capable peers acknowledge application before the first press is released (up to 150 ms). Native local input is never held: observed key/button presses or the dwell trigger delivery, and an explicit return to local triggers it immediately. Wayland may not expose local key presses, so an automatic return there uses the dwell. Pasting locally before the transfer completes can still paste the previous clipboard, especially with large text.
 
 If ownership changes while a clipboard-follow delivery is being requested, the former owner is refused and the current item can be requested again on a later entry.
 
 **Clipboard images:** supported on Windows, X11 and KDE Wayland with data-control; GNOME Wayland remains unsupported. Enable clipboard sharing and its separate image option on both computers (`clipboard.images`, off by default). Linux passes PNG through unchanged; Windows converts DIB images locally and publishes PNG + DIBV5 on apply. Text wins when an item also contains text, and secret-marked images are refused before image reads. The default PNG limit is 16 MiB (configurable up to 32 MiB), with a separate default rate of 8 MiB/s. Images follow the same destination policy but never enter history. Windows native decode is bounded to 16384 pixels per axis and 128 MiB of RGBA; additional APNG frames are rejected there.
+
+**Settings → LAN address.** Selecting an address pins its adapter when the OS supplies an identity. After DHCP, Bifrost accepts a single replacement on that adapter in the same `/24`, not just any address in that subnet. A legacy profile learns the pin while the original address is present. If the address is already gone, the adapter changed or Linux randomized its hardware address, select the address again. **Auto (no VPN)** explicitly allows another eligible LAN adapter. VPN addresses remain manual. With no suitable LAN on first run, Bifrost listens only on loopback until you select an address.
 
 **Discovery and privacy:** discovery and advertising are on by default (`[discovery] enabled = true`, `advertise = true`). Settings lets you turn discovery off; set `advertise = false` in `config.toml` to search without announcing this computer. Names, node IDs, OS metadata, listen ports and pairing availability are visible to other computers on the selected LAN, not encrypted or proof of trust. No secrets, pairing codes, keystrokes or clipboard content are advertised. Pairing still requires matching codes on both computers; changed addresses are used for trusted peers only after pinned mTLS verifies the expected identity, never to replace a live link.
 
@@ -287,6 +293,10 @@ Linux artwork opens relative to held directory descriptors without following sym
 <details>
 <summary>Input reliability, diagnostics and game mode</summary>
 
+`bifrost doctor` inspects the session, profile, running core and ports. Use `--lang en` or `--lang ru` for text or `--json` for a versioned report. Exit codes: 0 without failed checks, 1 with failures, 2 for invalid options. The command reads legacy directories and valid backups in place, without migrating the profile or creating runtime directories. It does not open input devices or ask for desktop permissions.
+
+The last adopted owner and the highest observed claim number are saved separately when they differ. A pending transfer cannot assign its number to the previous owner. Older profiles use the saved pair as the initial counter; an already incorrect pair cannot be identified from that file alone. Before a downgrade keep a compatible profile backup: older versions reject unfamiliar settings.
+
 The input lease defaults to `timing.lease_ttl_ms = 1000` (allowed range 300–1000 ms). Challenges run every `min(TTL/5, 100 ms)`, or 100 ms by default. This fixed budget accommodates a 500 ms TCP stall when renewals resume in time; it cannot guarantee survival through unlimited loss. There is no grace period or adaptive extension: core and agent deadlines stay anchored to challenge issuance plus TTL. The control-return bound is TTL + 100 ms scheduling allowance (1100 ms by default); repeat guard (150 ms) and agent core-silence timeout (300 ms) are unchanged.
 
 ### Input reliability in 0.4.0
@@ -307,6 +317,8 @@ Input still shares one reliable TLS/TCP stream: packet loss can cause retransmis
 
 <details>
 <summary>Command line and building from source</summary>
+
+`bifrost status` checks the local service. `bifrost quit` asks it to release input, stop its agent and save pending changes. `OK stopping` means the request was accepted. Wait for the service process to exit before restarting it. Put `--root DIR` before the command to target a separate profile.
 
 ## Windows command line
 

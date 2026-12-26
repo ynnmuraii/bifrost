@@ -20,6 +20,7 @@
 //! the vocabulary the GUI uses for a degradation. The stream itself is driven by
 //! [`crate::portal_clipboard`] on the session the backend already opened.
 
+#[cfg(any(test, target_os = "linux"))]
 use clipboard::Marker;
 
 /// Why the clipboard is not available.
@@ -163,42 +164,26 @@ pub const fn availability_for(
 
 /// The secret markers a portal clipboard reading carries (KVM-041, decision 4).
 ///
-/// `org.freedesktop.portal.Clipboard` has **no** concealed/transient hint: the selection is
-/// described only by its MIME types, and GNOME's implementation adds nothing a password
-/// manager can mark. A portal reading therefore cannot establish that the content is *not* a
-/// secret, and the one place where precision and safety disagree is resolved conservatively:
-///
-/// * a selection that offers the KDE hint is classified by that hint's value, exactly as the
-///   `ext-data-control-v1` and X11 adapters classify it — [`Marker::KdeSecret`], including
-///   the unreadable-value case;
-/// * **every other** portal selection is marked [`Marker::PortalSecret`], because nothing in
-///   the portal's own vocabulary says it is safe to carry.
-///
-/// The consequence is deliberate and must be stated wherever this capability is shown: with
-/// the default `skip_secret_marked = true` the policy refuses **all** portal clipboard
-/// content, so on a compositor whose only route is the portal the feature stays off until the
-/// user explicitly turns the secret filter off. `crates/clipboard`'s rejection rules are
-/// untouched — this function only supplies the marker the portal never gives.
-#[must_use]
-pub fn portal_markers(offered_kde_hint: bool, hint_value: Option<&[u8]>) -> Vec<Marker> {
+/// Absence of a hint is different from an offered but unreadable hint. Only
+/// the former can be authorized by the explicit portal-text preference.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn portal_markers(
+    offered_kde_hint: bool,
+    hint_value: Option<&[u8]>,
+    allow_unclassified: bool,
+) -> Vec<Marker> {
     if offered_kde_hint {
-        // The hint is the one documented signal the portal can carry, so it decides.
-        return crate::selection::kde_hint_marker(offered_kde_hint, hint_value)
+        let readable =
+            hint_value.filter(|bytes| !bytes.is_empty() && std::str::from_utf8(bytes).is_ok());
+        return crate::selection::kde_hint_marker(true, readable)
             .into_iter()
             .collect();
     }
-    // No hint at all: secret-ness cannot be established, so it is treated as secret.
-    vec![Marker::PortalSecret]
-}
-
-/// Whether a portal reading may be offered to the policy at all.
-///
-/// `false` means the portal gave no signal that the content is safe to carry, which is the
-/// honest answer for a route with no concealed/transient vocabulary; the caller reports the
-/// copy as refused instead of silently sending it.
-#[must_use]
-pub fn portal_content_is_carriable(markers: &[Marker]) -> bool {
-    markers.is_empty()
+    if allow_unclassified {
+        Vec::new()
+    } else {
+        vec![Marker::PortalSecret]
+    }
 }
 
 #[cfg(test)]
@@ -299,65 +284,24 @@ mod tests {
         }
     }
 
-    /// Decision 4: the portal has no concealed/transient vocabulary, so secret-ness that
-    /// cannot be established is treated as secret. The KDE hint — the one documented signal
-    /// the portal can carry — still decides when the selection offers it.
     #[test]
-    fn a_portal_reading_without_a_hint_is_marked_secret() {
-        // No hint at all: nothing says this is safe to carry, so it is marked.
-        assert_eq!(portal_markers(false, None), vec![Marker::PortalSecret]);
+    fn only_a_missing_hint_can_be_allowed_by_the_portal_opt_in() {
         assert_eq!(
-            portal_markers(false, Some(b"secret")),
-            vec![Marker::PortalSecret],
-            "a value that was never offered is not a hint"
+            portal_markers(false, None, false),
+            vec![Marker::PortalSecret]
         );
-        // The hint decides when it was offered, exactly as on data-control and X11.
-        assert_eq!(
-            portal_markers(true, Some(b"secret")),
-            vec![Marker::KdeSecret]
-        );
-        assert_eq!(portal_markers(true, None), vec![Marker::KdeSecret]);
-        assert_eq!(
-            portal_markers(true, Some(b"clipboard")),
-            Vec::<Marker>::new(),
-            "an explicit non-secret hint is the one way a portal copy is carriable"
-        );
-    }
-
-    /// The marker is what the policy refuses: nothing in `crates/clipboard` changed, so a
-    /// marked reading is refused by the existing rule and an unmarked one is not.
-    #[test]
-    fn the_conservative_marker_is_what_the_existing_policy_refuses() {
-        let policy = clipboard::Policy {
-            enabled: true,
-            skip_secret_marked: true,
-            ..clipboard::Policy::default()
-        };
-        for markers in [
-            portal_markers(false, None),
-            portal_markers(true, Some(b"secret")),
-            portal_markers(true, None),
-        ] {
-            let content = clipboard::Content {
-                kind: clipboard::ContentKind::Text,
-                bytes: 11,
-                markers,
-            };
-            assert_eq!(
-                policy.decide(&content),
-                clipboard::Decision::Refuse(clipboard::ClipboardError::Secret)
-            );
-            assert!(!portal_content_is_carriable(&content.markers));
+        assert!(portal_markers(false, None, true).is_empty());
+        for allow in [false, true] {
+            for hint in [
+                None,
+                Some(b"secret".as_slice()),
+                Some(b"SECRET\0"),
+                Some(b""),
+                Some(b"\xff"),
+            ] {
+                assert_eq!(portal_markers(true, hint, allow), vec![Marker::KdeSecret]);
+            }
+            assert!(portal_markers(true, Some(b"clipboard"), allow).is_empty());
         }
-        let carriable = portal_markers(true, Some(b"clipboard"));
-        assert!(portal_content_is_carriable(&carriable));
-        assert_eq!(
-            policy.decide(&clipboard::Content {
-                kind: clipboard::ContentKind::Text,
-                bytes: 11,
-                markers: carriable,
-            }),
-            clipboard::Decision::Send
-        );
     }
 }

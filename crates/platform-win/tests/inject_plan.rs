@@ -139,7 +139,6 @@ fn planning_preserves_key_edges_buttons_motion_and_unmapped_slots() {
     assert_eq!(planned.record_count(), 16);
     assert_eq!(planned.unmapped_count(), 2);
     assert_eq!(planned.motion_count(), 2);
-    assert_eq!(planned.owner, (0..16).collect::<Vec<_>>());
     assert_eq!(&planned.per_event[..16], &[1; 16]);
     assert_eq!(&planned.per_event[16..], &[0, 0]);
     assert_eq!(planned.per_event.len(), events.len());
@@ -176,7 +175,6 @@ fn wheel_plans_keep_axis_sign_and_omit_only_zero_axes() {
             let planned = plan(&[InputEvent::Scroll { h120, v120 }], DESKTOP);
             let count = usize::from(h120 != 0) + usize::from(v120 != 0);
             assert_eq!(planned.record_count(), count);
-            assert_eq!(planned.owner, vec![0; count]);
             assert_eq!(planned.per_event, vec![count as u8]);
             assert_eq!(planned.unmapped_count(), usize::from(count == 0));
             assert_eq!(planned.motion_count(), 0);
@@ -209,27 +207,22 @@ fn accounting_conserves_events_for_every_accept_count_and_small_batch() {
         for mut encoding in 0..4usize.pow(len) {
             let mut events = Vec::new();
             let mut unmapped = Vec::new();
+            let mut counts = Vec::new();
             for index in 0..len as usize {
                 let choice = encoding % 4;
                 encoding /= 4;
                 events.push(choices[choice]);
+                counts.push([0u8, 0, 1, 2][choice]);
                 if choice < 2 {
                     unmapped.push(index);
                 }
             }
             let planned = plan(&events, DESKTOP);
-            assert_eq!(planned.owner.len(), planned.record_count());
-            assert_eq!(planned.per_event.len(), events.len());
-            for (index, &count) in planned.per_event.iter().enumerate() {
-                assert_eq!(
-                    planned
-                        .owner
-                        .iter()
-                        .filter(|&&owner| owner == index)
-                        .count(),
-                    usize::from(count)
-                );
-            }
+            assert_eq!(planned.per_event, counts);
+            assert_eq!(
+                planned.record_count(),
+                counts.iter().map(|&n| usize::from(n)).sum::<usize>()
+            );
             assert_eq!(account(&planned, 0), (0, (0..events.len()).collect()));
             let complete = (events.len() - unmapped.len(), unmapped.clone());
             assert_eq!(account(&planned, planned.record_count()), complete);

@@ -1151,6 +1151,38 @@ fn update_ipc_fields_are_append_only_and_round_trip() {
 }
 
 #[test]
+fn portal_clipboard_consent_distinguishes_legacy_from_a_live_refusal() {
+    use ipc::gui_frame::Msg;
+    use prost::Message;
+
+    let legacy = ipc::Status::decode([0x28, 1].as_slice()).unwrap();
+    assert!(legacy.clipboard_enabled);
+    assert_eq!(legacy.allow_unclassified_portal_text, None);
+    for allow in [false, true] {
+        let status = ipc::Status {
+            allow_unclassified_portal_text: Some(allow),
+            ..Default::default()
+        };
+        assert_eq!(status.encode_to_vec(), [0x88, 3, u8::from(allow)]);
+        round_trip(Channel::Ipc, status);
+        let frame = ipc::GuiFrame {
+            msg: Some(Msg::SetPortalClipboardText(ipc::SetPortalClipboardText {
+                allow_unclassified: allow,
+            })),
+            ..Default::default()
+        };
+        assert_eq!(&frame.encode_to_vec()[..2], &[0xe2, 4]);
+        round_trip(Channel::Ipc, frame);
+    }
+    let copy = ipc::ClipboardChanged {
+        portal_generation: 3,
+        ..Default::default()
+    };
+    assert_eq!(copy.encode_to_vec(), [0x48, 3]);
+    round_trip(Channel::Ipc, copy);
+}
+
+#[test]
 fn clipboard_images_gui_fields_are_append_only_and_round_trip() {
     use ipc::gui_frame::Msg;
     use prost::Message;

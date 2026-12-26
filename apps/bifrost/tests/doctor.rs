@@ -197,7 +197,11 @@ fn the_real_binary_reports_a_schema_versioned_document_and_exits_by_its_verdict(
         Some(protocol::app_version()),
         "the document names the binary that produced it"
     );
-    assert_eq!(document["language"], "en", "the default language");
+    assert_eq!(
+        document["language"],
+        bifrost_gui::ui_text::Lang::from_system().code(),
+        "the default language follows the system"
+    );
 
     // 2. Every check carries the fields a script reads.
     let checks = document["checks"].as_array().expect("an array of checks");
@@ -320,6 +324,27 @@ fn a_running_core_changes_the_verdict_from_busy_to_skipped() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unreadable_control_endpoint_does_not_authorize_listener_probes() {
+    let root = unique_root("control-failed");
+    let (port, clipboard) = distinct_ports();
+    write_config(&root, port, clipboard);
+    // An ordinary file in place of the parent prevents traversal (ENOTDIR).
+    std::fs::write(root.join("run"), "not a directory").unwrap();
+    let run = doctor(&root, &["--json"]);
+    let document: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let checks = document["checks"].as_array().unwrap();
+    let running = checks.iter().find(|c| c["id"] == "core.running").unwrap();
+    assert_eq!(running["status"], "unknown");
+    let input = checks
+        .iter()
+        .find(|c| c["id"] == "core.input_listener")
+        .unwrap();
+    assert_eq!(input["data"]["probed"], false);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The human report is bilingual, and the language never changes the verdict.
 #[test]
 fn the_human_report_is_bilingual_and_the_language_never_changes_the_verdict() {
@@ -375,6 +400,43 @@ fn an_unknown_option_is_a_usage_error_and_not_a_report() {
         run.stderr
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn doctor_reports_backup_recovery_without_rewriting_the_primary() {
+    let root = unique_root("recovered");
+    let (input, clipboard) = distinct_ports();
+    write_config(&root, input, clipboard);
+    let primary = root.join("config/config.toml");
+    let backup = primary.with_extension("toml.bak");
+    std::fs::rename(&primary, &backup).unwrap();
+    let bytes = std::fs::read(&backup).unwrap();
+    for damaged in [false, true] {
+        if damaged {
+            std::fs::write(&primary, "config_version = 'private-value'").unwrap();
+        }
+        let run = doctor(&root, &["--json"]);
+        let report: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let config = checks.iter().find(|c| c["id"] == "paths.config").unwrap();
+        assert_eq!(config["status"], "warn");
+        assert_eq!(config["data"]["recovered_from_backup"], true);
+        let ports = checks.iter().find(|c| c["id"] == "core.ports").unwrap();
+        assert_eq!(ports["data"]["port_input"], input);
+        assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+        assert_eq!(primary.exists(), damaged);
+        if damaged {
+            assert_eq!(
+                std::fs::read_to_string(&primary).unwrap(),
+                "config_version = 'private-value'"
+            );
+        }
+    }
+    std::fs::remove_file(backup).unwrap();
+    let invalid = doctor(&root, &["--json"]);
+    assert_eq!(invalid.code, 1);
+    assert!(!invalid.stdout.contains("private-value"));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A trust store with a real record must show up as counts and never as its contents.

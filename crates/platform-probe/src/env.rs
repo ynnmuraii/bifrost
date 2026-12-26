@@ -4,8 +4,6 @@
 //! [`crate::probe`] module fills a snapshot from the real machine; a test fills it
 //! by hand.
 
-use std::collections::BTreeMap;
-
 /// Which operating system the snapshot describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostOs {
@@ -20,7 +18,7 @@ pub enum HostOs {
 /// portal older than the feature and a missing backend both look on D-Bus).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PortalVersions {
-    /// `org.freedesktop.portal.InputCapture` — `>= 1` for `ConnectToEIS`/`GetZones`.
+    /// `org.freedesktop.portal.InputCapture` — `>= 2` for `CreateSession2`/`Start`.
     pub input_capture: u32,
     /// `org.freedesktop.portal.RemoteDesktop` — `>= 2` for `ConnectToEIS`.
     pub remote_desktop: u32,
@@ -150,30 +148,23 @@ impl EnvSnapshot {
     pub fn from_vars<I, K, V>(host: HostOs, vars: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
-        K: Into<String>,
-        V: Into<String>,
+        K: AsRef<str>,
+        V: AsRef<str>,
     {
-        let map: BTreeMap<String, String> = vars
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect();
-        let get = |key: &str| {
-            map.get(key)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        };
-        Self {
-            host,
-            xdg_session_type: get("XDG_SESSION_TYPE"),
-            wayland_display: get("WAYLAND_DISPLAY"),
-            display: get("DISPLAY"),
-            xdg_current_desktop: get("XDG_CURRENT_DESKTOP"),
-            xdg_session_desktop: get("XDG_SESSION_DESKTOP"),
-            impl_portal_backend: None,
-            portals: PortalVersions::default(),
-            portals_queried: false,
-            x11: None,
+        let mut snapshot = Self::new(host);
+        for (key, value) in vars {
+            let slot = match key.as_ref() {
+                "XDG_SESSION_TYPE" => &mut snapshot.xdg_session_type,
+                "WAYLAND_DISPLAY" => &mut snapshot.wayland_display,
+                "DISPLAY" => &mut snapshot.display,
+                "XDG_CURRENT_DESKTOP" => &mut snapshot.xdg_current_desktop,
+                "XDG_SESSION_DESKTOP" => &mut snapshot.xdg_session_desktop,
+                _ => continue,
+            };
+            let value = value.as_ref().trim();
+            *slot = (!value.is_empty()).then(|| value.to_owned());
         }
+        snapshot
     }
 
     /// Attaches the portal versions and the impl-portal backend token.

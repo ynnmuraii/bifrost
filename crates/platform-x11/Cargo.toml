@@ -11,12 +11,12 @@ description = "Bifrost X11 backend: XTest injection and XI2 raw capture (KVM-012
 workspace = true
 
 [dependencies]
-input-model = { path = "../input-model" }
 # The marker vocabulary the adapter translates X11's secret hint into; the crate is pure, so
 # it is fine on every host (KVM-041).
 clipboard = { path = "../clipboard" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+input-model = { path = "../input-model" }
 x11rb = { version = "0.14", features = ["xtest", "xinput", "randr", "xfixes"] }
 # Safe `poll(2)` wrapper, used to give `X11Capture::next_event` a real timeout
 # without `unsafe`. x11rb already depends on rustix (same major) so this adds no

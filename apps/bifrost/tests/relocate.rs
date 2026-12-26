@@ -151,6 +151,47 @@ fn a_start_without_xdg_runtime_dir_resolves_instead_of_refusing() {
 }
 
 #[test]
+fn doctor_reports_legacy_settings_in_place_without_locks_or_migration() {
+    let root = temp_profile("doctor");
+    let roots = Roots::under(&root);
+    let path = roots.legacy(&roots.config).join("config.toml");
+    let text = "config_version = 2\n[network]\nlisten_address = '127.0.0.1'\nport_input = 49000\nport_clipboard = 49000\n";
+    write(&path, text);
+    write(&roots.legacy(&roots.state).join("existing"), "unchanged");
+    for flag in [None, Some("--data-dir")] {
+        let mut command = profile_command(&root);
+        if let Some(flag) = flag {
+            command.arg(flag).arg(root.join("custom"));
+        }
+        let output = command
+            .env("XDG_RUNTIME_DIR", root.join("runtime"))
+            .args(["doctor", "--json"])
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let ports = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "core.ports")
+            .unwrap();
+        assert_eq!(
+            ports["status"], "fail",
+            "must read the old profile's colliding ports"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        for dir in [&roots.config, &roots.data, &roots.state] {
+            assert!(!roots.app(dir).exists());
+            assert!(!dir.join(".bifrost-migration.lock").exists());
+        }
+        assert!(!root.join("runtime").exists());
+        assert!(!root.join("custom").exists());
+    }
+    cleanup(&root);
+}
+
+#[test]
 fn a_start_moves_the_legacy_profile_directory_once() {
     let root = temp_profile("moves");
     let roots = Roots::under(&root);

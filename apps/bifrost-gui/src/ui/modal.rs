@@ -846,9 +846,18 @@ fn clip_body(
     // A backend that cannot deliver the clipboard is told so by the core: the toggle is then
     // not offered at all, because a switch that does nothing is worse than no switch.
     let missing = vm.capability_missing("TEXT_CLIPBOARD");
+    let portal = vm
+        .status
+        .as_ref()
+        .and_then(|s| s.allow_unclassified_portal_text);
+    let changing_portal = vm
+        .inflight
+        .iter()
+        .any(|request| request.request == crate::view_model::Request::SetPortalClipboardText);
+    let editable =
+        vm.connection.is_connected() && pending.is_none() && !missing && !changing_portal;
     row(ui, pal, text(lang, Key::SharedClipboard), false, |ui| {
-        let enabled = vm.connection.is_connected() && pending.is_none() && !missing;
-        ui.add_enabled_ui(enabled, |ui| {
+        ui.add_enabled_ui(editable, |ui| {
             if let Some(i) = widgets::seg(
                 ui,
                 pal,
@@ -862,6 +871,8 @@ fn clip_body(
             text(lang, Key::Applying)
         } else if missing {
             text(lang, Key::ThisSystemCannotCarryTheClipboard)
+        } else if on && portal == Some(false) {
+            text(lang, Key::PortalClipboardRestricted)
         } else if on {
             text(lang, Key::TextCanBeCopiedOnOneComputerAndPastedOnTheOther)
         } else {
@@ -879,51 +890,84 @@ fn clip_body(
             );
         }
     });
-    row(ui, pal, text(lang, Key::Images), false, |ui| {
-        let images_pending = vm.settings.clipboard_images_pending;
-        let images_on = vm.clipboard_images_enabled();
-        // Policy (the file's `images`) is separate from capability: a computer whose backend
-        // cannot read or own PNG is told so and cannot switch the option on.
-        let supported = vm.clipboard_images_supported();
-        ui.add_enabled_ui(vm.clipboard_images_editable(), |ui| {
-            // Two on/off segments in one panel would share `seg`'s id; the images switch
-            // gets a scope of its own so its pill animates independently.
-            ui.push_id("clipboard-images", |ui| {
-                if let Some(i) = widgets::seg(
+    if let Some(allow) = portal {
+        row(ui, pal, text(lang, Key::PortalClipboardText), false, |ui| {
+            widgets::wrapped(
+                ui,
+                text(lang, Key::PortalClipboardRisk),
+                13.0,
+                fam::sans(),
+                pal.ink,
+            );
+            // A saved permission can be withdrawn even while sharing is off.
+            ui.add_enabled_ui(editable && (on || allow), |ui| {
+                ui.push_id("clipboard-portal", |ui| {
+                    if let Some(i) = widgets::seg(
+                        ui,
+                        pal,
+                        &[
+                            text(lang, Key::AllowPortalText),
+                            text(lang, Key::BlockPortalText),
+                        ],
+                        usize::from(!allow),
+                    ) {
+                        if (i == 0) != allow {
+                            actions.push(Action::SetPortalClipboardText(i == 0));
+                        }
+                    }
+                });
+            });
+            if changing_portal {
+                widgets::hint(ui, pal, text(lang, Key::Applying));
+            }
+        });
+    } else {
+        row(ui, pal, text(lang, Key::Images), false, |ui| {
+            let images_pending = vm.settings.clipboard_images_pending;
+            let images_on = vm.clipboard_images_enabled();
+            // Policy (the file's `images`) is separate from capability: a computer whose backend
+            // cannot read or own PNG is told so and cannot switch the option on.
+            let supported = vm.clipboard_images_supported();
+            ui.add_enabled_ui(vm.clipboard_images_editable(), |ui| {
+                // Two on/off segments in one panel would share `seg`'s id; the images switch
+                // gets a scope of its own so its pill animates independently.
+                ui.push_id("clipboard-images", |ui| {
+                    if let Some(i) = widgets::seg(
+                        ui,
+                        pal,
+                        &[text(lang, Key::On), text(lang, Key::Off)],
+                        usize::from(!images_on),
+                    ) {
+                        actions.push(Action::SetClipboardImages(i == 0));
+                    }
+                });
+            });
+            let blocking = if images_pending.is_some() {
+                Some(text(lang, Key::Applying))
+            } else if !on {
+                Some(text(lang, Key::TheSharedClipboardIsOff))
+            } else if missing {
+                Some(text(lang, Key::ThisSystemCannotCarryTheClipboard))
+            } else if !supported {
+                Some(text(lang, Key::ThisSystemCannotSendImages))
+            } else {
+                None
+            };
+            if let Some(line) = blocking {
+                widgets::wrapped(ui, line, 13.0, fam::sans(), pal.ink);
+            }
+            if on && !missing && supported && images_pending.is_none() {
+                widgets::hint(
                     ui,
                     pal,
-                    &[text(lang, Key::On), text(lang, Key::Off)],
-                    usize::from(!images_on),
-                ) {
-                    actions.push(Action::SetClipboardImages(i == 0));
-                }
-            });
+                    text(
+                        lang,
+                        Key::ImagesAreSentAsPngUpToTheConfiguredSizeAndAreNotKeptInHistory,
+                    ),
+                );
+            }
         });
-        let blocking = if images_pending.is_some() {
-            Some(text(lang, Key::Applying))
-        } else if !on {
-            Some(text(lang, Key::TheSharedClipboardIsOff))
-        } else if missing {
-            Some(text(lang, Key::ThisSystemCannotCarryTheClipboard))
-        } else if !supported {
-            Some(text(lang, Key::ThisSystemCannotSendImages))
-        } else {
-            None
-        };
-        if let Some(line) = blocking {
-            widgets::wrapped(ui, line, 13.0, fam::sans(), pal.ink);
-        }
-        if on && !missing && supported && images_pending.is_none() {
-            widgets::hint(
-                ui,
-                pal,
-                text(
-                    lang,
-                    Key::ImagesAreSentAsPngUpToTheConfiguredSizeAndAreNotKeptInHistory,
-                ),
-            );
-        }
-    });
+    }
     row(ui, pal, text(lang, Key::WhatIsCarried), false, |ui| {
         // The sentence follows the option that is actually in force and supported here.
         let images_carried = vm.clipboard_images_enabled() && vm.clipboard_images_supported();
@@ -983,11 +1027,7 @@ fn clip_body(
         {
             st.confirm_clear_history = true;
         }
-        widgets::hint(
-            ui,
-            pal,
-            text(lang, Key::TheLast30TextsInMemoryOnlySecretsAreNotKept),
-        );
+        widgets::hint(ui, pal, text(lang, Key::ClipboardHistoryPrivacy));
         if vm.clipboard_history.is_empty() {
             widgets::wrapped(
                 ui,
@@ -1418,18 +1458,25 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
             }
         });
     });
-    let current = vm.config.listen_address.clone();
     settings_row(ui, pal, text(lang, Key::LANAddress), false, |ui| {
-        let options = vm.settings.lan.options(&current);
-        let selected = vm.settings.lan.selected(&current).unwrap_or_default();
+        let mut options = vm.settings.lan.options(&vm.config.listen_address);
+        let auto = text(lang, Key::AutomaticLan);
+        let auto_index = options.len();
+        options.push(auto.to_owned());
+        let selected = vm.selected_listener().unwrap_or_default();
         widgets::duo(ui, |ui| {
-            let shown = if selected.is_empty() {
-                "—"
-            } else {
-                selected.as_str()
+            let shown = match selected {
+                "" => "—",
+                config::first_run::AUTO_ADAPTER => auto,
+                ip => ip,
             };
             if let Some(i) = widgets::select(ui, pal, "set-addr", shown, &options) {
-                actions.push(Action::SelectLanAddress(options[i].clone()));
+                let choice = if i == auto_index {
+                    config::first_run::AUTO_ADAPTER
+                } else {
+                    &options[i]
+                };
+                actions.push(Action::SelectLanAddress(choice.to_owned()));
             }
             act(
                 ui,
@@ -1447,7 +1494,14 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
         widgets::hint(
             ui,
             pal,
-            text(lang, Key::AfterApplyTheServiceRestartsOnTheNewAddress),
+            text(
+                lang,
+                if selected == config::first_run::AUTO_ADAPTER {
+                    Key::AutomaticLanHint
+                } else {
+                    Key::AfterApplyTheServiceRestartsOnTheNewAddress
+                },
+            ),
         );
     });
     settings_row(ui, pal, text(lang, Key::Service), false, |ui| {

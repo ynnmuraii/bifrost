@@ -265,7 +265,7 @@ mod platform {
     /// `$XDG_RUNTIME_DIR` (or its systemd default `/run/user/<uid>`) when it is there; `/tmp`
     /// only as the fallback. The runtime dir is private to the user and cleared at logout, so a
     /// stale lock or socket cannot outlive the session and nobody else can pre-create the name.
-    pub(super) fn directory(namespace: &str) -> io::Result<PathBuf> {
+    fn instance_directory(namespace: &str, create: bool) -> io::Result<PathBuf> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .or_else(|| {
@@ -273,7 +273,16 @@ mod platform {
                 let uid = unsafe { libc::geteuid() };
                 Some(PathBuf::from(format!("/run/user/{uid}")))
             });
-        directory_in(runtime.as_deref(), Path::new("/tmp"), namespace)
+        directory_in(runtime.as_deref(), Path::new("/tmp"), namespace, create)
+    }
+
+    pub(super) fn directory(namespace: &str) -> io::Result<PathBuf> {
+        instance_directory(namespace, true)
+    }
+
+    // `gui.sock` belongs to core IPC, never a fallback for the instance protocol.
+    fn signal_path(directory: &Path, role: Role) -> PathBuf {
+        directory.join(format!("{}-instance.sock", role.name()))
     }
 
     /// A runtime directory is trusted only when it is an absolute, real directory that this
@@ -291,6 +300,7 @@ mod platform {
         runtime: Option<&Path>,
         fallback: &Path,
         namespace: &str,
+        create: bool,
     ) -> io::Result<PathBuf> {
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
@@ -298,10 +308,12 @@ mod platform {
             Some(runtime) => runtime.join(namespace),
             None => fallback.join(format!("{namespace}-{uid}")),
         };
-        match fs::DirBuilder::new().mode(0o700).create(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        if create {
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
         }
         let metadata = fs::symlink_metadata(&path)?;
         if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0
@@ -382,7 +394,7 @@ mod platform {
             return Err(error);
         }
         let socket = {
-            let path = directory.join(format!("{}.sock", role.name()));
+            let path = signal_path(&directory, role);
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -478,7 +490,7 @@ mod platform {
     }
     /// An unlocked marker is stale, even if its old PID now names a live process.
     pub fn tray_is_ready(namespace: &str) -> io::Result<bool> {
-        let path = directory(namespace)?.join("tray.ready");
+        let path = instance_directory(namespace, false)?.join("tray.ready");
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -501,8 +513,8 @@ mod platform {
         }
     }
     pub fn signal_role(namespace: &str, role: Role) -> io::Result<()> {
-        UnixStream::connect(directory(namespace)?.join(format!("{}.sock", role.name())))?
-            .write_all(b"show\n")
+        let directory = instance_directory(namespace, false)?;
+        UnixStream::connect(signal_path(&directory, role))?.write_all(b"show\n")
     }
 }
 
@@ -759,7 +771,7 @@ mod unix_tests {
         drop(gui);
         let socket_removed = !platform::directory(&namespace)
             .unwrap()
-            .join("gui.sock")
+            .join("gui-instance.sock")
             .exists();
         let replacement = acquire_named(Role::Gui, &namespace, false);
         // Always release and reap the child, including when the assertion fails.
@@ -779,13 +791,50 @@ mod unix_tests {
     fn the_instance_directory_lives_in_the_private_runtime_dir() {
         let runtime = scratch("runtime");
         let fallback = scratch("fallback-a");
-        let dir = platform::directory_in(Some(&runtime), &fallback, "ns").unwrap();
+        let dir = platform::directory_in(Some(&runtime), &fallback, "ns", true).unwrap();
         assert_eq!(dir, runtime.join("ns"));
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
         assert!(std::fs::read_dir(&fallback).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn instance_signals_never_reach_or_remove_the_core_socket() {
+        use std::os::unix::net::UnixListener;
+        let ns = format!("bf-roles-{}", std::process::id());
+        let dir = platform::directory(&ns).unwrap();
+        let core = UnixListener::bind(dir.join("gui.sock")).unwrap();
+        core.set_nonblocking(true).unwrap();
+        for role in [Role::Gui, Role::Tray] {
+            let InstanceOutcome::Started(guard) = acquire_named(role, &ns, false).unwrap() else {
+                panic!("isolated role must be available");
+            };
+            let (send, receive) = std::sync::mpsc::channel();
+            guard
+                .set_show_handler(move || {
+                    send.send(()).unwrap();
+                })
+                .unwrap();
+            platform::signal_role(&ns, role).unwrap();
+            receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(guard);
+            assert!(dir.join("gui.sock").exists());
+            assert_eq!(core.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_probe_does_not_create_an_instance_directory() {
+        let runtime = scratch("inspect");
+        let target = runtime.join("absent");
+        let result = platform::directory_in(Some(&runtime), &runtime, "absent", false);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!target.exists());
+        std::fs::remove_dir(runtime).unwrap();
     }
 
     #[test]
@@ -820,20 +869,20 @@ mod unix_tests {
     fn a_missing_or_untrusted_runtime_dir_falls_back_to_the_per_uid_tmp_directory() {
         let fallback = scratch("fallback-b");
         let missing = fallback.join("does-not-exist");
-        let dir = platform::directory_in(Some(&missing), &fallback, "ns").unwrap();
+        let dir = platform::directory_in(Some(&missing), &fallback, "ns", true).unwrap();
         assert!(dir.starts_with(&fallback) && dir.file_name().unwrap() != "ns");
         assert!(!missing.exists(), "the runtime dir must never be created");
 
         let shared = scratch("shared");
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let dir = platform::directory_in(Some(&shared), &fallback, "ns").unwrap();
+        let dir = platform::directory_in(Some(&shared), &fallback, "ns", true).unwrap();
         assert!(
             dir.starts_with(&fallback),
             "a group/world-accessible dir is not trusted"
         );
         assert!(!shared.join("ns").exists());
 
-        let none = platform::directory_in(None, Path::new(&fallback), "ns").unwrap();
+        let none = platform::directory_in(None, Path::new(&fallback), "ns", true).unwrap();
         assert_eq!(none, dir);
     }
 }

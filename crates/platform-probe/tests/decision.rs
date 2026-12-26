@@ -188,6 +188,7 @@ fn missing_or_v1_capture_portal_is_receiver_only_not_an_unsupported_session() {
         snapshot.portals.input_capture = version;
         let session = decide(&snapshot, BackendOverride::Auto).unwrap();
         assert_eq!(session.capabilities.capture, version >= 2);
+        assert!(!session.supports_outgoing_input());
         assert!(session.capabilities.inject);
         assert!(session.capabilities.absolute_pointer);
     }
@@ -350,6 +351,7 @@ fn capabilities_and_backend_info_expose_only_available_features() {
     for snapshot in [x11(), EnvSnapshot::new(HostOs::Windows)] {
         let session = decide(&snapshot, BackendOverride::Auto).unwrap();
         assert!(session.capabilities.receiver_takeover && session.capabilities.emergency_hotkey);
+        assert!(session.supports_outgoing_input());
         assert!(!session.capabilities.text_clipboard);
         assert_eq!(session.capabilities.unavailable(), ["TEXT_CLIPBOARD"]);
         let info = session.to_backend_info();

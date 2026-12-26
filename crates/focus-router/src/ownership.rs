@@ -162,21 +162,6 @@ impl Ownership {
         }
     }
 
-    /// Whether `(serial, node)` is strictly newer than anything we have seen, even
-    /// without a known owner.
-    pub fn is_newer_than_seen(&self, serial: u64, node: &NodeId) -> bool {
-        if serial > self.max_seen_serial {
-            return true;
-        }
-        if serial < self.max_seen_serial {
-            return false;
-        }
-        match self.owner {
-            Some(current) => node > &current,
-            None => true,
-        }
-    }
-
     /// Raises `max_seen_serial` to `serial` if it is higher.
     pub fn observe_serial(&mut self, serial: u64) {
         if serial > self.max_seen_serial {

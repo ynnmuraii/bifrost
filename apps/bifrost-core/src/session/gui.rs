@@ -159,6 +159,66 @@ impl Session {
         ok()
     }
 
+    fn portal_clipboard_text(&self) -> Option<bool> {
+        (self.portal_policy_generation.is_some() && self.capabilities.text_clipboard)
+            .then_some(self.clipboard_settings.allow_unclassified_portal_text)
+    }
+
+    async fn set_portal_clipboard_text(&mut self, allow: bool) -> ipc::OpResult {
+        let Some(current) = self.portal_clipboard_text() else {
+            return bad_request();
+        };
+        if allow && self.clipboard.is_none() {
+            return ipc::OpResult {
+                ok: false,
+                error_code: "CLIPBOARD_DISABLED".into(),
+            };
+        }
+        if current == allow {
+            return ok();
+        }
+        let path = self.paths.config_file();
+        let saved = tokio::task::spawn_blocking(move || {
+            config::lock::update_locked(&path, |config| {
+                config.clipboard.allow_unclassified_portal_text = allow;
+            })
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            return ipc::OpResult {
+                ok: false,
+                error_code: "CONFIG_SAVE_FAILED".into(),
+            };
+        }
+        self.clipboard_settings.allow_unclassified_portal_text = allow;
+        if !allow {
+            if let Some(endpoint) = self.clipboard.as_mut() {
+                endpoint.retire_local_copy().await;
+            }
+            if self
+                .clipboard_follow
+                .routing
+                .carried()
+                .is_some_and(|item| item.origin == self.node_id)
+            {
+                self.clipboard_cleared().await;
+            }
+        }
+        self.update_portal_policy().await
+    }
+
+    async fn update_portal_policy(&mut self) -> ipc::OpResult {
+        if let Err(error) = self.sync_portal_policy().await {
+            tracing::warn!(%error, "cannot update portal clipboard permission");
+            self.on_agent_lost().await;
+            return ipc::OpResult {
+                ok: false,
+                error_code: "AGENT_UNAVAILABLE".into(),
+            };
+        }
+        ok()
+    }
+
     /// Publishes a frame to every connected GUI.
     pub(crate) fn publish(&self, message: Msg) {
         crate::gui::Server::publish(&self.gui_events, message);
@@ -260,6 +320,7 @@ impl Session {
             clipboard_settle_ms: self.clipboard_settings.settle_ms,
             clipboard_images: self.clipboard_settings.policy.images,
             clipboard_images_supported: self.capabilities.image_clipboard,
+            allow_unclassified_portal_text: self.portal_clipboard_text(),
             emergency_hotkey: self.emergency_hotkey.clone(),
             hotkeys: self.hotkey_status.clone(),
             rtt_p95_us: rtt.p95_us,
@@ -841,6 +902,10 @@ impl Session {
             Msg::SetClipboardImages(set) => {
                 // Image revocation is deep: keep it behind its own allocation as well.
                 let result = Box::pin(self.set_clipboard_images(set.enabled)).await;
+                answer(&out, request_id, Msg::OpResult(result)).await;
+            }
+            Msg::SetPortalClipboardText(set) => {
+                let result = Box::pin(self.set_portal_clipboard_text(set.allow_unclassified)).await;
                 answer(&out, request_id, Msg::OpResult(result)).await;
             }
             Msg::SetClipboardPolicy(set) => {
@@ -1623,6 +1688,10 @@ impl Session {
         }
         self.clipboard_settings.enabled = enabled;
         self.clipboard_settings.policy.enabled = enabled;
+        let result = self.update_portal_policy().await;
+        if !result.ok {
+            return result;
+        }
         let status = self.gui_status().await;
         self.gui_status = Some(status.clone());
         self.publish(Msg::Status(status));
@@ -2232,6 +2301,68 @@ async fn within<T, E: std::fmt::Display>(
         Err(_) => {
             Err("the other computer did not complete the pairing handshake in time".to_owned())
         }
+    }
+}
+
+#[cfg(test)]
+mod portal_clipboard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_active_portal_reader_can_enable_unclassified_copies() {
+        let mut fixture = super::super::test_support::build("clipboard-consent").await;
+        let session = &mut fixture.session;
+        session.capabilities.text_clipboard = true;
+        assert_eq!(
+            session.gui_status().await.allow_unclassified_portal_text,
+            None
+        );
+        assert!(!session.set_portal_clipboard_text(true).await.ok);
+        session.portal_policy_generation = Some(1);
+        assert_eq!(
+            session.gui_status().await.allow_unclassified_portal_text,
+            Some(false)
+        );
+        assert_eq!(
+            session.set_portal_clipboard_text(true).await.error_code,
+            "CLIPBOARD_DISABLED"
+        );
+        let saved = config::Config::load(session.paths.config_file()).unwrap();
+        assert!(!saved.clipboard.allow_unclassified_portal_text);
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn queued_portal_chunks_cannot_replace_the_current_copy_after_revocation() {
+        let mut fixture = super::super::test_support::build("clipboard-stale").await;
+        let session = &mut fixture.session;
+        session.clipboard_listen = "127.0.0.1:0".parse().unwrap();
+        assert!(Box::pin(session.set_clipboard(true)).await.ok);
+        session.portal_policy_generation = Some(3);
+        let item = crate::clipboard_routing::Item {
+            origin: session.node_id,
+            version: 7,
+            hash: [1; 32],
+        };
+        session.clipboard_follow.routing.copy(item);
+        let copy = |generation| ipc::AgentFrame {
+            msg: Some(ipc::agent_frame::Msg::ClipboardChanged(
+                ipc::ClipboardChanged {
+                    portal_generation: generation,
+                    origin_version: 8,
+                    chunk_count: 1,
+                    markers: vec!["portal_secret".into()],
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        session.on_agent_frame(copy(2)).await.unwrap();
+        assert_eq!(session.clipboard_follow.routing.carried(), Some(item));
+        session.on_agent_frame(copy(3)).await.unwrap();
+        assert_eq!(session.clipboard_follow.routing.carried(), None);
+        session.clipboard.take().unwrap().stop().await;
+        fixture.close().await;
     }
 }
 

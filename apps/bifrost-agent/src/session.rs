@@ -1199,6 +1199,14 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
         Msg::SetClipboardText(set) => {
             handle_set_clipboard(link, backend, clipboard, set).await?;
         }
+        #[cfg(target_os = "linux")]
+        Msg::PortalClipboardPolicy(policy) => {
+            if let Backend::Wayland(adapter) = backend {
+                retire_local_copy(link, clipboard);
+                clipboard.portal_generation = policy.generation;
+                adapter.set_portal_read_policy(policy.enabled, policy.allow_unclassified_text);
+            }
+        }
         Msg::SetEffects(settings) => {
             backend.set_effects(settings.edge_effects, settings.hide_cursor);
         }
@@ -1277,6 +1285,8 @@ fn decode_edge_fx(frame: &ipc::EdgeFx) -> Option<edgefx::Update> {
 struct ClipboardState {
     /// The `origin_version` the next `ClipboardChanged` carries.
     own_version: u64,
+    /// Zero on backends without a negotiated portal read policy.
+    portal_generation: u64,
     /// The `origin_version` core last asked this node to apply.
     applied_version: u64,
     /// The inbound transfer being assembled, if any. Only one at a time, per channel.
@@ -1294,6 +1304,7 @@ impl ClipboardState {
     fn new() -> Self {
         ClipboardState {
             own_version: 0,
+            portal_generation: 0,
             applied_version: 0,
             inbound: None,
             generation: 0,
@@ -1350,6 +1361,7 @@ struct LocalCopyProducer {
 
 struct LocalCopy {
     generation: u64,
+    portal_generation: u64,
     version: u64,
     content: Arc<clipboard::ClipboardContent>,
     markers: Vec<clipboard::Marker>,
@@ -1378,7 +1390,8 @@ impl LocalCopyProducer {
                     }
                     match prepared {
                         Ok(frames) => {
-                            for frame in frames {
+                            for mut frame in frames {
+                                frame.portal_generation = copy.portal_generation;
                                 tokio::select! {
                                     biased;
                                     changed = changes.changed() => {
@@ -1857,6 +1870,7 @@ async fn invalidate_clipboard_carry<S: AsyncRead + AsyncWrite + Unpin>(
     supersede_clipboard(link, state, 0).await?;
     link.send(Msg::ClipboardChanged(ipc::ClipboardChanged {
         origin_version: state.next_version(),
+        portal_generation: state.portal_generation,
         // Core rejects this non-payload frame and clears the previous carry.
         chunk_count: 0,
         ..Default::default()
@@ -1906,6 +1920,7 @@ async fn send_clipboard_change<S: AsyncRead + AsyncWrite + Unpin>(
     producer.kind = Some(change.content.kind());
     producer.latest.send_replace(Some(Arc::new(LocalCopy {
         generation,
+        portal_generation: state.portal_generation,
         version,
         content: Arc::new(change.content),
         markers: change.markers,
@@ -2103,15 +2118,17 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
             tracing::error!(
                 code,
                 detail = detail.as_str(),
-                "capture failed; ending capture"
+                "input backend failed; ending the lease"
             );
             batch.clear();
             *at_edge = false;
             *pending_activation = None;
-            let lease_id = release_everything(backend, repeat, deadline, self_timeout, held_lease)
-                .await?
-                .unwrap_or_default();
+            let lease_id =
+                forget_lease_state(repeat, deadline, self_timeout, held_lease).unwrap_or_default();
+            // The loss must reach core even if the closed device cannot confirm cleanup.
+            let cleanup = release_native(backend, true).await;
             send_lease_error(link, code, &detail, lease_id).await?;
+            cleanup?;
         }
     }
     Ok(())
@@ -2943,6 +2960,12 @@ mod tests {
         }
 
         async fn event(&mut self, event: Event) {
+            self.try_event(event)
+                .await
+                .expect("a backend event must not fail the handler");
+        }
+
+        async fn try_event(&mut self, event: Event) -> anyhow::Result<()> {
             handle_backend_event(
                 &mut self.agent,
                 &mut self.backend,
@@ -2956,7 +2979,6 @@ mod tests {
                 &mut self.activation,
             )
             .await
-            .expect("a backend event must not fail the handler");
         }
 
         /// Asserts that the handler answered nothing at all.
@@ -5069,6 +5091,25 @@ mod tests {
         assert!(matches!(harness.recv().await, Msg::InjectResult(result)
             if result.applied_count == 1 && result.os_error.is_empty()));
         assert!(harness.backend.dry_input_state().unwrap().0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_injection_reports_the_lease_even_when_native_release_fails() {
+        let mut h = Harness::new().await;
+        h.receiver(9).await;
+        h.send(safety_key(9, 1, 4, true)).await;
+        assert!(matches!(h.recv().await, Msg::InjectResult(_)));
+        h.backend.fail_next_dry_release();
+        let event = Event::Failed {
+            code: ::ipc::agent::PORTAL_INJECTION_LOST,
+            detail: "EIS closed".into(),
+        };
+        assert!(h.try_event(event).await.is_err());
+        assert!(matches!(h.recv().await, Msg::Error(e)
+            if e.lease_id == lease(9) && e.code == ::ipc::agent::PORTAL_INJECTION_LOST));
+        assert!(h.held.is_none() && h.deadline.is_none());
+        assert!(!h.backend.dry_input_state().unwrap().0.is_empty());
+        release_native(&mut h.backend, true).await.unwrap();
     }
 
     #[tokio::test]

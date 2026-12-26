@@ -114,10 +114,7 @@ mod relative;
 #[cfg(target_os = "linux")]
 mod shortcuts;
 
-pub use clipboard::{
-    availability, availability_for, portal_content_is_carriable, portal_markers, Availability,
-    SessionKind, Unavailable,
-};
+pub use clipboard::{availability, availability_for, Availability, SessionKind, Unavailable};
 
 #[cfg(target_os = "linux")]
 pub use data_control::Clipboard;
@@ -301,13 +298,8 @@ pub enum WaylandError {
     #[error("LIBEI_SOCKET is not set (or not connectable): --direct needs a compositor-spawned ei socket")]
     EiSocketUnavailable,
     /// The wire event cannot be expressed with an evdev code.
-    #[error("no evdev code for HID usage page {page:#06x} usage {usage:#06x}")]
-    UnmappedUsage {
-        /// HID usage page.
-        page: u16,
-        /// HID usage id.
-        usage: u16,
-    },
+    #[error("the key has no evdev mapping")]
+    UnmappedUsage,
     /// A persisted grant blob could not be parsed.
     #[error("malformed grant store: {0}")]
     InvalidGrant(String),

@@ -82,9 +82,8 @@ fn main() -> ExitCode {
 /// Explicit slots stay untouched, except legacy default paths forwarded by a
 /// pre-0.4.0 updater. `--root`, help/version and the agent/audio roles remain inert.
 ///
-/// `doctor` is deliberately **not** inert: it reads the configuration, the trust store and
-/// the identity, so it must see the directories that are effective for this run — the ones
-/// a still-running 0.3.x process forces this one to keep using.
+/// `relocate::adopt` also excludes `doctor` after parsing the global path flags.
+/// The diagnostic inspects any legacy profile in place, without a migration lock.
 fn adopt_default_directories(args: &mut [String]) {
     let quiet = args
         .first()

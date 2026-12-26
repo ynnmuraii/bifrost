@@ -995,6 +995,29 @@ fn updater_uses_a_startup_segment_and_aligned_release_actions() {
 }
 
 #[test]
+fn automatic_lan_keeps_the_choice_localized_across_themes() {
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut vm = connected();
+            vm.look.language = lang;
+            vm.look.theme = theme;
+            vm.config.automatic_lan = true;
+            vm.local(&Action::ToggleModal(Modal::Settings));
+            let mut harness = Harness::new();
+            harness.frame(&vm, false, SIZE, Vec::new());
+            harness.now += Duration::from_millis(500);
+            let frame = harness.settle(&vm, false);
+            let auto = ui_text::text(lang, ui_text::Key::AutomaticLan);
+            assert!(
+                frame.visible_texts.iter().any(|(label, _)| label == auto),
+                "{lang:?} {theme:?}: {:?}",
+                frame.texts
+            );
+        }
+    }
+}
+
+#[test]
 fn every_modal_shows_its_own_real_data() {
     let mut vm = connected();
     vm.settings.lan.candidates = vec!["192.168.1.24".to_owned(), "10.0.0.5".to_owned()];
@@ -1790,6 +1813,65 @@ fn the_language_switch_changes_the_window_and_is_stored() {
     let text = std::fs::read_to_string(&path).expect("read");
     assert!(text.contains("language = \"en\""), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn portal_text_consent_explains_the_direction_and_requires_a_deliberate_choice() {
+    use ui_text::{text, Key, Lang};
+    let size = egui::vec2(1280.0, 720.0);
+    for lang in [Lang::Ru, Lang::En] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut vm = connected();
+            vm.look.language = lang;
+            vm.look.theme = theme;
+            vm.local(&Action::ToggleModal(Modal::Clip));
+            let mut harness = Harness::new();
+            harness.frame(&vm, false, size, Vec::new());
+            harness.now += Duration::from_millis(500);
+            let legacy = harness.frame(&vm, false, size, Vec::new());
+            assert!(!shows(&legacy, text(lang, Key::PortalClipboardRisk)));
+            for (allow, sharing) in [(false, true), (true, true), (false, false), (true, false)] {
+                let status = vm.status.as_mut().unwrap();
+                status.clipboard_enabled = sharing;
+                status.clipboard_images_supported = false;
+                status.allow_unclassified_portal_text = Some(allow);
+                harness.frame(&vm, false, size, Vec::new());
+                let frame = harness.frame(&vm, false, size, Vec::new());
+                let label = text(
+                    lang,
+                    if allow {
+                        Key::BlockPortalText
+                    } else {
+                        Key::AllowPortalText
+                    },
+                );
+                expect(&frame, &[text(lang, Key::PortalClipboardRisk), label]);
+                assert_eq!(
+                    shows(&frame, text(lang, Key::PortalClipboardRestricted)),
+                    sharing && !allow
+                );
+                let button = frame
+                    .visible_texts
+                    .iter()
+                    .find(|(t, _)| t == label)
+                    .expect("consent control is visible")
+                    .1;
+                let clicked = harness.frame(&vm, false, size, click_at(button.center()));
+                let request =
+                    clicked
+                        .output
+                        .actions
+                        .iter()
+                        .find_map(|action| match action.wire() {
+                            Some((_, Msg::SetPortalClipboardText(settings))) => {
+                                Some(settings.allow_unclassified)
+                            }
+                            _ => None,
+                        });
+                assert_eq!(request, (sharing || allow).then_some(!allow));
+            }
+        }
+    }
 }
 
 /// A backend that cannot deliver the clipboard says so, and the window does not offer a switch

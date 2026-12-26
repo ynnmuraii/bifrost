@@ -104,6 +104,7 @@ pub fn frames(
         let range = chunk_range(payload.len(), index);
         ipc::ClipboardChanged {
             origin_version,
+            portal_generation: 0,
             chunk_index: index,
             chunk_count: count,
             data: payload[range].to_vec(),

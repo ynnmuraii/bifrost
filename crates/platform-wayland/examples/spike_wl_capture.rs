@@ -163,7 +163,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     );
 
-    let mut capture = WaylandCapture::connect(grant.as_ref()).await?;
+    let mut capture = WaylandCapture::connect(compositor, versions, grant.as_ref()).await?;
     println!("ei protocol version: {:?}", capture.ei_protocol_version());
     println!(
         "granted capabilities: {:?} (clipboard enabled: {})",

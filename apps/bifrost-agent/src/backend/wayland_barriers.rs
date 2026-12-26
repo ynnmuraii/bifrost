@@ -47,20 +47,21 @@ impl Zone {
         self.width > 0 && self.height > 0
     }
 
-    /// Horizontal half-open interval `[start, end)`.
-    const fn x_interval(&self) -> Interval {
-        Interval {
-            start: self.x,
-            end: self.x + self.width,
+    /// Half-open intervals. A wrapped endpoint is not a valid portal barrier.
+    fn intervals(&self) -> Option<(Interval, Interval)> {
+        if !self.is_usable() {
+            return None;
         }
-    }
-
-    /// Vertical half-open interval `[start, end)`.
-    const fn y_interval(&self) -> Interval {
-        Interval {
-            start: self.y,
-            end: self.y + self.height,
-        }
+        Some((
+            Interval {
+                start: self.x,
+                end: self.x.checked_add(self.width)?,
+            },
+            Interval {
+                start: self.y,
+                end: self.y.checked_add(self.height)?,
+            },
+        ))
     }
 }
 
@@ -77,6 +78,7 @@ pub enum Edge {
     Bottom,
 }
 
+#[cfg(target_os = "linux")]
 impl Edge {
     /// The name used in logs.
     pub const fn as_str(self) -> &'static str {
@@ -122,115 +124,87 @@ impl Interval {
         self.end <= self.start
     }
 
-    /// Whether the two intervals share at least one unit.
-    const fn overlaps(&self, other: &Interval) -> bool {
-        self.start < other.end && other.start < self.end
-    }
-
-    /// `self` minus `blockers`, in order, as closed-left/open-right pieces.
-    fn subtract(self, blockers: &[Interval]) -> Vec<Interval> {
-        let mut pieces = vec![self];
-        for blocker in blockers.iter().filter(|b| !b.is_empty()) {
-            let mut next = Vec::new();
-            for piece in pieces {
-                if !piece.overlaps(blocker) {
-                    next.push(piece);
-                    continue;
-                }
-                if piece.start < blocker.start {
-                    next.push(Interval {
-                        start: piece.start,
-                        end: blocker.start,
-                    });
-                }
-                if blocker.end < piece.end {
-                    next.push(Interval {
-                        start: blocker.end,
-                        end: piece.end,
-                    });
-                }
+    /// Emit gaps in order, even when neighbours overlap or arrive out of order.
+    /// The caller reuses the same blocker buffer for all four borders.
+    fn subtract(self, blockers: &mut [Interval], mut emit: impl FnMut(Interval)) {
+        blockers.sort_unstable_by_key(|b| b.start);
+        let mut start = self.start;
+        for blocker in blockers {
+            if blocker.start >= self.end {
+                break;
             }
-            pieces = next;
+            if blocker.is_empty() || blocker.end <= start {
+                continue;
+            }
+            if start < blocker.start {
+                emit(Interval {
+                    start,
+                    end: blocker.start,
+                });
+            }
+            start = blocker.end;
         }
-        pieces
+        if start < self.end {
+            emit(Interval {
+                start,
+                end: self.end,
+            });
+        }
     }
 }
 
 /// The barriers a zone set needs: the outer edges of the union, split so that every
 /// segment lies inside exactly one zone.
 ///
-/// Barriers are generated zone by zone in the given order and, inside a zone, in
-/// [`Edge::ALL`] order, so the ids (`1..=n`) are stable for the same input. A zone with
-/// a non-positive extent contributes nothing.
+/// Traverse zones in input order and edges left, right, top, bottom. IDs
+/// (`1..=n`) stay stable and unusable zones contribute nothing.
 pub fn derive(zones: &[Zone]) -> Vec<BarrierSegment> {
-    let mut barriers = Vec::new();
-    let mut next_id: u32 = 1;
+    let mut barriers = Vec::with_capacity(zones.len() * 4);
+    let mut blockers = Vec::new();
 
     for (index, zone) in zones.iter().enumerate() {
-        if !zone.is_usable() {
+        let Some((x, y)) = zone.intervals() else {
             continue;
-        }
-        let x = zone.x_interval();
-        let y = zone.y_interval();
+        };
         // XDG InputCapture positions the barrier on the half-open zone's outer edge:
         // right/bottom coordinates are the exclusive extent, not the last pixel.
         let borders: [(Edge, i32, Interval, bool); 4] = [
-            (Edge::Left, zone.x, y, false),
-            (Edge::Right, zone.x + zone.width, y, false),
-            (Edge::Top, zone.y, x, true),
-            (Edge::Bottom, zone.y + zone.height, x, true),
+            (Edge::Left, x.start, y, false),
+            (Edge::Right, x.end, y, false),
+            (Edge::Top, y.start, x, true),
+            (Edge::Bottom, y.end, x, true),
         ];
 
         for (edge, fixed, along, horizontal) in borders {
             // A neighbour covers part of this border when its opposite border lies on
             // the same line and the two stretches overlap.
-            let blockers: Vec<Interval> = zones
-                .iter()
-                .enumerate()
-                .filter(|(other, candidate)| *other != index && candidate.is_usable())
-                .filter(|(_, candidate)| match edge {
-                    Edge::Left => candidate.x_interval().end == zone.x,
-                    Edge::Right => candidate.x_interval().start == zone.x + zone.width,
-                    Edge::Top => candidate.y_interval().end == zone.y,
-                    Edge::Bottom => candidate.y_interval().start == zone.y + zone.height,
-                })
-                .map(|(_, candidate)| {
-                    if horizontal {
-                        candidate.x_interval()
-                    } else {
-                        candidate.y_interval()
-                    }
-                })
-                .collect();
-
-            for piece in along.subtract(&blockers) {
-                if piece.is_empty() {
-                    continue;
+            blockers.clear();
+            blockers.extend(zones.iter().filter_map(|other| {
+                let (ox, oy) = other.intervals()?;
+                match edge {
+                    Edge::Left if ox.end == fixed => Some(oy),
+                    Edge::Right if ox.start == fixed => Some(oy),
+                    Edge::Top if oy.end == fixed => Some(ox),
+                    Edge::Bottom if oy.start == fixed => Some(ox),
+                    _ => None,
                 }
-                debug_assert!(!piece.is_empty());
-                let mut segment = BarrierSegment {
-                    id: next_id,
+            }));
+            along.subtract(&mut blockers, |piece| {
+                let (x1, y1, x2, y2) = if horizontal {
+                    (piece.start, fixed, piece.end - 1, fixed)
+                } else {
+                    (fixed, piece.start, fixed, piece.end - 1)
+                };
+                barriers.push(BarrierSegment {
+                    id: barriers.len() as u32 + 1,
                     zone: index,
                     edge,
-                    x1: 0,
-                    y1: 0,
-                    x2: 0,
-                    y2: 0,
-                };
-                if horizontal {
-                    segment.x1 = piece.start;
-                    segment.x2 = piece.end - 1;
-                    segment.y1 = fixed;
-                    segment.y2 = fixed;
-                } else {
-                    segment.y1 = piece.start;
-                    segment.y2 = piece.end - 1;
-                    segment.x1 = fixed;
-                    segment.x2 = fixed;
-                }
-                barriers.push(segment);
-                next_id += 1;
-            }
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                });
+            });
         }
     }
 
@@ -390,6 +364,7 @@ mod tests {
         assert!(derive(&[]).is_empty());
         // A zero-width or zero-height zone cannot carry a barrier.
         assert!(derive(&[Zone::new(0, 0, 0, 50), Zone::new(0, 0, 50, 0)]).is_empty());
+        assert!(derive(&[Zone::new(i32::MAX, 0, 1, 1), Zone::new(0, i32::MAX, 1, 1)]).is_empty());
         // Negative origins are carried through unchanged.
         let barriers = derive(&[Zone::new(-200, -100, 100, 50)]);
         assert_eq!(
@@ -408,24 +383,37 @@ mod tests {
     #[test]
     fn interval_subtraction_keeps_the_pieces_in_order() {
         let base = Interval { start: 0, end: 10 };
-        assert_eq!(base.subtract(&[]), vec![base]);
+        let subtract = |blockers: &mut [Interval]| {
+            let mut pieces = Vec::new();
+            base.subtract(blockers, |piece| pieces.push(piece));
+            pieces
+        };
+        assert_eq!(subtract(&mut []), vec![base]);
         assert_eq!(
-            base.subtract(&[Interval { start: 3, end: 5 }]),
+            subtract(&mut [Interval { start: 3, end: 5 }]),
             vec![
                 Interval { start: 0, end: 3 },
                 Interval { start: 5, end: 10 },
             ]
         );
         assert_eq!(
-            base.subtract(&[Interval { start: 2, end: 4 }, Interval { start: 6, end: 8 },]),
+            subtract(&mut [Interval { start: 6, end: 8 }, Interval { start: 2, end: 4 }]),
             vec![
                 Interval { start: 0, end: 2 },
                 Interval { start: 4, end: 6 },
                 Interval { start: 8, end: 10 },
             ]
         );
-        assert!(base.subtract(&[Interval { start: -5, end: 10 }]).is_empty());
-        // An empty blocker changes nothing.
-        assert_eq!(base.subtract(&[Interval { start: 5, end: 5 }]), vec![base]);
+        assert!(subtract(&mut [Interval { start: -5, end: 10 }]).is_empty());
+        assert_eq!(subtract(&mut [Interval { start: 5, end: 5 }]), vec![base]);
+        assert_eq!(
+            subtract(&mut [
+                Interval { start: 3, end: 8 },
+                Interval { start: 2, end: 5 },
+                Interval { start: 4, end: 6 },
+                Interval { start: 9, end: 11 },
+            ]),
+            [Interval { start: 0, end: 2 }, Interval { start: 8, end: 9 }]
+        );
     }
 }

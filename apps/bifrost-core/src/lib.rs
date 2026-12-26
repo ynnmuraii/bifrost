@@ -14,13 +14,14 @@
 //!                   [--listen IP] [--port-input N] [--port-clipboard N]
 //!   peers    [--revoke NODE_ID]
 //!   status
+//!   quit
 //!   switch   <peer id|display name> | [--to local|<peer id|display name>]
 //!   clipboard-history
 //!   clipboard-send <history id> <peer id|display name>
 //! ```
 //!
-//! `pair` and `peers` work offline against the configuration directory; `status` and
-//! `switch` talk to a running core over the local control channel
+//! `pair` and `peers` work offline against the configuration directory; `status`, `quit`
+//! and `switch` talk to a running core over the local control channel
 //! ([`ctl`]). `run` is the daemon: it spawns and supervises the agent (the same executable
 //! started as `bifrost agent …`), and it is the only role that listens on the network.
 
@@ -147,6 +148,7 @@ COMMANDS:
     pair     pair with a peer: --open (listen) or --dial <ip:port>
     peers    list trusted peers, or --revoke <node id>
     status   ask a running core for its state
+    quit     request a graceful stop of the local core and its agent
     switch   toggle with <peer>; set the direction with --to local|<peer>
     clipboard-history  list session clipboard history metadata
     clipboard-send ID TARGET  send one history item to an online trusted computer
@@ -170,6 +172,10 @@ fn dispatch(argv: &[String]) -> Result<u8, Failure> {
         print!("{USAGE}");
         return Ok(0);
     };
+    if invocation.command == "doctor" {
+        let options = doctor_options(&invocation.rest)?;
+        return Ok(doctor::report(&invocation.flags.inspect()?, options));
+    }
     let explicit_root = invocation.flags.root.is_some();
     let paths = invocation.flags.resolve().map_err(Failure::Run)?;
     let args = Args {
@@ -183,9 +189,6 @@ fn dispatch(argv: &[String]) -> Result<u8, Failure> {
     // promises a self-contained tree): the launcher writes its token into `run/`, the
     // identity and the trust store into `data/`/`config/`, logs into `state/`, and all of
     // them are owner-only («ACL на текущий SID в Windows», 0700 on Linux).
-    //
-    // `doctor` is deliberately **not** in this list: a diagnostic that creates the very
-    // directories it was asked to report on answers a different question than the one asked.
     if matches!(args.command.as_str(), "run" | "pair" | "peers") {
         prepare_dirs(&args.paths)?;
     }
@@ -195,10 +198,12 @@ fn dispatch(argv: &[String]) -> Result<u8, Failure> {
         "pair" => pair::main(&args.paths, &args.rest).map(|()| 0),
         "peers" => peers(&args).map(|()| 0),
         "status" => control(&args.paths, "status").map(|()| 0),
-        // The only command whose own exit code is a verdict rather than a failure: `0` when
-        // no check failed, `1` when at least one did. Both are `Ok`, so `run_core` prints no
-        // `bifrost: …` line and no usage — the report itself already said what failed.
-        "doctor" => doctor_options(&args.rest).map(|options| doctor::report(&args.paths, options)),
+        "quit" => {
+            if !args.rest.is_empty() {
+                return Err(Failure::Usage("quit takes no arguments".into()));
+            }
+            control(&args.paths, "quit").map(|()| 0)
+        }
         "update-all" => {
             if args.rest.len() != 2 || args.rest[0] != "--to" {
                 return Err(Failure::Usage("update-all --to VERSION".into()));
@@ -385,17 +390,6 @@ mod command_line_tests {
             Err(Failure::Usage(_))
         ));
     }
-
-    /// Doctor must not be in the list of commands that create the directories they need:
-    /// a diagnostic that creates the very directories it was asked to report on answers a
-    /// different question than the one asked.
-    #[test]
-    fn doctor_is_not_a_command_that_prepares_directories() {
-        assert!(!matches!("doctor", "run" | "pair" | "peers"));
-        // …and the usage text says it exists, so `bifrost --help` is not the only way to
-        // learn about it.
-        assert!(USAGE.contains("doctor"), "{USAGE}");
-    }
 }
 
 /// Starts the logger at the level the configuration asks for, writing to stderr **and** to
@@ -539,36 +533,29 @@ fn heal_stored_listen(
         // IPv6 or malformed: nothing the /24 rule can say about it.
         return Ok(None);
     };
-    match config::first_run::heal_listen_address(stored, candidates) {
-        config::first_run::ListenHeal::BindAsConfigured => Ok(None),
-        config::first_run::ListenHeal::Adopted(healed) => {
-            let adapter = candidates
-                .iter()
-                .find(|candidate| candidate.address == healed)
-                .map_or("?", |candidate| candidate.name.as_str());
-            tracing::info!(
-                stored = %stored,
-                healed = %healed,
-                adapter = adapter,
-                "healed the stored listen address after a DHCP change"
-            );
-            // The healed value must be in memory too: discovery's runtime heal
-            // follows the address this config says is selected.
-            config.network.listen_address = healed.to_string();
-            if let Err(error) = config::first_run::set_listen_address(paths, healed) {
-                tracing::warn!(%error, "cannot persist the healed listen address");
-            }
-            Ok(Some(healed))
-        }
-        config::first_run::ListenHeal::Unavailable { available } => Err(format!(
-            "the configured listen address {stored} is not on any adapter; available: {}; pick one in the settings screen",
-            available
-                .iter()
-                .map(|candidate| format!("{} ({})", candidate.address, candidate.name))
-                .collect::<Vec<_>>()
-                .join(", ")
+    let network = &mut config.network;
+    let pin = network.listen_adapter.as_deref();
+    let address = match config::first_run::heal_listen_address(stored, pin, candidates) {
+        config::ListenHeal::BindAsConfigured => stored,
+        config::ListenHeal::Adopted(address) => address,
+        config::ListenHeal::Unavailable => return Err(format!(
+            "cannot identify the selected adapter for {stored}; available: {}; pick one in the settings screen",
+            candidates.iter().map(|candidate| format!("{} ({})", candidate.address, candidate.name))
+                .collect::<Vec<_>>().join(", ")
         )),
+    };
+    let selected = pin.or_else(|| config::first_run::adapter_for(address, candidates));
+    if address != stored || selected != pin {
+        config::first_run::save_listener(
+            paths,
+            address,
+            selected,
+            Some((&network.listen_address, pin)),
+        )?;
+        network.listen_address = address.to_string();
+        network.listen_adapter = selected.map(str::to_owned);
     }
+    Ok((address != stored).then_some(address))
 }
 
 /// The daemon's async half, so `run` only owns the runtime and the exit mapping.
@@ -603,7 +590,11 @@ async fn run_async(
         .map_err(|error| format!("listen address: {error}"))?;
     // A DHCP lease can change while Bifrost is off. Only the config-driven listener is
     // healed: an explicit `--listen` is an operator decision, not a stale stored value.
-    if options.listen.is_none() {
+    if options.listen.is_some() {
+        // A temporary override must never follow or persist the profile's adapter.
+        config.network.listen_address = listen.ip().to_string();
+        config.network.listen_adapter = None;
+    } else if listen.is_ipv4() && !listen.ip().is_loopback() && !listen.ip().is_unspecified() {
         let candidates = config::first_run::lan_interfaces();
         if let Some(healed) = heal_stored_listen(paths, &mut config, &candidates)? {
             listen = SocketAddr::new(healed.into(), config.network.port_input);
@@ -625,13 +616,13 @@ async fn run_async(
     // (`docs/05-protocol.md`), and a counter that restarts at 1 after a crash makes a peer
     // answer `LEASE_MISMATCH` because it remembers the burned ids.
     let ids = ids::RandomIds::new()?;
-    let mut router = FocusRouter::new(node_id, timing, ids, session.fsm)
+    let ownership_store = OwnershipStore::new(paths.config_file(), &config);
+    let saved = ownership_store.saved();
+    let router = FocusRouter::new(node_id, timing, ids, session.fsm)
         .with_claim_on_startup(config.node.claim_on_startup)
         .with_configured_can_own(config.node.can_own)
-        .with_require_emergency_hotkey(config.input.require_emergency_hotkey);
-    if let Some(owner) = owner_pair(&config) {
-        router = router.with_persisted_ownership(config.workspace.owner_claim_serial, Some(owner));
-    }
+        .with_require_emergency_hotkey(config.input.require_emergency_hotkey)
+        .with_persisted_ownership(saved.max_seen, saved.pair);
 
     let mut local_hello = routing::hello(
         node_id,
@@ -640,8 +631,8 @@ async fn run_async(
         session.capabilities,
         session.session_kind,
         routing::Gossip {
-            owner_serial: config.workspace.owner_claim_serial,
-            owner: owner_of(&config),
+            owner_serial: router.serial(),
+            owner: router.owner().copied(),
             topology_revision: config.topology.revision,
             displays_revision: 0,
         },
@@ -778,7 +769,7 @@ async fn run_async(
         f64::from(config.input.edge_hysteresis_px),
         // The ownership pair belongs in the configuration file, so a restart resumes the
         // counter it learned instead of claiming serial 1 again (`ownership_store`).
-        OwnershipStore::new(paths.config_file(), &config),
+        ownership_store,
         LayoutStore::new(paths.config_file(), &config, node_id),
         clipboard,
         clipboard_events,
@@ -797,7 +788,7 @@ async fn run_async(
     session.set_audio_source(config.audio, options.test_audio_dry);
     session.set_appearance_source(paths.config_file(), config.appearance);
     session.set_game_guard_source(config.game_guard);
-    session.set_discovery_source(config.discovery, config.network.clone());
+    session.set_discovery_source(config.discovery, config.network, options.listen.is_none());
     session.set_pairing_request_source(config.pairing);
     session.set_hotkeys_source(config.input.hotkeys);
     session.set_update_policy(config.update.allow_remote_request);
@@ -1060,6 +1051,7 @@ fn decide_session(config: &config::Config) -> LocalSession {
             // `RECEIVER_TAKEOVER` (AC-13). `evdev` keeps the native detector on Windows and
             // X11 and is refused on a portal receiver, which never claims it anyway.
             capabilities: platform_probe::Capabilities {
+                capture: session.supports_outgoing_input(),
                 receiver_takeover: session.capabilities.receiver_takeover
                     && config.input.takeover_detection != config::TakeoverDetection::Off,
                 // Capability describes adapter support, not the user's opt-in. A GUI toggle
@@ -1073,7 +1065,7 @@ fn decide_session(config: &config::Config) -> LocalSession {
                 ..session.capabilities
             },
             fsm: focus_router::Capabilities {
-                capture: session.capabilities.capture,
+                capture: session.supports_outgoing_input(),
                 inject: session.capabilities.inject,
                 absolute_pointer: session.capabilities.absolute_pointer,
                 emergency_hotkey: session.capabilities.emergency_hotkey,
@@ -1144,22 +1136,6 @@ fn backend_kind(config: &config::Config) -> BackendKind {
         config::Backend::X11 => BackendKind::X11,
         config::Backend::Wayland => BackendKind::Wayland,
     }
-}
-
-/// The persisted owner pair, when the configuration names one.
-fn owner_pair(config: &config::Config) -> Option<(u64, geometry::NodeId)> {
-    let bytes = config::topology::node_id_from_hex(&config.workspace.owner_node_id)?;
-    if config.workspace.owner_claim_serial == 0 {
-        return None;
-    }
-    Some((
-        config.workspace.owner_claim_serial,
-        geometry::NodeId::new(bytes),
-    ))
-}
-
-fn owner_of(config: &config::Config) -> Option<geometry::NodeId> {
-    owner_pair(config).map(|(_, node_id)| node_id)
 }
 
 /// The addresses to dial: the configured peers plus every trusted peer's last known
@@ -1360,7 +1336,7 @@ mod switch_cli_tests {
     }
 }
 
-/// `status`/`switch`: one request to a running core.
+/// One request to a running core.
 fn control(paths: &Paths, line: &str) -> Result<(), Failure> {
     init_logging(paths);
     let endpoint = ctl::endpoint(private_root(paths)?)
@@ -1448,7 +1424,8 @@ mod listen_heal_tests {
         std::fs::create_dir_all(paths.config_dir()).expect("a temporary config directory");
 
         let mut config = config::Config::default();
-        config.network.listen_address = "192.168.31.37".to_owned();
+        config.network.listen_address = "192.168.1.37".to_owned();
+        config.network.listen_adapter = Some("Ethernet 6".into());
         config.node.display_name = "listen heal test".to_owned();
         config.save(paths.config_file()).expect("a writable config");
         let config = config::Config::load(paths.config_file()).expect("a loadable config");
@@ -1458,6 +1435,7 @@ mod listen_heal_tests {
     fn candidate(name: &str, address: Ipv4Addr) -> config::Candidate {
         config::Candidate {
             name: name.to_owned(),
+            adapter_id: Some(name.to_owned()),
             address,
             index: 1,
             prefix_len: 24,
@@ -1471,7 +1449,7 @@ mod listen_heal_tests {
         let (paths, mut config) = temp_paths("adopted");
         let before = std::fs::read(paths.config_file()).expect("the original config bytes");
         let mut expected = config.clone();
-        let healed = Ipv4Addr::new(192, 168, 31, 38);
+        let healed = Ipv4Addr::new(192, 168, 1, 38);
         let candidates = [candidate("Ethernet 6", healed)];
 
         assert_eq!(
@@ -1490,20 +1468,55 @@ mod listen_heal_tests {
     }
 
     #[test]
+    fn legacy_address_is_pinned_only_after_observing_the_exact_address() {
+        let (paths, mut config) = temp_paths("legacy");
+        config.network.listen_adapter = None;
+        config.save(paths.config_file()).unwrap();
+        let other = candidate("Wi-Fi", Ipv4Addr::new(192, 168, 1, 42));
+        assert!(heal_stored_listen(&paths, &mut config, &[other]).is_err());
+        let original = candidate("Ethernet 6", Ipv4Addr::new(192, 168, 1, 37));
+        assert_eq!(
+            heal_stored_listen(&paths, &mut config, &[original]).unwrap(),
+            None
+        );
+        let persisted = config::Config::load(paths.config_file()).unwrap();
+        assert_eq!(
+            persisted.network.listen_adapter.as_deref(),
+            Some("Ethernet 6")
+        );
+        assert_eq!(persisted.network.listen_address, "192.168.1.37");
+    }
+
+    #[test]
+    fn startup_refresh_never_overwrites_a_concurrent_user_selection() {
+        let (paths, mut config) = temp_paths("concurrent");
+        config::lock::update_locked(&paths.config_file(), |c| {
+            c.network.listen_address = "192.168.1.11".into();
+            c.network.listen_adapter = Some("Wi-Fi".into());
+        })
+        .unwrap();
+        let next = candidate("Ethernet 6", Ipv4Addr::new(192, 168, 1, 38));
+        assert!(heal_stored_listen(&paths, &mut config, &[next]).is_err());
+        let saved = config::Config::load(paths.config_file()).unwrap();
+        assert_eq!(saved.network.listen_address, "192.168.1.11");
+        assert_eq!(saved.network.listen_adapter.as_deref(), Some("Wi-Fi"));
+    }
+
+    #[test]
     fn an_unavailable_address_names_every_adapter_in_the_error() {
         let (paths, mut config) = temp_paths("unavailable");
         let candidates = [
-            candidate("Ethernet 6", Ipv4Addr::new(192, 168, 31, 38)),
-            candidate("Ethernet 7", Ipv4Addr::new(192, 168, 31, 39)),
-            candidate("Tailscale", Ipv4Addr::new(100, 105, 129, 122)),
+            candidate("Ethernet 6", Ipv4Addr::new(192, 168, 1, 38)),
+            candidate("Ethernet 6", Ipv4Addr::new(192, 168, 1, 39)),
+            candidate("Tailscale", Ipv4Addr::new(192, 168, 1, 40)),
         ];
 
         let error = heal_stored_listen(&paths, &mut config, &candidates)
             .expect_err("two physical replacements must refuse to choose");
         for expected in [
-            "192.168.31.38 (Ethernet 6)",
-            "192.168.31.39 (Ethernet 7)",
-            "100.105.129.122 (Tailscale)",
+            "192.168.1.38 (Ethernet 6)",
+            "192.168.1.39 (Ethernet 6)",
+            "192.168.1.40 (Tailscale)",
         ] {
             assert!(error.contains(expected), "{error}");
         }
@@ -1513,7 +1526,7 @@ mod listen_heal_tests {
     fn a_live_configured_address_leaves_the_config_file_untouched() {
         let (paths, mut config) = temp_paths("live");
         let before = std::fs::read(paths.config_file()).expect("the original config bytes");
-        let candidates = [candidate("Ethernet 6", Ipv4Addr::new(192, 168, 31, 37))];
+        let candidates = [candidate("Ethernet 6", Ipv4Addr::new(192, 168, 1, 37))];
 
         assert_eq!(
             heal_stored_listen(&paths, &mut config, &candidates).expect("no heal needed"),
@@ -1523,6 +1536,6 @@ mod listen_heal_tests {
             std::fs::read(paths.config_file()).expect("the config bytes"),
             before
         );
-        assert_eq!(config.network.listen_address, "192.168.31.37");
+        assert_eq!(config.network.listen_address, "192.168.1.37");
     }
 }

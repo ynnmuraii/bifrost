@@ -99,7 +99,7 @@ pub struct Win {
     ///
     /// A set of the clipboard moves `GetClipboardSequenceNumber`, and the notification the
     /// OS delivers for that set is indistinguishable from a user's copy *except* by the
-    /// counter. So the value right after this backend's own `SetClipboardData` is remembered
+    /// counter. The committed value after `CloseClipboard` is remembered
     /// in `last_clipboard_write_sequence`, and every read that carries it is swallowed: exactly
     /// this node's write or an already observed notification, never someone else's new copy.
     /// Core separately tracks `(origin_node_id, origin_version)`; this is the same echo
@@ -806,7 +806,6 @@ fn drain_capture(
         match next()? {
             CaptureEvent::Input(event) => {
                 if repeats.is_repeat(&event, false) {
-                    tracing::trace!(?event, "dropping an OS autorepeat");
                     continue;
                 }
                 return Some(Event::Input(event));

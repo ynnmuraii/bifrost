@@ -46,7 +46,7 @@ pub struct Refusal {
     pub detail: String,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(test, target_os = "linux"))]
 /// Selects the startup progress shown for a portal request.
 pub(crate) fn portal_progress_message(
     portal_interface: &str,
@@ -111,6 +111,7 @@ impl Ready {
     /// `clipboard_enabled = true`» — so it is only ever set from the `Start` response of the
     /// session the adapter actually drives, never from a constant or from the mere presence
     /// of the interface.
+    #[cfg(target_os = "linux")]
     pub(crate) fn set_portal_clipboard(&mut self, enabled: bool) {
         self.backend.has_portal_clipboard = enabled;
     }

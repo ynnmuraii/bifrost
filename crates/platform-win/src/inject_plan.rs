@@ -106,8 +106,6 @@ pub enum Record {
 pub struct Plan {
     /// Records in call order.
     pub records: Vec<Record>,
-    /// Source event index of every record, same length as `records`.
-    pub owner: Vec<usize>,
     /// Records produced per source event index, same length as the input slice.
     /// Zero means the event was not representable (for example a key with no
     /// scancode) and can never be injected.
@@ -115,10 +113,15 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Append one record owned by source event `index`.
-    fn push(&mut self, index: usize, record: Record) {
-        self.records.push(record);
-        self.owner.push(index);
+    /// Account in event order, even after a partially accepted diagonal wheel.
+    pub(crate) fn accepted(&self, accepted_records: usize) -> impl Iterator<Item = bool> + '_ {
+        let mut left = accepted_records.min(self.records.len());
+        self.per_event.iter().map(move |&count| {
+            let count = usize::from(count);
+            let accepted = count != 0 && count <= left;
+            left = left.saturating_sub(count);
+            accepted
+        })
     }
 
     /// Total number of records.
@@ -149,70 +152,69 @@ impl Plan {
 /// Lay out a batch. Never fails; unrepresentable events end up with zero records.
 #[must_use]
 pub fn plan(events: &[InputEvent], vd: VirtualDesktop) -> Plan {
-    let mut plan = Plan {
-        records: Vec::with_capacity(events.len()),
-        owner: Vec::with_capacity(events.len()),
-        per_event: Vec::with_capacity(events.len()),
-    };
+    let mut plan = Plan::default();
+    plan_into(&mut plan, events, || vd);
+    plan
+}
 
-    for (index, event) in events.iter().enumerate() {
+/// Keep the buffers between batches. Query the desktop once per batch that
+/// needs it, never for a key, button, scroll or relative motion.
+pub(crate) fn plan_into(
+    plan: &mut Plan,
+    events: &[InputEvent],
+    mut desktop: impl FnMut() -> VirtualDesktop,
+) {
+    plan.records.clear();
+    plan.per_event.clear();
+    plan.records.reserve(events.len());
+    plan.per_event.reserve(events.len());
+    let mut vd = None;
+    for event in events {
         let before = plan.records.len();
         match *event {
             InputEvent::Key { key, state } => {
                 if let Some(scancode) = crate::hid::hid_key_to_scancode(key) {
                     let (scan, extended) = crate::hid::scancode_parts(scancode);
-                    plan.push(
-                        index,
-                        Record::Key {
-                            scan,
-                            extended,
-                            up: state.is_up(),
-                        },
-                    );
+                    plan.records.push(Record::Key {
+                        scan,
+                        extended,
+                        up: state.is_up(),
+                    });
                 }
             }
             InputEvent::Button { button, state } => {
-                plan.push(
-                    index,
-                    Record::Button {
-                        button,
-                        up: state.is_up(),
-                    },
-                );
+                plan.records.push(Record::Button {
+                    button,
+                    up: state.is_up(),
+                });
             }
             InputEvent::PointerRelative { dx, dy } => {
-                plan.push(index, Record::MoveRel { dx, dy });
+                plan.records.push(Record::MoveRel { dx, dy });
             }
             InputEvent::PointerAbsolute(position) => {
-                let (nx, ny) = vd.normalize(position.x.round() as i32, position.y.round() as i32);
-                plan.push(index, Record::MoveAbsNorm { x: nx, y: ny });
+                let (x, y) = vd
+                    .get_or_insert_with(&mut desktop)
+                    .normalize(position.x.round() as i32, position.y.round() as i32);
+                plan.records.push(Record::MoveAbsNorm { x, y });
             }
             InputEvent::Scroll { h120, v120 } => {
                 if v120 != 0 {
-                    plan.push(
-                        index,
-                        Record::Wheel {
-                            vertical: true,
-                            delta120: v120,
-                        },
-                    );
+                    plan.records.push(Record::Wheel {
+                        vertical: true,
+                        delta120: v120,
+                    });
                 }
                 if h120 != 0 {
-                    plan.push(
-                        index,
-                        Record::Wheel {
-                            vertical: false,
-                            delta120: h120,
-                        },
-                    );
+                    plan.records.push(Record::Wheel {
+                        vertical: false,
+                        delta120: h120,
+                    });
                 }
             }
         }
         let produced = (plan.records.len() - before) as u8;
         plan.per_event.push(produced);
     }
-
-    plan
 }
 
 /// Map the number of records the OS accepted back onto source events.
@@ -224,26 +226,55 @@ pub fn plan(events: &[InputEvent], vd: VirtualDesktop) -> Plan {
 /// invariant `applied_events + missing.len() == events.len()` holds.
 #[must_use]
 pub fn account(plan: &Plan, accepted_records: usize) -> (usize, Vec<usize>) {
-    let accepted = accepted_records.min(plan.records.len());
-    let mut applied = 0usize;
-    let mut consumed = 0usize;
-    let mut missing = Vec::new();
+    let missing: Vec<_> = plan
+        .accepted(accepted_records)
+        .enumerate()
+        .filter_map(|(index, accepted)| (!accepted).then_some(index))
+        .collect();
+    (plan.per_event.len() - missing.len(), missing)
+}
 
-    for (index, &count) in plan.per_event.iter().enumerate() {
-        let count = usize::from(count);
-        if count > 0 && consumed + count <= accepted {
-            applied += 1;
-        } else {
-            // `count == 0` (no record at all) and an event whose records only *partly* fit
-            // are both "not applied": a wheel that got one of its two axes through was not
-            // injected.
-            missing.push(index);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_model::Position;
+
+    #[test]
+    fn reusing_a_plan_never_replays_previous_input_or_stale_monitor_bounds() {
+        let mut plan = Plan::default();
+        let pointer = InputEvent::PointerAbsolute(Position::new(100., 50.));
+        for (width, expected) in [(101, 65535), (201, 32767)] {
+            let mut reads = 0;
+            plan_into(&mut plan, &[pointer, pointer], || {
+                reads += 1;
+                VirtualDesktop {
+                    left: 0,
+                    top: 0,
+                    width,
+                    height: 51,
+                }
+            });
+            assert_eq!(reads, 1);
+            assert_eq!(
+                plan.records,
+                [Record::MoveAbsNorm {
+                    x: expected,
+                    y: 65535
+                }; 2]
+            );
+            plan_into(
+                &mut plan,
+                &[InputEvent::Scroll { h120: 120, v120: 0 }],
+                || panic!("non-positional input must not query screen metrics"),
+            );
+            assert_eq!(
+                plan.records,
+                [Record::Wheel {
+                    vertical: false,
+                    delta120: 120
+                }]
+            );
+            assert_eq!(account(&plan, 1), (1, vec![]));
         }
-        // Records are laid out in event order, so every event occupies its slot whether or
-        // not the OS accepted its records. Advancing `consumed` only on success used to let
-        // a later event look accepted after an earlier one was partially accepted.
-        consumed += count;
     }
-
-    (applied, missing)
 }

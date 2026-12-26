@@ -20,7 +20,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use clipboard::{ClipboardContent, Marker};
-use platform_win::clipboard::{read_clipboard, write_clipboard, Clipboard};
+use platform_win::clipboard::{
+    read_clipboard, write_clipboard, write_clipboard_sequence, Clipboard,
+};
 
 /// Runs PowerShell with one script, or panics with its output.
 fn powershell(script: &str) {
@@ -132,8 +134,12 @@ fn a_written_text_round_trips_and_clearing_removes_it() {
         std::process::id()
     );
     let before = listener.sequence();
-    write_clipboard(Some(&text)).expect("the text is put on the clipboard");
+    let receipt = write_clipboard_sequence(Some(&text)).expect("the text is put on the clipboard");
     let after = listener.sequence();
+    assert_eq!(
+        receipt, after,
+        "a notification for our write must not become a new copy"
+    );
     assert!(
         after != before,
         "SetClipboardData moves the change counter: {after} == {before}"
@@ -142,18 +148,20 @@ fn a_written_text_round_trips_and_clearing_removes_it() {
     let snapshot = read_clipboard().expect("reading what was written");
     assert_eq!(
         snapshot.content,
-        Some(ClipboardContent::Text(text)),
+        Some(ClipboardContent::Text(text.clone())),
         "the text round-trips byte for byte"
     );
     assert!(snapshot.markers.is_empty(), "plain text carries no marker");
-    println!("set: read {:?} back at sequence {after}", snapshot.content);
+    let recopied = write_clipboard_sequence(Some(&text)).expect("copy identical text again");
+    assert_ne!(recopied, receipt, "a genuine recopy must not be suppressed");
+    assert_eq!(recopied, listener.sequence());
 
     // And clearing removes it: no text, and the counter moved again.
     write_clipboard(None).expect("the clipboard is emptied");
     let snapshot = read_clipboard().expect("reading the emptied clipboard");
     assert!(snapshot.content.is_none(), "nothing to paste after clear()");
     assert!(
-        listener.sequence() != after,
+        listener.sequence() != recopied,
         "EmptyClipboard moves the change counter too"
     );
 }

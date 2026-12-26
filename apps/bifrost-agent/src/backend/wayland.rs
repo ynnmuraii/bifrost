@@ -12,8 +12,9 @@
 //!   receiver needs it to inject, and a source needs it for the local replay of a
 //!   cancelled transition — «Инъекционная сессия нужна и источнику — ей проигрывается
 //!   буфер отменённого перехода».
-//! * **capture** (`InputCapture`): armed with barriers on the outer zone edges and
-//!   `Enable`d. The *compositor* decides when it becomes active («Активирует захват
+//! * **capture** (`InputCapture`): only an eligible source may arm barriers. A
+//!   relative-only receiver can use the zones without diverting physical input.
+//!   The *compositor* decides when capture becomes active («Активирует захват
 //!   композитор, когда указатель доходит до барьера: `Activated(activation_id,
 //!   cursor_position, barrier_id)`. Запросить активацию немедленно приложение не
 //!   может»), so `begin_capture` never starts suppression by itself: it checks that
@@ -24,8 +25,8 @@
 //! * Events captured while a transition is being prepared are buffered; cancelling
 //!   the transition replays them locally through the inject session, so «нельзя
 //!   «потерять» нажатие в Preparing» holds on Wayland too.
-//! * A `ZonesChanged` signal attempts to re-arm barriers. Enabled barriers are retained;
-//!   a refused re-arm is reported without recreating the session or opening a new dialog.
+//! * `ZonesChanged` refreshes passive bounds. An enabled session cannot replace its
+//!   barriers; report that limitation without opening a new permission dialog.
 //! * Display enumeration prefers capture zones and falls back to xdg-output logical
 //!   geometry independently of portal input permissions.
 //! * With absolute EIS regions, `EnterPrepare` positions are resolved by
@@ -44,10 +45,10 @@ use crate::backend::{ClipboardChange, Event, Injected, Ready, Refusal, Released,
 use input_model::{CaptureKind, HidKey, InputEvent, KeyState, MouseButton, Position, RepeatFilter};
 use platform_probe::SessionInfo;
 use platform_wayland::{
-    compositor_signature, portal_versions, select_pointer_mode, Barrier, BarrierID,
-    BarrierPosition, CapturedEvent, Compositor, EmergencyShortcuts, GrantStore, PointerMode,
-    PortalGrant, RelativeBounds, RelativeCursor, WaylandCapture, WaylandError, WaylandInjector,
-    INPUT_CAPTURE_INTERFACE, REMOTE_DESKTOP_INTERFACE,
+    compositor_signature, select_pointer_mode, Barrier, BarrierID, BarrierPosition, CapturedEvent,
+    Compositor, EmergencyShortcuts, GrantStore, PointerMode, PortalGrant, RelativeBounds,
+    RelativeCursor, WaylandCapture, WaylandError, WaylandInjector, INPUT_CAPTURE_INTERFACE,
+    REMOTE_DESKTOP_INTERFACE,
 };
 
 type HotkeyCandidate = (config::HotkeyBindings, Result<EmergencyShortcuts, String>);
@@ -220,7 +221,15 @@ fn portal_activation(
     barriers: &[BarrierSegment],
 ) -> protocol::ipc::PortalActivation {
     use protocol::ipc::{PointerAbs, PortalActivation, PortalEdge};
-    let edge = match barrier_id.and_then(|id| wayland_barriers::locate(barriers, id)) {
+    let hit = barrier_id.and_then(|id| wayland_barriers::locate(barriers, id));
+    if let Some((zone, edge)) = hit {
+        tracing::info!(
+            zone,
+            edge = edge.as_str(),
+            "activation came from this barrier"
+        );
+    }
+    let edge = match hit {
         Some((_, wayland_barriers::Edge::Left)) => PortalEdge::Left,
         Some((_, wayland_barriers::Edge::Right)) => PortalEdge::Right,
         Some((_, wayland_barriers::Edge::Top)) => PortalEdge::Top,
@@ -296,34 +305,47 @@ impl Wayland {
         platform_wayland::appid::register().await;
         let mut refusals = Vec::new();
 
-        let compositor = Compositor::detect().map_err(|error| fatal(&error))?;
-        let versions = portal_versions().await;
-        let signature = compositor_signature(&compositor, &versions);
+        // Reuse the four portal versions just probed for this launch, not one
+        // new D-Bus scan per role. An unnamed desktop gets no reusable grant.
+        let compositor = Compositor::detect().ok();
+        let versions = platform_wayland::PortalVersions {
+            input_capture: session.portals.input_capture,
+            remote_desktop: session.portals.remote_desktop,
+            clipboard: session.portals.clipboard,
+            global_shortcuts: session.portals.global_shortcuts,
+        };
+        let signature = compositor
+            .as_ref()
+            .map(|name| compositor_signature(name, &versions));
 
         // A token is only usable for the compositor and portal versions it was issued
         // for (`docs/03-architecture.md`: «при смене композитора или несовпадении
         // `compositor_signature` токен отбрасывается, а не переиспользуется»).
         let mut grants = GrantStore::new();
-        for token in restore_tokens {
-            grants.accept(
-                PortalGrant::new(
-                    token.portal_interface.clone(),
-                    token.restore_token.clone(),
-                    token.compositor_signature.clone(),
-                ),
-                &signature,
-            );
+        if let Some(signature) = &signature {
+            for token in restore_tokens {
+                grants.accept(
+                    PortalGrant::new(
+                        token.portal_interface.clone(),
+                        token.restore_token.clone(),
+                        token.compositor_signature.clone(),
+                    ),
+                    signature,
+                );
+            }
         }
 
         // Injection first: a source needs it too, for the local replay, and a node
         // that cannot inject cannot be part of a lease in either role.
-        let inject_grant = grants.get(REMOTE_DESKTOP_INTERFACE, &signature).cloned();
+        let inject_grant = signature
+            .as_deref()
+            .and_then(|s| grants.get(REMOTE_DESKTOP_INTERFACE, s));
         let _ = portal_progress.send(crate::backend::portal_progress_message(
             REMOTE_DESKTOP_INTERFACE,
             "inject",
             inject_grant.is_some(),
         ));
-        let mut injector = WaylandInjector::connect(inject_grant.as_ref())
+        let mut injector = WaylandInjector::connect(compositor.clone(), versions, inject_grant)
             .await
             .map_err(|error| fatal(&error))?;
         let injection_capabilities = injector.capabilities();
@@ -337,17 +359,24 @@ impl Wayland {
         // is the documented reason a GNOME 46 node cannot be a source.
         // Establish the safety path before trying optional actions. The startup
         // SetHotkeys candidate replaces it only after every enabled action is granted.
-        let initial = match portal_trigger(&hotkeys.emergency_release) {
-            Ok(trigger) => EmergencyShortcuts::register(&trigger)
-                .await
-                .map_err(|error| Refusal {
-                    code: portal_code(&error),
-                    detail: error.to_string(),
+        let initial = if versions.global_shortcuts == 0 {
+            Err(Refusal {
+                code: "HOTKEY_UNAVAILABLE",
+                detail: "GlobalShortcuts is not available on this desktop".into(),
+            })
+        } else {
+            match portal_trigger(&hotkeys.emergency_release) {
+                Ok(trigger) => EmergencyShortcuts::register(&trigger)
+                    .await
+                    .map_err(|error| Refusal {
+                        code: portal_code(&error),
+                        detail: error.to_string(),
+                    }),
+                Err(error) => Err(Refusal {
+                    code: "PORTAL_DENIED",
+                    detail: error,
                 }),
-            Err(error) => Err(Refusal {
-                code: "PORTAL_DENIED",
-                detail: error,
-            }),
+            }
         };
         let shortcuts = match initial {
             Ok(shortcuts) => Some(shortcuts),
@@ -362,43 +391,46 @@ impl Wayland {
             }
         };
 
-        // Capture: degradable. A denied dialog is reported and names its interface,
-        // which is what the GUI needs (scenario S8).
-        let capture_grant = grants.get(INPUT_CAPTURE_INTERFACE, &signature).cloned();
-        let _ = portal_progress.send(crate::backend::portal_progress_message(
-            INPUT_CAPTURE_INTERFACE,
-            "capture",
-            capture_grant.is_some(),
-        ));
-        let mut capture = match WaylandCapture::connect(capture_grant.as_ref()).await {
-            Ok(capture) => Some(capture),
-            Err(error) => {
-                refusals.push(Refusal {
-                    code: portal_code(&error),
-                    detail: format!(
-                        "portal {INPUT_CAPTURE_INTERFACE} is not usable here: {}",
-                        error_chain(&error)
-                    ),
-                });
-                None
-            }
-        };
-
+        // Do not open a capture dialog or intercept edges solely because v2
+        // exists. Relative-only injection still needs logical capture zones.
+        let source = session.supports_outgoing_input();
+        let needs_zones = !injection_capabilities.has_absolute_injection;
+        let mut capture = None;
         let mut barriers = Vec::new();
-        let mut armed = false;
-        if let Some(session) = capture.as_mut() {
-            match arm_capture(session, &mut barriers).await {
-                Ok(()) => armed = true,
-                Err(error) => refusals.push(Refusal {
-                    code: portal_code(&error),
-                    detail: format!("cannot arm the capture session: {}", error_chain(&error)),
-                }),
+        if let (Some(name), Some(signature)) = (compositor, signature.as_deref()) {
+            if session.capabilities.capture && (source || needs_zones) {
+                let grant = grants.get(INPUT_CAPTURE_INTERFACE, signature);
+                let _ = portal_progress.send(crate::backend::portal_progress_message(
+                    INPUT_CAPTURE_INTERFACE,
+                    "capture",
+                    grant.is_some(),
+                ));
+                match WaylandCapture::connect(name, versions, grant).await {
+                    Ok(mut opened) => {
+                        if source {
+                            match arm_capture(&mut opened, &mut barriers).await {
+                                Ok(()) => capture = Some(opened),
+                                Err(error) => refusals.push(Refusal {
+                                    code: portal_code(&error),
+                                    detail: format!(
+                                        "cannot arm the capture session: {}",
+                                        error_chain(&error)
+                                    ),
+                                }),
+                            }
+                        } else {
+                            capture = Some(opened);
+                        }
+                    }
+                    Err(error) => refusals.push(Refusal {
+                        code: portal_code(&error),
+                        detail: format!(
+                            "portal {INPUT_CAPTURE_INTERFACE} is not usable here: {}",
+                            error_chain(&error)
+                        ),
+                    }),
+                }
             }
-        }
-        if !armed {
-            // A session that cannot be armed cannot produce activations; drop it rather
-            // than leave a half-armed one behind.
-            capture = None;
         }
         let shortcuts = shortcuts.map(|shortcuts| {
             ShortcutTask::start(
@@ -413,13 +445,16 @@ impl Wayland {
         // it and `PortalGrantChanged` goes back, so `portal-restore.toml` stays core's
         // file (the agent never reads the configuration).
         let mut pending = VecDeque::new();
-        let mut reported: Vec<PortalGrant> = Vec::new();
-        if let Some(capture) = capture.as_ref() {
-            reported.extend(capture.grant());
-        }
-        reported.extend(injector.grant());
-        for grant in reported {
-            grants.accept(grant.clone(), &signature);
+        for grant in capture
+            .as_ref()
+            .and_then(WaylandCapture::grant)
+            .into_iter()
+            .chain(injector.grant())
+        {
+            let Some(signature) = signature.as_deref() else {
+                break;
+            };
+            grants.accept(grant.clone(), signature);
             pending.push_back(Event::PortalGrant(protocol::ipc::PortalGrant {
                 portal_interface: grant.portal_interface.clone(),
                 restore_token: grant.restore_token.clone(),
@@ -470,26 +505,22 @@ impl Wayland {
                 None
             }
         };
-        if clipboard.is_none() && portal_clipboard.is_none() {
-            tracing::info!(
-                "no clipboard: this compositor has no ext_data_control_manager_v1; this \
-                 session will not do the clipboard"
-            );
+        if !source {
+            refusals.push(Refusal {
+                code: "PHYSICAL_STATE_UNAVAILABLE",
+                detail: "Outgoing input switching is disabled: Wayland InputCapture cannot report a complete physical pressed state; receiving input and audio remain available".to_owned(),
+            });
         }
-
-        refusals.push(Refusal {
-            code: "PHYSICAL_STATE_UNAVAILABLE",
-            detail: "Outgoing input switching is disabled: Wayland InputCapture cannot report a complete physical pressed state; receiving input and audio remain available".to_owned(),
-        });
         let mut ready = refine_ready(
             session,
-            capture.is_some(),
+            source && capture.is_some(),
             &injector,
             shortcuts.is_some(),
             ClipboardRoute::of(clipboard.is_some(), portal_clipboard.is_some()),
             &refusals,
         );
         ready.set_portal_clipboard(portal_clipboard_enabled);
+        ready.backend.has_portal_persistence = !grants.is_empty();
         let wayland = Wayland {
             ready: ready.clone(),
             capture,
@@ -610,6 +641,12 @@ impl Wayland {
     /// only, so a portal-only node answers `false` here and never announces `CLIPBOARD_IMAGE`.
     pub fn image_clipboard_available(&self) -> bool {
         self.clipboard.is_some()
+    }
+
+    pub fn set_portal_read_policy(&mut self, enabled: bool, allow_unclassified: bool) {
+        if let Some(portal) = &mut self.portal_clipboard {
+            portal.set_read_policy(enabled, allow_unclassified);
+        }
     }
 
     /// The next clipboard change the *user* made.
@@ -779,10 +816,8 @@ impl Wayland {
     pub async fn displays(&mut self) -> Vec<crate::displays::RawDisplay> {
         let zones = self
             .capture
-            .as_ref()
-            .map(zones_of)
-            .unwrap_or_default()
-            .into_iter()
+            .iter()
+            .flat_map(zones_of)
             .enumerate()
             .map(|(index, zone)| platform_wayland::displays::Display {
                 id: format!("zone-{index}"),
@@ -834,8 +869,10 @@ impl Wayland {
     /// `PrepareInject` clears the relative estimate; positioning is deferred until the
     /// first pointer event, so an aborted prepare does not move the local cursor.
     pub async fn prepare_inject(&mut self) -> Result<(), String> {
-        self.injector.pump().await;
-        self.injector.reset_applied_edges();
+        self.injector
+            .prepare_inject()
+            .await
+            .map_err(|error| error.to_string())?;
         self.relative_cursor = None;
         self.receiving = true;
         Ok(())
@@ -845,10 +882,10 @@ impl Wayland {
         self.injector.applied_edges()
     }
     fn initialize_relative_cursor(&mut self) {
-        if select_pointer_mode(self.injector.capabilities()) != PointerMode::Relative {
-            return;
-        }
-        let bounds = self.capture.as_ref().and_then(relative_bounds_of);
+        let bounds = self
+            .capture
+            .as_ref()
+            .and_then(|capture| relative_bounds(zones_of(capture)));
         let Some(bounds) = bounds else {
             tracing::warn!(
                 "EIS has relative pointer but no logical capture bounds; keyboard, buttons \
@@ -874,45 +911,23 @@ impl Wayland {
     /// compositor has no absolute region; keyboard, button, and scroll events are unchanged.
     pub async fn inject(&mut self, events: &[InputEvent]) -> Injected {
         self.injector.pump().await;
-        let relative_only =
-            select_pointer_mode(self.injector.capabilities()) == PointerMode::Relative;
-        if relative_only
-            && self.relative_cursor.is_none()
+        let translate = select_pointer_mode(self.injector.capabilities()) == PointerMode::Relative
             && events
                 .iter()
-                .any(|event| matches!(event, InputEvent::PointerAbsolute(_)))
-        {
+                .any(|event| matches!(event, InputEvent::PointerAbsolute(_)));
+        if translate && self.relative_cursor.is_none() {
             self.initialize_relative_cursor();
         }
-        let mapped: Vec<InputEvent> = events
-            .iter()
-            .map(|event| match event {
-                InputEvent::PointerAbsolute(position) if relative_only => self
-                    .relative_cursor
-                    .as_mut()
-                    .map(|cursor| {
-                        let motion = cursor.move_to(*position);
-                        InputEvent::PointerRelative {
-                            dx: motion.dx,
-                            dy: motion.dy,
-                        }
-                    })
-                    .unwrap_or(*event),
-                _ => *event,
-            })
-            .collect();
-        let outcome = self.injector.inject(&mapped);
-        let relative_actual = if outcome.os_error.is_none()
-            && events
-                .iter()
-                .take(outcome.applied_count)
-                .any(|event| matches!(event, InputEvent::PointerAbsolute(_)))
-        {
-            self.relative_cursor.map(|cursor| cursor.position())
-        } else {
-            None
+        let outcome = match self.relative_cursor.as_mut().filter(|_| translate) {
+            Some(cursor) => self.injector.inject_relative(events, cursor),
+            None => self.injector.inject(events),
         };
-        let actual = outcome.actual.or(relative_actual);
+        // A failed flush may have moved the cursor by an unknown prefix.
+        // Establish a fresh origin before translating any later absolute batch.
+        if translate && outcome.os_error.is_some() {
+            self.relative_cursor = None;
+        }
+        let actual = outcome.actual;
         record_injection_holds(
             &mut self.pressed_keys,
             &mut self.pressed_buttons,
@@ -995,6 +1010,19 @@ impl Wayland {
         }
         // The EIS stream carries resumptions and the cursor; it must not stall.
         self.injector.pump().await;
+        if !self.injector.is_connected()
+            && self.ready.capabilities.iter().any(|name| name == "INJECT")
+        {
+            self.ready
+                .capabilities
+                .retain(|name| !matches!(name.as_str(), "INJECT" | "ABSOLUTE_POINTER"));
+            self.ready.backend.has_absolute_injection = false;
+            self.relative_cursor = None;
+            return Some(Event::Failed {
+                code: ::ipc::agent::PORTAL_INJECTION_LOST,
+                detail: "the Wayland input emulation connection closed".to_owned(),
+            });
+        }
 
         let Wayland {
             capture,
@@ -1113,6 +1141,7 @@ impl Wayland {
             Step::Captured(None) => {
                 // The portal session ended (the compositor closed or disabled it).
                 self.capture = None;
+                self.relative_cursor = None;
                 self.edge_fx(edgefx::Update::Clear);
                 if self.mode == Mode::Observe {
                     tracing::info!("the Wayland capture session ended");
@@ -1130,8 +1159,7 @@ impl Wayland {
         }
     }
 
-    /// Turns one portal event into at most one agent event, doing the async work
-    /// (re-arming barriers) that `ZoneChanged` needs.
+    /// Turns one portal event into at most one agent event, refreshing changed zones.
     async fn map_event(&mut self, event: CapturedEvent) -> Option<Event> {
         match event {
             CapturedEvent::Input(input) => {
@@ -1140,7 +1168,6 @@ impl Wayland {
                 // Dropped for every mode, so a buffered replay cannot re-send a repeat
                 // either.
                 if self.repeats.is_repeat(&input, false) {
-                    tracing::trace!(?input, "dropping an OS autorepeat");
                     return None;
                 }
                 if self.mode == Mode::Remote {
@@ -1168,15 +1195,6 @@ impl Wayland {
                     cursor,
                     barrier_id,
                 });
-                if let Some((zone, edge)) =
-                    barrier_id.and_then(|id| wayland_barriers::locate(&self.barriers, id))
-                {
-                    tracing::info!(
-                        zone,
-                        edge = edge.as_str(),
-                        "activation came from this barrier"
-                    );
-                }
                 // The activation *is* the edge crossing on Wayland; core needs it to
                 // start the transition.
                 Some(Event::AtEdge {
@@ -1201,11 +1219,9 @@ impl Wayland {
                 }
             }
             CapturedEvent::ZonesChanged { zone_set } => {
-                tracing::info!(zone_set, "the zone set changed; re-arming the barriers");
-                // `ZonesChanged` is the Wayland equivalent of a RandR notify
-                // (`docs/03-architecture.md`), but display enumeration is KVM-040, so
-                // nothing is reported to core here.
-                match self.rearm().await {
+                tracing::info!(zone_set, "refreshing the Wayland zones");
+                self.relative_cursor = None;
+                match self.refresh_zones().await {
                     Ok(()) => None,
                     Err(detail) => Some(Event::Failed {
                         code: "PORTAL_FRONTEND_STUCK",
@@ -1220,59 +1236,23 @@ impl Wayland {
         }
     }
 
-    /// Re-reads the zones and sets the barriers again, recreating the session when the
-    /// compositor refuses to change barriers on a live one (GNOME 46).
-    async fn rearm(&mut self) -> Result<(), String> {
+    async fn refresh_zones(&mut self) -> Result<(), String> {
         let Some(capture) = self.capture.as_mut() else {
-            return Err("there is no capture session to re-arm".to_owned());
+            return Err("there is no capture session to refresh".to_owned());
         };
-        if let Err(error) = capture.refresh_zones().await {
-            return Err(format!("GetZones failed: {error}"));
+        capture
+            .refresh_zones()
+            .await
+            .map_err(|error| format!("GetZones failed: {error}"))?;
+        // set_barriers rejects enabled sessions before making a portal call.
+        // Retain accepted IDs rather than preparing an unusable replacement.
+        if capture.is_enabled() {
+            return Err(
+                "the active session cannot re-arm barriers without reopening InputCapture"
+                    .to_owned(),
+            );
         }
-        let zones: Vec<Zone> = zones_of(capture);
-        let barriers = wayland_barriers::derive(&zones);
-        let request: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|segment| {
-                let id = BarrierID::new(segment.id)?;
-                Some(Barrier::new(
-                    id,
-                    BarrierPosition::new(segment.x1, segment.y1, segment.x2, segment.y2),
-                ))
-            })
-            .collect();
-
-        match capture.set_barriers(&request).await {
-            Ok(rejected) => {
-                if !rejected.is_empty() {
-                    tracing::warn!(
-                        rejected = ?rejected,
-                        "the compositor refused some barriers; retaining accepted barriers"
-                    );
-                }
-                let accepted: Vec<BarrierSegment> = barriers
-                    .into_iter()
-                    .filter(|barrier| !rejected.contains(&barrier.id))
-                    .collect();
-                tracing::info!(zones = ?zones, barriers = ?accepted, "Wayland zones and accepted barriers");
-                self.barriers = accepted;
-                Ok(())
-            }
-            Err(WaylandError::BarriersWhileEnabled) => {
-                tracing::warn!(
-                    "the compositor will not update barriers on this live session; retaining \
-                     the existing accepted barriers rather than opening another portal session"
-                );
-                Err(
-                    "the active session cannot re-arm barriers without reopening InputCapture"
-                        .to_owned(),
-                )
-            }
-            Err(error) => Err(format!(
-                "SetPointerBarriers failed: {}",
-                error_chain(&error)
-            )),
-        }
+        Ok(())
     }
 }
 
@@ -1343,31 +1323,15 @@ fn record_injection_holds(
 ///
 /// `ashpd`'s `Region` is `(width, height, x, y)` behind accessors; the sign of the
 /// offsets is whatever the compositor uses and is carried through.
-fn zones_of(capture: &WaylandCapture) -> Vec<Zone> {
-    capture
-        .zones()
-        .iter()
-        .map(|region| {
-            Zone::new(
-                region.x_offset(),
-                region.y_offset(),
-                region.width() as i32,
-                region.height() as i32,
-            )
-        })
-        .collect()
-}
-
-/// Calculates a bounding box directly from the capture portal's logical zones.
-fn relative_bounds_of(capture: &WaylandCapture) -> Option<RelativeBounds> {
-    relative_bounds(capture.zones().iter().map(|region| {
+fn zones_of(capture: &WaylandCapture) -> impl Iterator<Item = Zone> + '_ {
+    capture.zones().iter().map(|region| {
         Zone::new(
             region.x_offset(),
             region.y_offset(),
             region.width() as i32,
             region.height() as i32,
         )
-    }))
+    })
 }
 
 fn relative_bounds(zones: impl Iterator<Item = Zone>) -> Option<RelativeBounds> {
@@ -1396,9 +1360,8 @@ async fn arm_capture(
     capture: &mut WaylandCapture,
     installed: &mut Vec<BarrierSegment>,
 ) -> Result<(), WaylandError> {
-    capture.refresh_zones().await?;
-    let zones: Vec<Zone> = zones_of(capture);
-    let segments = wayland_barriers::derive(&zones);
+    let zones: Vec<_> = zones_of(capture).collect();
+    let mut segments = wayland_barriers::derive(&zones);
     let request: Vec<Barrier> = segments
         .iter()
         .filter_map(|segment| {
@@ -1416,16 +1379,10 @@ async fn arm_capture(
             "the compositor refused some barriers; retaining accepted barriers"
         );
     }
-    let accepted: Vec<BarrierSegment> = segments
-        .into_iter()
-        .filter(|segment| !rejected.contains(&segment.id))
-        .collect();
-    tracing::info!(zones = ?zones, barriers = ?accepted, "Wayland zones and accepted barriers");
-    // A session that is already enabled cannot be enabled twice.
-    if !capture.is_enabled() {
-        capture.enable().await?;
-    }
-    *installed = accepted;
+    segments.retain(|segment| !rejected.contains(&segment.id));
+    tracing::info!(zones = ?zones, barriers = ?segments, "Wayland zones and accepted barriers");
+    capture.enable().await?;
+    *installed = segments;
     Ok(())
 }
 
@@ -1529,12 +1486,11 @@ fn refine_ready(
         route.has_text(),
         route.has_image(),
     );
-    // `Ready::from_session` carries what the *probe* could know, and the probe is honest about
-    // the clipboard: it says `false` at probe time because only the adapter knows. So the
-    // capability is also *added* here, not merely kept.
-    ready.set_text_clipboard(route.has_text());
-    // The image bit is the data-control route's alone; the portal route never carries PNG.
-    ready.set_image_clipboard(route.has_image());
+    if route == ClipboardRoute::Portal {
+        ready
+            .capabilities
+            .push(::ipc::agent::PORTAL_CLIPBOARD_POLICY.to_owned());
+    }
 
     ready.backend.has_absolute_injection = absolute;
     ready.backend.has_emergency_hotkey = has_hotkey;

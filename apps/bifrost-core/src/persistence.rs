@@ -20,14 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::layout::{Layout, Pair};
 use crate::layout_store::LayoutStore;
-use crate::ownership_store::OwnershipStore;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct OwnershipKey {
-    serial: u64,
-    max_seen: u64,
-    owner: Option<geometry::NodeId>,
-}
+use crate::ownership_store::{OwnershipSnapshot, OwnershipStore};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CompletionError {
@@ -51,7 +44,7 @@ struct PendingIntent {
 
 #[derive(Default)]
 struct Intent {
-    ownership: Option<OwnershipKey>,
+    ownership: Option<OwnershipSnapshot>,
     layout: Option<Box<(Pair, Pair, config::TopologyConfig)>>,
     layout_inflight: Option<(Pair, Pair)>,
     durable_layout: Option<(Pair, Pair)>,
@@ -62,7 +55,7 @@ struct Intent {
     pending: Option<PendingIntent>,
     /// What was last accepted for comparison, so unchanged publishes cost nothing. Retained on
     /// failure so the same pair can be retried.
-    submitted_ownership: Option<OwnershipKey>,
+    submitted_ownership: OwnershipSnapshot,
     submitted_layout: Option<(Pair, Pair)>,
     ownership_error: Option<String>,
     applied_layout_error: Option<String>,
@@ -81,20 +74,15 @@ struct Intent {
 
 /// Applies one ownership value to the intent slot; returns whether the worker must wake.
 ///
-/// `None` owner is the store's documented no-op: the schema cannot hold a floor without an owner
-/// to name (`workspace.owner_claim_serial` is «последний известный owner»). Publishing it must
-/// therefore **not** replace a named pair that is already queued — a claim followed by an abandon
-/// before the worker wakes would otherwise lose the pair whose serial is the floor a restart
-/// needs. Only a named value is queued, and it keeps the latest monotone serial.
-fn merge_ownership(state: &mut Intent, key: OwnershipKey) -> bool {
-    if key.owner.is_none() {
+/// A hand-off can raise the floor before a new owner is adopted. Neither observation
+/// should discard the other, even if the worker has not picked up the previous write.
+fn merge_ownership(state: &mut Intent, update: OwnershipSnapshot) -> bool {
+    let next = state.submitted_ownership.merge(update);
+    if next == state.submitted_ownership && state.ownership_error.is_none() {
         return false;
     }
-    if state.submitted_ownership.as_ref() == Some(&key) && state.ownership_error.is_none() {
-        return false;
-    }
-    state.submitted_ownership = Some(key.clone());
-    state.ownership = Some(key);
+    state.submitted_ownership = next;
+    state.ownership = Some(next);
     true
 }
 
@@ -124,6 +112,7 @@ impl Persistence {
         let restored = layout.restored();
         let intent = Arc::new(Mutex::new(Intent {
             durable_layout: Some((restored.applied(), restored.max_seen())),
+            submitted_ownership: ownership.saved(),
             pending_unresolved,
             ..Intent::default()
         }));
@@ -183,8 +172,7 @@ impl Persistence {
                             )
                         };
                         if let Some(key) = ownership_intent {
-                            let outcome =
-                                ownership.observe_values(key.serial, key.max_seen, key.owner);
+                            let outcome = ownership.persist(key);
                             let mut state = worker_intent.lock().expect("the intent slot");
                             match outcome {
                                 Ok(()) => state.ownership_error = None,
@@ -362,11 +350,7 @@ impl Persistence {
 
     /// The pair and floor the router just decided — only the values the store writes.
     pub fn observe_ownership(&self, ownership: &focus_router::Ownership) {
-        let key = OwnershipKey {
-            serial: ownership.serial(),
-            max_seen: ownership.max_seen_serial(),
-            owner: ownership.owner().copied(),
-        };
+        let key = OwnershipSnapshot::from_router(ownership);
         let mut state = self.intent.lock().expect("the intent slot");
         if !merge_ownership(&mut state, key) {
             return;
@@ -961,34 +945,55 @@ mod tests {
     #[test]
     fn an_ownerless_publish_never_drops_a_queued_named_pair() {
         let mut state = Intent::default();
-        let named = OwnershipKey {
-            serial: 2,
-            max_seen: 2,
-            owner: Some(node()),
-        };
-        assert!(
-            merge_ownership(&mut state, named.clone()),
-            "the claim queues"
-        );
-        let ownerless = OwnershipKey {
-            serial: 3,
-            max_seen: 3,
-            owner: None,
-        };
-        assert!(
-            !merge_ownership(&mut state, ownerless),
-            "an ownerless value must not wake the worker"
-        );
-        assert_eq!(
-            state.ownership,
-            Some(named),
-            "the queued named pair was replaced by an ownerless value"
-        );
-
-        // And the same value is still queued for a retry after a failure.
+        let mut router = focus_router::Ownership::new(node(), true);
+        router.adopt(2, node());
+        assert!(merge_ownership(
+            &mut state,
+            OwnershipSnapshot::from_router(&router)
+        ));
+        router.abandon();
+        router.observe_serial(3);
+        let ownerless = OwnershipSnapshot::from_router(&router);
+        assert!(merge_ownership(&mut state, ownerless));
+        let queued = state.ownership.expect("the queued pair survives");
+        assert_eq!(queued.pair, Some((2, node())));
+        assert_eq!(queued.max_seen, 3);
+        assert!(!merge_ownership(&mut state, ownerless));
         state.ownership_error = Some("disk".to_owned());
-        let retry = state.ownership.clone().expect("named");
-        assert!(merge_ownership(&mut state, retry));
+        assert!(merge_ownership(&mut state, ownerless));
+        assert_eq!(state.ownership, Some(queued));
+    }
+
+    #[test]
+    fn pending_handoff_survives_restart_without_inventing_an_owner() {
+        let dir = temp_dir("pending-handoff");
+        let path = dir.join("config.toml");
+        config_at(&path);
+        let config = config::Config::load(&path).unwrap();
+        let other = geometry::NodeId::new([1; 32]);
+        let mut state = focus_router::Ownership::new(node(), true);
+        state.adopt(7, node());
+        let mut persistence = Persistence::start(
+            OwnershipStore::new(path.clone(), &config),
+            LayoutStore::new(path.clone(), &config, node()),
+            false,
+        );
+        let held = config::FileLock::acquire(&path).unwrap();
+        persistence.observe_ownership(&state);
+        state.begin_hand_off(other, 8);
+        persistence.observe_ownership(&state);
+        drop(held);
+        persistence.shutdown().unwrap();
+
+        let loaded = config::Config::load(&path).unwrap();
+        let saved = OwnershipSnapshot::from_config(&loaded);
+        let restored =
+            focus_router::Ownership::new(node(), true).restore(saved.max_seen, saved.pair);
+        assert_eq!(restored.owner(), Some(&node()));
+        assert_eq!(restored.serial(), 7);
+        assert_eq!(restored.next_claim_serial(), 9);
+        assert!(restored.is_newer_than_current(8, &other));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Claim then abandon under a held lock: the queued named pair is what reaches the disk.

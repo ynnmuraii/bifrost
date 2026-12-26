@@ -108,16 +108,38 @@ pub(crate) fn startup_paths() -> Option<&'static Paths> {
 /// missing `HOME`/`%APPDATA%`); the role then fails the same way it would have
 /// without this module.
 pub fn adopt(args: &mut [String]) -> Option<&'static Relocation> {
-    let cli = crate::CliPaths::parse(args.iter());
-    if cli.root.is_some() {
+    let (cli, command) = crate::CliPaths::parse_with_command(args);
+    if cli.root.is_some() || command == Some("doctor") {
         return None;
     }
-    let paths = paths::resolve().ok()?;
+    let paths = paths::resolve(paths::RuntimeMode::Prepare).ok()?;
     let relocation = prepare_arguments(paths, &cli, args, LOCK_WAIT, &rename_dir);
     log(&relocation);
     let _ = STARTUP.set(relocation.paths.clone());
     let _ = REPORT.set(relocation);
     REPORT.get()
+}
+
+/// Mirror the profile selection without acquiring a lock or performing a rename.
+/// A new directory always wins; never inspect a symlink as a legacy profile.
+pub(crate) fn inspect_paths() -> Result<Paths, crate::ConfigError> {
+    let paths = paths::resolve(paths::RuntimeMode::Inspect)?;
+    let existing = |dir: &Path| {
+        if std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            if let Some(old) = legacy_default(dir) {
+                if std::fs::symlink_metadata(&old).is_ok_and(|meta| meta.is_dir()) {
+                    return old;
+                }
+            }
+        }
+        dir.to_path_buf()
+    };
+    Ok(Paths::new(
+        existing(paths.config_dir()),
+        existing(paths.data_dir()),
+        existing(paths.state_dir()),
+        paths.runtime_dir().map(Path::to_path_buf),
+    ))
 }
 
 /// Logs the last [`adopt`] report again, for a role whose subscriber is created

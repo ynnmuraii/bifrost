@@ -75,7 +75,7 @@ pub enum ClipboardError {
     HashMismatch,
     /// `CLIPBOARD_INVALID`: not UTF-8, a wrong MIME, or a chunk out of order.
     Invalid,
-    /// `CLIPBOARD_SECRET`: marked by a password manager and `skip_secret_marked = true`.
+    /// `CLIPBOARD_SECRET`: marked by a password manager or refused by the portal policy.
     Secret,
     /// `CLIPBOARD_SUPERSEDED`: a newer local copy won over this incoming offer.
     Superseded,

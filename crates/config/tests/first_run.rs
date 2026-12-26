@@ -41,6 +41,7 @@ fn paths_under(root: &Path) -> Paths {
 fn candidate(name: &str, address: Ipv4Addr, is_up: bool, has_default_route: bool) -> Candidate {
     Candidate {
         name: name.to_owned(),
+        adapter_id: None,
         address,
         index: 1,
         prefix_len: 24,
@@ -276,6 +277,22 @@ fn benchmarking_network_is_not_a_lan_candidate() {
 }
 
 #[test]
+fn duplicate_addresses_at_different_ranks_are_neither_repeated_nor_auto_selected() {
+    let repeated = Ipv4Addr::new(192, 168, 1, 21);
+    let unique = Ipv4Addr::new(192, 168, 1, 22);
+    let adapters = [
+        candidate("Ethernet", repeated, true, true),
+        candidate("Wi-Fi", unique, true, false),
+        candidate("wg0", repeated, true, false),
+    ];
+    assert_eq!(ranked_addresses(&adapters), vec![repeated, unique]);
+    assert_eq!(
+        config::first_run::automatic_address(&adapters),
+        Some(unique)
+    );
+}
+
+#[test]
 fn lan_addresses_offers_only_addresses_a_peer_could_dial() {
     // The platform half is real here; the assertion is about the filter and the
     // order, never about how many addresses this host happens to have.
@@ -317,15 +334,14 @@ fn ensure_config_writes_a_valid_document_and_leaves_one_alone() {
     // ADR-008: the channel is opt-in, so the first run leaves it off.
     assert!(!config.clipboard.enabled);
 
-    // The written address is what this host's own chooser picked — and when it
-    // picked nothing, the documented fallback pair the validation table allows.
-    match lan_addresses().first().copied() {
-        Some(best) => assert_eq!(config.network.listen_address, best.to_string()),
-        None => {
-            assert_eq!(config.network.listen_address, "0.0.0.0");
-            assert!(config.network.allow_any_interface);
-        }
-    }
+    let interfaces = config::first_run::lan_interfaces();
+    let best = config::first_run::automatic_address(&interfaces).unwrap_or(Ipv4Addr::LOCALHOST);
+    assert_eq!(config.network.listen_address, best.to_string());
+    assert_eq!(
+        config.network.listen_adapter.as_deref(),
+        config::first_run::adapter_for(best, &interfaces)
+    );
+    assert!(!config.network.allow_any_interface);
 
     // A second call changes nothing at all.
     let before = std::fs::read_to_string(&file).expect("still readable");

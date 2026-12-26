@@ -15,9 +15,11 @@
 //!
 //! ```text
 //! cargo run -p platform-wayland --example spike_wl_inject -- \
-//!     [--seconds 20] [--at X,Y] [--direct]
+//!     [--seconds 20] [--at X,Y | --probe-only] [--direct | --grant-store PATH]
 //! ```
 //!
+//! `--probe-only` opens the portal, reports actual EIS devices and disconnects without
+//! sending input. Without `--grant-store`, portal access is temporary and input-only.
 //! Without `--at` the spike draws a small circle around the centre of the first region;
 //! with `--at` it only places the cursor once, which is the interesting case for the
 //! fractional-scaling check.
@@ -55,6 +57,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     struct Args {
         seconds: u64,
         at: Option<Position>,
+        probe_only: bool,
         direct: bool,
         grant_store: Option<std::path::PathBuf>,
     }
@@ -63,6 +66,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut args = Args {
             seconds: 20,
             at: None,
+            probe_only: false,
             direct: false,
             grant_store: None,
         };
@@ -88,6 +92,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .map_err(|_| format!("bad --at y in {value}"))?;
                     args.at = Some(Position::new(x, y));
                 }
+                "--probe-only" => args.probe_only = true,
                 "--direct" => args.direct = true,
                 "--grant-store" => {
                     args.grant_store = Some(std::path::PathBuf::from(
@@ -97,17 +102,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 other => return Err(format!("unknown argument {other}")),
             }
         }
+        if args.probe_only && args.at.is_some() {
+            return Err("--probe-only cannot send input with --at".into());
+        }
+        if args.direct && args.grant_store.is_some() {
+            return Err("--direct does not use a portal grant".into());
+        }
         Ok(args)
     }
 
     let args = match parse_args() {
         Ok(args) => args,
         Err(message) => {
-            eprintln!("spike_wl_inject: {message}");
             eprintln!(
-                "usage: spike_wl_inject [--seconds N] [--at X,Y] [--direct] [--grant-store PATH]"
+                "usage: spike_wl_inject [--seconds N] [--at X,Y | --probe-only] [--direct | --grant-store PATH]"
             );
-            return Ok(());
+            return Err(message.into());
         }
     };
 
@@ -151,7 +161,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         WaylandInjector::connect_direct().await?
     } else {
         println!("connecting through org.freedesktop.portal.RemoteDesktop");
-        WaylandInjector::connect(grant.as_ref()).await?
+        if args.grant_store.is_some() {
+            WaylandInjector::connect(Some(compositor), versions, grant.as_ref()).await?
+        } else {
+            WaylandInjector::connect_input_probe(Some(compositor), versions).await?
+        }
     };
 
     println!("ei protocol version: {:?}", injector.ei_protocol_version());
@@ -180,7 +194,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let deadline = Duration::from_secs(args.seconds);
+    let mut failure = None;
     let work = async {
+        if args.probe_only {
+            return;
+        }
         if let Some(position) = args.at {
             match injector.resolve_absolute(position) {
                 Some((x, y)) => {
@@ -198,6 +216,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 outcome.actual,
                 outcome.os_error.as_ref().map(ToString::to_string)
             );
+            failure = outcome.os_error.map(|error| error.to_string());
+            return;
         } else if let Some(region) = injector.absolute_region() {
             let centre = Position::new(
                 f64::from(region.x) + f64::from(region.width) / 2.0,
@@ -261,7 +281,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if tokio::time::timeout(deadline, work).await.is_err() {
-        println!("{} s timeout reached", args.seconds);
+        failure = Some(format!("{} s timeout reached", args.seconds));
     }
 
     let released = injector.release_all();
@@ -292,5 +312,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     injector.disconnect().await?;
     println!("disconnected");
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
     Ok(())
 }

@@ -337,9 +337,13 @@ impl Config {
     /// Recovery is read-only: loading never overwrites either copy. If neither
     /// copy is usable, report the primary's error rather than hiding its cause.
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Config, ConfigError> {
-        let path = path.as_ref();
+        Self::load_with_recovery(path.as_ref()).map(|(config, _)| config)
+    }
+
+    /// The same validated load, including whether the backup supplied the document.
+    pub fn load_with_recovery(path: &std::path::Path) -> Result<(Config, bool), ConfigError> {
         match Self::load_file(path) {
-            Ok(config) => Ok(config),
+            Ok(config) => Ok((config, false)),
             Err(primary_error) => {
                 let backup = crate::save::suffixed(path, ".bak");
                 match Self::load_file(&backup) {
@@ -349,7 +353,7 @@ impl Config {
                             backup = %backup.display(),
                             "configuration unavailable or invalid; recovered validated backup"
                         );
-                        Ok(config)
+                        Ok((config, true))
                     }
                     Err(_) => Err(primary_error),
                 }
@@ -549,6 +553,10 @@ pub struct NetworkConfig {
     /// `allow_any_interface = true`.
     #[serde(default)]
     pub listen_address: String,
+    /// OS-local adapter identity, or "auto" for explicit ranked LAN selection.
+    /// No identity on legacy profiles until the configured address is observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_adapter: Option<String>,
     /// Input/control port. `docs/05-protocol.md`: both nodes listen on 47901.
     #[serde(default = "default_port_input")]
     pub port_input: u16,
@@ -579,6 +587,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         NetworkConfig {
             listen_address: String::new(),
+            listen_adapter: None,
             port_input: default_port_input(),
             port_clipboard: default_port_clipboard(),
             reconnect_backoff_ms: default_backoff(),
@@ -649,6 +658,20 @@ impl NetworkConfig {
                 "an IP address literal, e.g. 192.168.1.10",
             )
         })?;
+        if let Some(adapter) = &self.listen_adapter {
+            if adapter.trim().is_empty()
+                || adapter.len() > 256
+                || !parsed.is_ipv4()
+                || parsed.is_loopback()
+                || parsed.is_unspecified()
+            {
+                return Err(ConfigError::invalid(
+                    "network.listen_adapter",
+                    "invalid selection",
+                    "an adapter identifier or auto with a concrete LAN IPv4 address",
+                ));
+            }
+        }
         if parsed.is_unspecified() && !self.allow_any_interface {
             return Err(ConfigError::coded(
                 ErrorCode::Listen,
@@ -690,9 +713,13 @@ impl NetworkConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceConfig {
-    /// Persisted last known ownership claim serial (Lamport counter).
+    /// Serial of the last adopted owner, never that of a pending claim.
     #[serde(default)]
     pub owner_claim_serial: u64,
+    /// Separate high-water mark only when ahead of the adopted pair. Legacy
+    /// profiles carry their floor in `owner_claim_serial`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seen_serial: Option<u64>,
     /// Persisted last known owner; empty means none.
     #[serde(default)]
     pub owner_node_id: String,
@@ -711,6 +738,7 @@ impl Default for WorkspaceConfig {
     fn default() -> Self {
         WorkspaceConfig {
             owner_claim_serial: 0,
+            max_seen_serial: None,
             owner_node_id: String::new(),
             link_ping_ms: default_link_ping_ms(),
             link_timeout_ms: default_link_timeout_ms(),
@@ -952,9 +980,12 @@ pub struct ClipboardConfig {
     /// Opt-in on both sides.
     #[serde(default)]
     pub enabled: bool,
-    /// Skip content marked as a secret by password managers.
+    /// Legacy configuration input. Marked contents are always refused.
     #[serde(default = "crate::truthy")]
     pub skip_secret_marked: bool,
+    /// Explicit source-side consent for text with no portal hint, never a secret override.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unclassified_portal_text: bool,
     /// Maximum transfer size; at most 1 MiB (the protocol limit).
     #[serde(default = "default_clipboard_max_bytes")]
     pub max_bytes: u64,
@@ -987,6 +1018,7 @@ impl Default for ClipboardConfig {
         ClipboardConfig {
             enabled: false,
             skip_secret_marked: true,
+            allow_unclassified_portal_text: false,
             max_bytes: default_clipboard_max_bytes(),
             rate_bytes_per_s: default_clipboard_rate(),
             images: false,

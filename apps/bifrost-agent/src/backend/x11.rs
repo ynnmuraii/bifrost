@@ -616,7 +616,6 @@ fn drain_capture(
         match event {
             CapturedEvent::Input(event) => {
                 if repeats.is_repeat(&event, false) {
-                    tracing::trace!(?event, "dropping an OS autorepeat");
                     continue;
                 }
                 return Ok(Some(Event::Input(event)));

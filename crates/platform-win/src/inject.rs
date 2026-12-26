@@ -141,10 +141,31 @@ impl fmt::Display for InjectStatus {
     }
 }
 
-/// Stateful injector: owns the pressed-set ledger.
-#[derive(Clone, Debug, Default)]
+/// Stateful injector. Only the ledger is durable state; the staging buffers
+/// are reused, never cloned or included in diagnostics.
+#[derive(Default)]
 pub struct Injector {
     ledger: PressedLedger,
+    plan: Plan,
+    inputs: Vec<INPUT>,
+}
+
+impl Clone for Injector {
+    fn clone(&self) -> Self {
+        Self {
+            ledger: self.ledger.clone(),
+            ..Self::default()
+        }
+    }
+}
+
+impl fmt::Debug for Injector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Injector")
+            .field("held_keys", &self.ledger.key_count())
+            .field("held_buttons", &self.ledger.button_count())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Injector {
@@ -181,7 +202,9 @@ impl Injector {
     /// The dry run and the plan-only diagnostics use this.
     #[must_use]
     pub fn plan_for(events: &[InputEvent]) -> Plan {
-        inject_plan::plan(events, Self::virtual_desktop())
+        let mut plan = Plan::default();
+        inject_plan::plan_into(&mut plan, events, Self::virtual_desktop);
+        plan
     }
 
     /// Inject a batch with a single `SendInput` call.
@@ -189,8 +212,19 @@ impl Injector {
     /// The call is made once, whatever the outcome: a partial failure is reported
     /// through [`InjectStatus`] and is never retried here (KVM-011).
     pub fn inject(&mut self, events: &[InputEvent]) -> InjectStatus {
-        let plan = Self::plan_for(events);
-        self.inject_planned(&plan, events)
+        self.inject_with(events, |inputs| {
+            // SAFETY: all INPUT records are initialized and tagged before this call.
+            unsafe {
+                SetLastError(WIN32_ERROR(0));
+                let accepted = SendInput(inputs, size_of::<INPUT>() as i32) as usize;
+                let error = if accepted < inputs.len() {
+                    GetLastError()
+                } else {
+                    WIN32_ERROR(0)
+                };
+                (accepted, error)
+            }
+        })
     }
 
     /// Release everything the ledger says is held.
@@ -227,30 +261,17 @@ impl Injector {
         status
     }
 
-    fn inject_planned(&mut self, plan: &Plan, events: &[InputEvent]) -> InjectStatus {
-        self.inject_planned_with(plan, events, |inputs| {
-            // SAFETY: all INPUT records are initialized and tagged before this call.
-            unsafe {
-                SetLastError(WIN32_ERROR(0));
-                let accepted = SendInput(inputs, size_of::<INPUT>() as i32) as usize;
-                let error = if accepted < inputs.len() {
-                    GetLastError()
-                } else {
-                    WIN32_ERROR(0)
-                };
-                (accepted, error)
-            }
-        })
-    }
-
-    fn inject_planned_with(
+    fn inject_with(
         &mut self,
-        plan: &Plan,
         events: &[InputEvent],
         send: impl FnOnce(&[INPUT]) -> (usize, WIN32_ERROR),
     ) -> InjectStatus {
-        let inputs: Vec<INPUT> = plan.records.iter().copied().map(record_to_input).collect();
-        let total_records = inputs.len();
+        let plan = &mut self.plan;
+        inject_plan::plan_into(plan, events, Self::virtual_desktop);
+        self.inputs.clear();
+        self.inputs
+            .extend(plan.records.iter().copied().map(record_to_input));
+        let total_records = self.inputs.len();
 
         if total_records == 0 {
             return InjectStatus {
@@ -266,34 +287,29 @@ impl Injector {
         let declared_motions = plan.motion_count();
         synth::expect_motions(declared_motions);
 
-        let (accepted, raw_error) = send(&inputs);
-        // Do not leave motion tokens behind for events that were never injected.
-        synth::expect_motions(motion_budget_adjustment(plan, accepted, declared_motions));
+        let (accepted, raw_error) = send(&self.inputs);
         let error = if accepted < total_records {
+            // Do not leave motion tokens behind for events that were never injected.
+            if declared_motions != 0 {
+                synth::expect_motions(motion_budget_adjustment(plan, accepted, declared_motions));
+            }
             Some(classify(raw_error))
         } else {
             None
         };
 
-        let (applied, missing) = inject_plan::account(plan, accepted);
-
-        let mut not_injected = Vec::with_capacity(missing.len());
-        let mut is_missing = vec![false; events.len()];
-        for &index in &missing {
-            is_missing[index] = true;
-            not_injected.push(events[index]);
-        }
-
-        // Only state that really went out is recorded as pressed.
-        for (index, event) in events.iter().enumerate() {
-            if !is_missing[index] {
+        let mut not_injected = Vec::new();
+        for (event, sent) in events.iter().zip(plan.accepted(accepted)) {
+            if sent {
                 self.ledger.note(event);
+            } else {
+                not_injected.push(*event);
             }
         }
 
         InjectStatus {
             requested: events.len(),
-            applied,
+            applied: events.len() - not_injected.len(),
             not_injected,
             accepted_records: accepted,
             total_records,
@@ -529,19 +545,12 @@ mod tests {
             button: MouseButton::Left,
             state: KeyState::Up,
         };
-        let desktop = crate::inject_plan::VirtualDesktop {
-            left: 0,
-            top: 0,
-            width: 100,
-            height: 100,
-        };
 
         // A new process can have an empty ledger while core still supplies old
         // keys. The unmapped first event must not hide the later accepted events.
         let events = [key_up(unsupported), key_up(mapped), button_up];
-        let plan = crate::inject_plan::plan(&events, desktop);
         let mut injector = super::Injector::new();
-        let status = injector.inject_planned_with(&plan, &events, |inputs| {
+        let status = injector.inject_with(&events, |inputs| {
             assert_eq!(inputs.len(), 2);
             (2, WIN32_ERROR(0))
         });
@@ -560,12 +569,11 @@ mod tests {
             },
             button_up,
         ];
-        let plan = crate::inject_plan::plan(&events, desktop);
         let mut injector = super::Injector::new();
         injector.ledger.mark_held(unsupported);
         injector.ledger.mark_held(mapped);
         injector.ledger.mark_held_button(MouseButton::Left);
-        let status = injector.inject_planned_with(&plan, &events, |inputs| {
+        let status = injector.inject_with(&events, |inputs| {
             assert_eq!(inputs.len(), 4);
             (2, WIN32_ERROR(5))
         });
@@ -576,9 +584,18 @@ mod tests {
         assert!(!injector.ledger.holds_key(mapped));
         assert!(injector.ledger.holds_button(MouseButton::Left));
 
-        let status = injector.inject_planned_with(&plan, &events, |_| (0, WIN32_ERROR(5)));
+        let status = injector.inject_with(&events, |_| (0, WIN32_ERROR(5)));
         assert_eq!(status.confirmed_release_counts(2, 1), (0, 0));
         assert!(injector.ledger.holds_button(MouseButton::Left));
+
+        // Reusing the injector after a failed batch must not resend its records.
+        let retry = injector.inject_with(&[button_up], |records| {
+            assert_eq!(records.len(), 1);
+            (1, WIN32_ERROR(0))
+        });
+        assert_eq!(retry.confirmed_release_counts(0, 1), (0, 1));
+        assert!(!injector.ledger.holds_button(MouseButton::Left));
+        assert!(injector.ledger.holds_key(unsupported));
     }
 
     #[test]

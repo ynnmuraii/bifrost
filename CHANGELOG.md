@@ -6,12 +6,31 @@ Each release is described in English and Russian. / Каждый выпуск о
 
 ### English
 
+- `bifrost quit` now requests a clean shutdown of the local service. Wait for the service process to exit before restarting it.
+- Windows reuses input buffers, X11 reads the pointer without a second server round trip, and Wayland translates relative motion without copying the entire batch. Autorepeat traces and unmapped-key errors no longer include key identifiers.
+- A pending input hand-off no longer gives the previous owner a newer claim number on restart. The highest observed number is saved separately when needed.
+- Selecting a LAN address pins its adapter where identifiable. DHCP no longer guesses a replacement from the subnet alone. **Auto (no VPN)** permits changing LANs. A first run without an eligible LAN stays local.
+- Fixed one-way clipboard sharing on GNOME 46: Bifrost now recognises local copies reported by its desktop portal. **Clipboard → Sending text** lets you allow text without a security label, without restarting. Unmarked passwords may be shared. Marked secrets remain blocked.
+- Windows no longer sends received text straight back when the system adds clipboard formats during the write.
+- GNOME restoring clipboard text after an app closes no longer duplicates that copy or turns a blocked password into shareable text.
+- Wayland checks portal capabilities per role, without arming input barriers on a receive-only desktop. A disconnected receiver no longer accepts new input leases.
+- On Linux, launching the window again and controlling the tray use separate sockets from core IPC. `doctor` inspects legacy profiles without moving them or creating directories and reports backup recovery.
+
 - New `bifrost doctor` subcommand: a read-only self-diagnosis of the build, the session and its backend, the files and directories, the core and its ports, and the system. It prints human output in Russian or English, or a machine-readable document with `--json`, and exits 0 when no check failed and 1 when one did. It never creates the directories it reports on.
 - The bound GUI/ctl socket path is now the documented single-`bifrost` path `$XDG_RUNTIME_DIR/bifrost/gui.sock`; the previous build bound a doubled `…/bifrost/bifrost/gui.sock`. The runtime directory now falls back to `/run/user/<uid>` when it is already a private directory of this user, then to a private `/tmp/bifrost-<uid>`. **A running core and its window/tray must be restarted together**, because an old core still binds the previous path and a new window will not find it.
 
 ### Русский
 
-- Новая подкоманда `bifrost doctor`: диагностика только для чтения — сборка, сеанс и выбранный бэкенд, файлы и каталоги, ядро и порты, система. Печатает отчёт на русском или английском либо машинно-читаемый документ с `--json`; код возврата 0, если ни одна проверка не провалилась, и 1, если провалилась хотя бы одна. Каталоги, о которых отчитывается, не создаёт.
+- При перезапуске незавершённая передача ввода больше не повышает номер прежнего владельца. Максимальный замеченный номер при необходимости сохраняется отдельно.
+- Выбор адреса закрепляет адаптер, если его можно определить. После смены DHCP одной подсети недостаточно для замены. Режим «Авто (без VPN)» позволяет менять локальную сеть. Первый запуск без подходящей сети оставляет доступ только с этого компьютера.
+- Исправлен односторонний буфер в GNOME 46: Bifrost теперь распознаёт уведомления портала о копировании. В разделе «Буфер обмена» → «Отправка текста» можно разрешить текст без метки безопасности. Перезапуск не нужен. Пароли без метки тоже могут передаться; помеченные секреты всегда блокируются.
+- Windows больше не отправляет принятый текст обратно, когда система добавляет форматы при записи в буфер.
+- Если после закрытия приложения GNOME восстанавливает текст без метки, Bifrost не отправляет его повторно и не выдаёт заблокированный пароль за обычный текст.
+- На Wayland возможности порталов проверяются по ролям. В режиме приёма ввод не перехватывается на краях экрана. При обрыве связи с системой ввода приёмник больше не подтверждает готовность.
+- В Linux повторный запуск окна и управление треем используют отдельные от IPC ядра сокеты.
+- Команда `bifrost quit` запрашивает штатную остановку местной службы. Перед повторным запуском дождитесь завершения процесса.
+- Windows повторно использует буферы ввода, X11 получает позицию указателя без второго запроса к серверу, Wayland переводит движения в относительные без копирования всей пачки. Из трассировки автоповтора и ошибок неизвестных клавиш убраны коды клавиш.
+- Новая подкоманда `bifrost doctor`: диагностика только для чтения — сборка, сеанс и выбранный бэкенд, файлы и каталоги, ядро и порты, система. Печатает отчёт на русском или английском либо машинно-читаемый документ с `--json`; код возврата 0, если ни одна проверка не провалилась, и 1, если провалилась хотя бы одна. Старые профили не переносит, каталоги не создаёт, чтение резервной копии отмечает предупреждением.
 - Путь сокета GUI/ctl теперь совпадает с документированным и содержит один уровень `bifrost`: `$XDG_RUNTIME_DIR/bifrost/gui.sock`; прежняя сборка поднимала удвоенный `…/bifrost/bifrost/gui.sock`. Каталог времени выполнения теперь определяется так: `$XDG_RUNTIME_DIR`, иначе `/run/user/<uid>` — только если это уже личный каталог этого пользователя, иначе приватный `/tmp/bifrost-<uid>`. **Работающую службу и её окно/трей нужно перезапустить одновременно**: старая служба держит прежний путь, и новое окно его не найдёт.
 
 ## 0.5.2 — 2026-11-21

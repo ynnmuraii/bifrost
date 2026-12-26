@@ -134,8 +134,9 @@ mod windows_impl {
     use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
     use windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
-        GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-        RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+        GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+        RemoveClipboardFormatListener, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
@@ -477,13 +478,29 @@ mod windows_impl {
         write_clipboard_sequence(text).map(|_| ())
     }
 
-    /// Captures the echo sequence while the clipboard is still exclusively open.
+    impl OpenClipboardGuard {
+        /// Windows can synthesize more formats on CloseClipboard, advancing the sequence
+        /// after our last SetClipboardData. Never claim a racing writer's sequence: sample
+        /// the counter first, then verify the still-live, unique window owns that item.
+        fn committed_sequence(self, owner: &WriteOwner) -> u32 {
+            // SAFETY: the clipboard is open on this thread. The owner outlives both queries.
+            let exclusive = unsafe { GetClipboardSequenceNumber() };
+            drop(self);
+            let committed = unsafe { GetClipboardSequenceNumber() };
+            if committed != exclusive && unsafe { GetClipboardOwner() }.ok() == Some(owner.0) {
+                committed
+            } else {
+                exclusive
+            }
+        }
+    }
+
+    /// Returns the sequence of the committed write, not a later local copy.
     pub fn write_clipboard_sequence(text: Option<&str>) -> Result<u32, ClipboardError> {
         let owner = WriteOwner::new()?;
-        let _open = open_clipboard_for(Some(owner.0))?;
+        let open = open_clipboard_for(Some(owner.0))?;
         write_open_clipboard(text)?;
-        // SAFETY: capture the counter before another owner can replace this selection.
-        Ok(unsafe { GetClipboardSequenceNumber() })
+        Ok(open.committed_sequence(&owner))
     }
 
     /// The body of [`write_clipboard`], with the clipboard already open.
@@ -525,7 +542,7 @@ mod windows_impl {
         let png_block = GlobalBlock::new(png)?;
         let dib_block = GlobalBlock::new(&dib)?;
         let owner = WriteOwner::new()?;
-        let _open = open_clipboard_for(Some(owner.0))?;
+        let open = open_clipboard_for(Some(owner.0))?;
         // SAFETY: the selection is exclusively open and both eager representations exist.
         unsafe { EmptyClipboard() }.map_err(|_| ClipboardError::Gone)?;
         if let Err(error) = png_block
@@ -538,7 +555,7 @@ mod windows_impl {
             }
             return Err(error);
         }
-        Ok(unsafe { GetClipboardSequenceNumber() })
+        Ok(open.committed_sequence(&owner))
     }
 
     /// A movable global block is ours until SetClipboardData successfully takes ownership.

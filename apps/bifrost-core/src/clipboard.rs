@@ -171,6 +171,7 @@ pub struct Settings {
     pub enabled: bool,
     /// Independent text/image opt-ins and size limits, plus secret filtering.
     pub policy: cb::Policy,
+    pub allow_unclassified_portal_text: bool,
     /// Whether copies follow focus or are offered to every peer.
     pub routing_policy: config::ClipboardRoutingPolicy,
     /// Session-owned focus settling delay.
@@ -188,9 +189,9 @@ impl Settings {
     pub fn from_config(clipboard: &config::ClipboardConfig) -> Self {
         Settings {
             enabled: clipboard.enabled,
+            allow_unclassified_portal_text: clipboard.allow_unclassified_portal_text,
             policy: cb::Policy {
                 enabled: clipboard.enabled,
-                skip_secret_marked: clipboard.skip_secret_marked,
                 max_bytes: clipboard.max_bytes,
                 images: clipboard.images,
                 max_image_bytes: clipboard.max_image_bytes,
@@ -1178,7 +1179,9 @@ impl Clipboard {
         out
     }
 
-    async fn clear_carry(&mut self) -> Vec<Out> {
+    /// Retire local work on revocation without disturbing an incoming transfer or history.
+    pub(crate) async fn retire_local_copy(&mut self) {
+        self.local = None;
         self.local_generation = self.local_generation.wrapping_add(1);
         self.local_preparation.cancel();
         self.payload = Arc::new(Vec::new());
@@ -1190,6 +1193,10 @@ impl Clipboard {
         }
         self.waiting.clear();
         self.offered.clear();
+    }
+
+    async fn clear_carry(&mut self) -> Vec<Out> {
+        self.retire_local_copy().await;
         // A new local copy wins even while its chunks are still being assembled.
         // «Локальное копирование побеждает»: *any* new local copy — even one the policy then
         // refuses (a password) or a disabled node ignores — supersedes the transfer the wire was
@@ -2313,7 +2320,6 @@ pub(crate) fn history_to_agent(
             &[],
             &cb::Policy {
                 enabled: true,
-                skip_secret_marked: true,
                 max_bytes: cb::MAX_BYTES,
                 images: false,
                 max_image_bytes: 0,
@@ -5075,7 +5081,7 @@ mod tests {
     #[tokio::test]
     async fn secret_and_invalid_copies_clear_carry_and_queued_payloads() {
         let (mut endpoint, root) = started_clipboard("secret-carry").await;
-        endpoint.settings.policy.skip_secret_marked = false;
+        endpoint.settings.allow_unclassified_portal_text = true;
         let peer: NodeId = [0x21; 32].into();
         endpoint
             .on_link_up(
@@ -5423,7 +5429,7 @@ mod tests {
             (config::ClipboardRoutingPolicy::Broadcast, true),
         ] {
             let (mut endpoint, root) = started_clipboard("history-received").await;
-            endpoint.settings.policy.skip_secret_marked = false;
+            endpoint.settings.allow_unclassified_portal_text = true;
             endpoint.settings.routing_policy = policy;
             endpoint.on_local_copy(b"local".to_vec(), Vec::new()).await;
             let peer = [0x21; 32].into();
@@ -6076,9 +6082,9 @@ mod tests {
         );
         let settings = Settings {
             enabled: true,
+            allow_unclassified_portal_text: false,
             policy: cb::Policy {
                 enabled: true,
-                skip_secret_marked: true,
                 max_bytes: cb::MAX_BYTES,
                 images: false,
                 max_image_bytes: cb::DEFAULT_MAX_IMAGE_BYTES,
@@ -6191,9 +6197,9 @@ mod tests {
         );
         let settings = Settings {
             enabled: true,
+            allow_unclassified_portal_text: false,
             policy: cb::Policy {
                 enabled: true,
-                skip_secret_marked: true,
                 max_bytes: cb::MAX_BYTES,
                 images: false,
                 max_image_bytes: cb::DEFAULT_MAX_IMAGE_BYTES,

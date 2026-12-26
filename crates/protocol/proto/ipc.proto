@@ -34,6 +34,7 @@ message AgentFrame {
     EdgeFx edge_fx = 24;                 // edge-effect frame for the overlay (cosmetic, rate-limited by core)
     SetEffects set_effects = 25;         // live `[appearance]` update
     SetHotkeys set_hotkeys = 26;         // transactional live shortcut registration
+    PortalClipboardPolicy portal_clipboard_policy = 27; // only after PORTAL_CLIPBOARD_POLICY in AgentReady
 
     // agent -> core
     AgentReady ready = 40;
@@ -163,6 +164,12 @@ enum EdgeFxKind { EDGE_FX_KIND_UNSPECIFIED = 0; EDGE_FX_PROXIMITY = 1; EDGE_FX_C
 message EdgeFx { EdgeFxKind kind = 1; string display_id = 2; PortalEdge edge = 3; double seg_start = 4; double seg_end = 5; double along = 6; double distance = 7; }
 // Live settings (also carried by AgentAttach for the first values).
 message SetEffects { bool edge_effects = 1; bool hide_cursor = 2; }
+// Local reads only. An absent policy never authorizes reading unclassified text.
+message PortalClipboardPolicy {
+  bool enabled = 1;
+  bool allow_unclassified_text = 2; // never overrides a secret or unreadable hint
+  uint64 generation = 3; // echoed on local copies so queued reads cannot outlive revocation
+}
 message Ping { uint64 nonce = 1; }
 
 message AgentReady {
@@ -239,7 +246,7 @@ message Pong { uint64 nonce = 1; }
 message PortalPermissionRequired { string portal_interface = 1; string purpose = 2; } // purpose: capture | inject | clipboard | hotkey
 message PortalPermissionRestoring { string portal_interface = 1; string purpose = 2; } // a persisted grant is being restored
 message PortalGrantChanged { PortalGrant grant = 1; bool revoked = 2; }
-// code: PORTAL_DENIED, PORTAL_UNAVAILABLE, PORTAL_SESSION_LOST, PORTAL_FRONTEND_STUCK, QUEUE_OVERFLOW, ...
+// code: PORTAL_DENIED, PORTAL_UNAVAILABLE, PORTAL_SESSION_LOST, PORTAL_INJECTION_LOST, PORTAL_FRONTEND_STUCK, QUEUE_OVERFLOW, ...
 message AgentError { string code = 1; string detail = 2; bytes lease_id = 3; } // never contains key/clipboard payload
 
 // ---------- clipboard over local IPC ----------
@@ -259,6 +266,7 @@ message ClipboardChanged {
                                // no_history | viewer_ignore | kde_secret | portal_secret
   bytes sha256 = 7;            // of the whole payload; present on the last chunk only
   string mime = 8;             // empty legacy value means text/plain;charset=utf-8
+  uint64 portal_generation = 9; // zero outside the negotiated portal reader
 }
 // A superseded partial IPC apply may fail with an empty hash: core resolves its exact
 // local sequence to the stored digest. Success and network ACKs always use the full hash.
@@ -350,6 +358,7 @@ message GuiFrame {
     GetAudioArtwork get_audio_artwork = 73;
     AudioArtwork audio_artwork = 74;
     ClosePairingWindow close_pairing_window = 75;
+    SetPortalClipboardText set_portal_clipboard_text = 76;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -383,6 +392,7 @@ message OutgoingPairingRequest {
 message UpdateTopology { bytes layout_toml = 1; uint64 expected_revision = 2; bytes expected_author = 3; } // any node; coordinator applies (CAS)
 message SetClipboard { bool enabled = 1; }
 message SetClipboardImages { bool enabled = 1; }
+message SetPortalClipboardText { bool allow_unclassified = 1; }
 message SetClipboardPolicy { string policy = 1; uint32 settle_ms = 2; }
 message SetAppearance { bool edge_effects = 1; bool hide_remote_cursor = 2; } // core saves `[appearance]` under the config lock and pushes SetEffects to the agent at once
 message SetDiscovery { bool enabled = 1; } // core saves under the config lock and updates live discovery
@@ -474,6 +484,7 @@ message Status {
   string active_peer_node_id = 46; // authoritative input target, hex NodeId; empty when local/unknown
   bool clipboard_images = 47; // persisted `[clipboard].images`, not a GUI-local preference
   bool clipboard_images_supported = 48; // this computer's backend reported CLIPBOARD_IMAGE
+  optional bool allow_unclassified_portal_text = 49; // absent unless this reader supports the switch
 }
 message PendingUnpairNotice {
   string node_id = 1;

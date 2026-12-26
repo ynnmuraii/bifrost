@@ -68,15 +68,24 @@ impl CliPaths {
             .into_iter()
             .map(|argument| argument.as_ref().to_owned())
             .collect();
+        Self::parse_with_command(&args).0
+    }
+
+    /// Keep a flag value such as `--state-dir doctor` distinct from the command.
+    pub(crate) fn parse_with_command(args: &[String]) -> (Self, Option<&str>) {
         let mut paths = CliPaths::default();
+        let mut command = None;
         let mut index = 0;
         while index < args.len() {
-            match paths.take(&args, index) {
+            match paths.take(args, index) {
                 Taken::Yes(next) => index = next,
-                Taken::No | Taken::MissingValue(_) => index += 1,
+                Taken::No | Taken::MissingValue(_) => {
+                    command.get_or_insert(args[index].as_str());
+                    index += 1;
+                }
             }
         }
-        paths
+        (paths, command)
     }
 
     /// Reads the global flag at `args[index]`, if that is what it is.
@@ -135,25 +144,44 @@ impl CliPaths {
     /// The documented defaults, with every flag on top: an explicit directory wins, then
     /// the same name under `--root`, then the platform default.
     pub fn resolve(&self) -> Result<Paths, String> {
-        let defaults = default_paths().map_err(|error| error.to_string())?;
-        let under_root = |name: &str| self.root.as_ref().map(|root| root.join(name));
+        self.resolve_using(default_paths)
+    }
+
+    /// Inspect an existing profile without moving it or preparing runtime directories.
+    pub fn inspect(&self) -> Result<Paths, String> {
+        self.resolve_using(crate::relocate::inspect_paths)
+    }
+
+    fn resolve_using(
+        &self,
+        defaults: fn() -> Result<Paths, crate::ConfigError>,
+    ) -> Result<Paths, String> {
+        if let Some(root) = &self.root {
+            return Ok(Paths::new(
+                self.config_dir
+                    .clone()
+                    .unwrap_or_else(|| root.join("config")),
+                self.data_dir.clone().unwrap_or_else(|| root.join("data")),
+                self.state_dir.clone().unwrap_or_else(|| root.join("state")),
+                Some(self.runtime_dir.clone().unwrap_or_else(|| root.join("run"))),
+            ));
+        }
+        let defaults = defaults().map_err(|error| error.to_string())?;
+        if self.config_dir.is_none()
+            && self.data_dir.is_none()
+            && self.state_dir.is_none()
+            && self.runtime_dir.is_none()
+        {
+            return Ok(defaults);
+        }
         Ok(Paths::new(
-            self.config_dir
-                .clone()
-                .or_else(|| under_root("config"))
-                .unwrap_or_else(|| defaults.config_dir().to_path_buf()),
-            self.data_dir
-                .clone()
-                .or_else(|| under_root("data"))
-                .unwrap_or_else(|| defaults.data_dir().to_path_buf()),
-            self.state_dir
-                .clone()
-                .or_else(|| under_root("state"))
-                .unwrap_or_else(|| defaults.state_dir().to_path_buf()),
+            self.config_dir.as_deref().unwrap_or(defaults.config_dir()),
+            self.data_dir.as_deref().unwrap_or(defaults.data_dir()),
+            self.state_dir.as_deref().unwrap_or(defaults.state_dir()),
             self.runtime_dir
-                .clone()
-                .or_else(|| under_root("run"))
-                .or_else(|| defaults.runtime_dir().map(std::path::Path::to_path_buf)),
+                .as_deref()
+                .or(defaults.runtime_dir())
+                .map(PathBuf::from),
         ))
     }
 }

@@ -31,7 +31,7 @@ pub(crate) use win::SourceMotion;
 #[cfg(target_os = "linux")]
 mod x11;
 // Pure geometry, so its unit tests run on every host; only the Linux backend calls it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(test, target_os = "linux"))]
 mod wayland_barriers;
 
 mod clipboard;
@@ -47,6 +47,7 @@ pub use dry::Dry;
 pub(crate) use dry::POLL_TICK;
 #[cfg(test)]
 pub(crate) use dry_clipboard::DRY_CLIPBOARD_POLL;
+#[cfg(target_os = "linux")]
 pub(crate) use ready::portal_progress_message;
 pub use ready::{Ready, Refusal, TakeoverPlan};
 pub use wire::{hotkey_result, hotkeys_from_wire, wire_hotkey_action};

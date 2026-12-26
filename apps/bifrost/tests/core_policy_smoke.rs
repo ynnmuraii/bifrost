@@ -89,6 +89,9 @@ impl Core {
         assert!(
             matches!(self.gui(Msg::Shutdown(ipc::Shutdown {})), Msg::OpResult(result) if result.ok)
         );
+        self.wait_for_exit();
+    }
+    fn wait_for_exit(&mut self) {
         wait_for("clean core shutdown", || {
             self.child
                 .try_wait()
@@ -142,6 +145,55 @@ fn configuration(root: &Path, can_own: bool, corrupt_primary: bool) {
         .unwrap();
         std::fs::write(directory.join("config.toml"), b"invalid = [").unwrap();
     }
+}
+
+#[test]
+fn quit_rejects_extra_arguments_and_drains_a_blocked_ownership_write() {
+    let root = Root(common::unique_dir("policy-quit"));
+    identity::atomic::create_private_dir(&root.0).unwrap();
+    configuration(&root.0, true, false);
+    let mut core = Core::start(&root.0);
+    wait_for("ready dry agent", || {
+        core.status().filter(|line| line.contains("agent=ready"))
+    });
+
+    // A misplaced --root must not stop whichever profile happens to be selected.
+    let bad = Command::new(env!("CARGO_BIN_EXE_bifrost"))
+        .arg("--root")
+        .arg(&root.0)
+        .args(["quit", "--root", "wrong"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    let path = root.0.join("config/config.toml");
+    let lock = config::FileLock::acquire(&path).unwrap();
+    assert!(core.command("claim").status.success());
+    let grant = wait_for("ownership grant", || {
+        core.status().filter(|line| line.contains("role=owner"))
+    });
+    let reply = core.command("quit");
+    assert!(reply.status.success());
+    assert_eq!(String::from_utf8_lossy(&reply.stdout).trim(), "OK stopping");
+    assert!(core.child.try_wait().unwrap().is_none());
+    drop(lock);
+    core.wait_for_exit();
+
+    let saved = config::Config::load(&path).unwrap().workspace;
+    let field = |key| {
+        grant
+            .split_whitespace()
+            .find_map(|value| value.strip_prefix(key))
+            .unwrap()
+    };
+    assert_eq!(
+        saved.owner_node_id.replace(['-', ':'], "").to_lowercase(),
+        field("owner=")
+    );
+    assert_eq!(
+        saved.owner_claim_serial,
+        field("serial=").parse::<u64>().unwrap()
+    );
 }
 
 #[test]
