@@ -28,6 +28,7 @@ pub enum Edit {
     OpenFolder,
     FromClipboard,
     CopyReceived(Vec<u8>),
+    Drag(Vec<u8>),
     Enable(bool),
     Send {
         peer: String,

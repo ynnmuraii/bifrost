@@ -217,7 +217,36 @@ fn transfer(
         true,
         |ui| {
             widgets::wrapped(ui, peer, 16., fam::sans_semibold(), pal.ink);
-            widgets::wrapped(ui, &t.name, 16., fam::mono(), pal.ink);
+            let draggable = t.incoming
+                && stage == Phase::Saved
+                && can_act
+                && vm
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.backend.as_str(), "platform-win" | "platform-x11"));
+            let name = widgets::wrapped(
+                ui,
+                &t.name,
+                16.,
+                fam::mono(),
+                if draggable { pal.accent_ink } else { pal.ink },
+            );
+            if draggable {
+                let gesture = ui
+                    .interact(
+                        name.rect.expand2(egui::vec2(0., 3.)),
+                        name.id.with("drag-saved"),
+                        egui::Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::Grab);
+                if gesture.drag_started_by(egui::PointerButton::Primary) {
+                    actions.push(Action::File(Edit::Drag(t.handle.clone())));
+                }
+                if gesture.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                widgets::hint(ui, pal, text(lang, Key::DragSavedFile));
+            }
             widgets::wrapped(
                 ui,
                 text(lang, title),

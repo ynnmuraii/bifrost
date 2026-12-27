@@ -333,6 +333,8 @@ The receiver sees the sender, name and size before accepting. A request expires 
 
 **Copy and paste a file:** copy a single file in your file manager, then choose **Files → From clipboard** and review the recipient. This does not start a transfer until you click **Send file**. On the other computer accept the file, select **Copy file** after it is saved, and paste into a folder with Ctrl+V. Windows, X11 and Wayland with data control support native file references. On portal-only Wayland use **Choose file** and **Open folder** instead. This is copy, never cut. Bifrost does not send the original path, add it to text history or simulate a paste.
 
+**Drag in two steps:** on Windows and X11, drop a file on the destination screen in Bifrost and confirm the transfer. After accepting and saving on the other computer, drag the highlighted name into a folder with a **new** gesture. Only a copy is offered. Holding down the mouse button never starts a cross-computer capture. Wayland uses the chooser and **Open folder**, not a simulated drag.
+
 - One file at a time, up to 512 MiB. Move old files out of the inbox to stay within 128 entries and 1 GiB. Choose a portable UTF-8 name; links and shortcuts are not supported.
 - A separate pinned TLS connection uses a temporary TCP port on the receiving computer after acceptance. No firewall rules are added. Unpairing, losing the parent connection or disabling files stops unfinished transfers.
 - As with any KVM control, a click in the window is not proof of physical presence. Pair only computers you trust to control this desktop.

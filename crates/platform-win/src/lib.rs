@@ -145,6 +145,8 @@ pub mod displays;
 #[cfg(windows)]
 pub mod dpi;
 #[cfg(windows)]
+pub mod file_drag;
+#[cfg(windows)]
 pub mod inject;
 #[cfg(windows)]
 pub mod language;

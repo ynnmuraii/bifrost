@@ -41,6 +41,7 @@ pub mod audio_player;
 pub mod audio_wire;
 pub mod autostart;
 mod core_exit;
+mod file_drag;
 mod file_picker;
 pub mod gui_settings;
 pub mod headless_update;

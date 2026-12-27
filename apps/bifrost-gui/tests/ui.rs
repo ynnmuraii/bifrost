@@ -1230,6 +1230,58 @@ fn dropping_on_a_monitor_only_stages_the_path_and_sends_to_the_reviewed_authenti
 }
 
 #[test]
+fn file_drag_requires_a_fresh_primary_gesture_on_a_saved_local_file() {
+    use bifrost_gui::view_model::files::Edit;
+    use ui_text::{text, Key};
+    let mut vm = connected();
+    vm.look.reduce_motion = true;
+    vm.modal = Some(Modal::Files);
+    let mut s = status_with("LOCAL");
+    s.files_enabled = true;
+    s.backend = "platform-x11".into();
+    s.file_transfer = Some(ipc::FileTransfer {
+        handle: vec![8; 16],
+        name: "report.txt".into(),
+        peer_node_id: PEER_NODE.into(),
+        incoming: true,
+        phase: ipc::FilePhase::Receiving as i32,
+        size: 100,
+        ..Default::default()
+    });
+    vm.apply(event(Msg::Status(s.clone())));
+    let hint = text(vm.look.language, Key::DragSavedFile);
+    let mut h = Harness::new();
+    assert!(!shows(&h.settle(&vm, false), hint));
+    s.file_transfer.as_mut().unwrap().phase = ipc::FilePhase::Saved as i32;
+    s.backend = "platform-wayland".into();
+    vm.apply(event(Msg::Status(s.clone())));
+    assert!(!shows(&h.settle(&vm, false), hint));
+    s.backend = "platform-win".into();
+    vm.apply(event(Msg::Status(s)));
+    assert!(shows(&h.settle(&vm, false), hint));
+    let p = text_position(&mut h, &vm, "report.txt");
+    let press = egui::Event::PointerButton {
+        pos: p,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let down = h.frame(&vm, false, SIZE, vec![egui::Event::PointerMoved(p), press]);
+    assert!(down.output.actions.is_empty());
+    let gesture = h.frame(
+        &vm,
+        false,
+        SIZE,
+        vec![egui::Event::PointerMoved(p + egui::vec2(30., 15.))],
+    );
+    assert_eq!(
+        gesture.output.actions,
+        vec![Action::File(Edit::Drag(vec![8; 16]))]
+    );
+    assert!(gesture.output.actions[0].wire().is_none());
+}
+
+#[test]
 fn file_clipboard_is_review_only_and_a_late_path_cannot_reopen_the_dialog() {
     use bifrost_gui::view_model::{files::Edit, Request};
     use ui_text::{text, Key};

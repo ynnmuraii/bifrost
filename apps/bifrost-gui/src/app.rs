@@ -70,6 +70,7 @@ pub struct GuiApp {
     reported_minimized: Option<bool>,
     updater: crate::updater_runtime::Runtime,
     file_picker: crate::file_picker::Picker,
+    file_drag: crate::file_drag::Drag,
 }
 
 impl GuiApp {
@@ -114,6 +115,7 @@ impl GuiApp {
             bridge,
             ui: UiState::new(Instant::now()),
             file_picker: Default::default(),
+            file_drag: Default::default(),
             look_file,
             saved_look,
             window,
@@ -321,12 +323,18 @@ impl eframe::App for GuiApp {
                         self.bridge.view_mut().file_picker_returned(Err(key));
                     }
                 }
+                view_model::Action::File(Edit::Drag(id)) => {
+                    self.file_drag
+                        .start(frame, ui.ctx(), self.bridge.view_mut(), id)
+                }
                 view_model::Action::File(Edit::OpenFolder) => {
                     crate::file_picker::open_folder(self.bridge.view_mut())
                 }
                 _ => self.bridge.dispatch(action, now),
             }
         }
+        #[cfg(target_os = "linux")]
+        self.file_drag.poll(self.bridge.view_mut());
         self.save_look();
         // What an action changed is drawn by the next frame; an arrival was folded after the
         // widgets that show it were laid out.

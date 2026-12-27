@@ -705,6 +705,8 @@ dependencies = [
  "image",
  "ipc",
  "logging",
+ "platform-win",
+ "platform-x11",
  "protocol",
  "ring",
  "semver",
