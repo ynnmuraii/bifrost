@@ -1,5 +1,8 @@
 //! What the current core snapshot means to a person. No requests, timers or local state.
 
+mod advice;
+pub use advice::Remedy;
+
 use std::borrow::Cow;
 
 use protocol::ipc::{MemberStatus, Status};

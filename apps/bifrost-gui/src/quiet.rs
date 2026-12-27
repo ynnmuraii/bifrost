@@ -3,7 +3,7 @@
 use std::{ffi::OsString, thread, time::Instant};
 
 use crate::view_model::{self, CliArgs, GuiClient, GuiEvent, Launch, SERVICE_START_TIMEOUT};
-use bifrost_desktop::{InstanceOutcome, TRAY_START_TIMEOUT};
+use bifrost_desktop::{workspace::Workspace, InstanceOutcome, TRAY_START_TIMEOUT};
 use protocol::ipc::{self, gui_frame::Msg};
 
 pub(super) enum Outcome {
@@ -55,7 +55,7 @@ pub(super) fn start(args: &CliArgs, tray_args: &[OsString]) -> Outcome {
                         return Outcome::Background
                     }
                     Some(Msg::Status(status)) if frame.request_id == 1 => {
-                        if needs_attention(&status) {
+                        if Workspace(&status).needs_attention() {
                             return Outcome::Window { start_core: false };
                         }
                         if bifrost_desktop::start_tray(tray_args, TRAY_START_TIMEOUT).is_err() {
@@ -82,16 +82,6 @@ pub(super) fn start(args: &CliArgs, tray_args: &[OsString]) -> Outcome {
     }
 }
 
-fn needs_attention(status: &ipc::Status) -> bool {
-    status.agent_restart_circuit_open
-        || !status.agent_degraded_reason.is_empty()
-        || status.focus == "BLOCKED"
-        || matches!(
-            status.portal_state.as_str(),
-            "denied" | "unavailable" | "permission_required"
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,11 +92,11 @@ mod tests {
             focus: "LOCAL".into(),
             ..Default::default()
         };
-        assert!(!needs_attention(&status));
+        assert!(!Workspace(&status).needs_attention());
         status.agent_degraded_reason = "No capture permission".into();
-        assert!(needs_attention(&status));
+        assert!(Workspace(&status).needs_attention());
         status.agent_degraded_reason.clear();
         status.agent_restart_circuit_open = true;
-        assert!(needs_attention(&status));
+        assert!(Workspace(&status).needs_attention());
     }
 }

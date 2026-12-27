@@ -23,6 +23,7 @@ pub mod audio_player;
 pub mod audio_settings;
 mod audio_summary;
 mod bridge;
+mod diagnostics;
 mod dock;
 mod field;
 mod map_view;

@@ -867,6 +867,51 @@ impl ViewModel {
         true
     }
 
+    /// A one-click choice is safe only for one unambiguous pair. Never replace
+    /// a pending edit, a missing monitor or a layout belonging to a third node.
+    pub(crate) fn simple_pair(&self) -> Option<(usize, usize)> {
+        let e = &self.editor;
+        let workspace = self.workspace()?;
+        if !self.connection.is_connected()
+            || !e.editable
+            || e.nodes.len() != 2
+            || e.placement.len() != 2
+            || e.shapes.len() != 2
+            || e.nodes.iter().any(|node| node.displays.is_empty())
+            || e.dirty()
+            || e.save.sent.is_some()
+            || e.save.reloading
+            || e.save.awaiting.is_some()
+            || self.alignment.is_some()
+        {
+            return None;
+        }
+        let here = self.index_of(workspace.local_id()?)?;
+        let there = 1 - here;
+        workspace
+            .peers()
+            .any(|peer| peer.node_id == e.nodes[there].node_id && peer.online)
+            .then_some((here, there))
+    }
+
+    pub(super) fn place_peer(&mut self, node_id: &str, side: Side) {
+        let Some((here, there)) = self.simple_pair() else {
+            return;
+        };
+        if self.editor.nodes[there].node_id != node_id || !self.editor.links.is_empty() {
+            return;
+        }
+        let e = &mut self.editor;
+        let at = map::adjacent(&e.shapes[here], e.placement[here], &e.shapes[there], side);
+        if at == e.placement[there] {
+            // An unlinked pair may already be drawn at the suggested position.
+            self.save_map_edit();
+        } else {
+            e.placement[there] = at;
+            self.drop_node(node_id);
+        }
+    }
+
     pub(crate) fn drop_node(&mut self, node_id: &str) {
         let lang = self.look.language;
         let Some(i) = self.index_of(node_id) else {

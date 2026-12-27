@@ -1259,6 +1259,92 @@ fn automatic_lan_keeps_the_choice_localized_across_themes() {
 }
 
 #[test]
+fn diagnostics_give_actions_without_exposing_technical_details_or_stale_controls() {
+    use ui_text::{text, Key, Lang};
+    for (lang, theme) in [(Lang::Ru, Theme::Light), (Lang::En, Theme::Dark)] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.theme = theme;
+        vm.look.reduce_motion = true;
+        vm.local(&Action::ToggleModal(Modal::Diag));
+        let mut harness = Harness::new();
+        let here = vm.status.as_mut().unwrap();
+        here.capabilities_unavailable
+            .push("EMERGENCY_HOTKEY".into());
+        here.transition_disabled_reason = "fixture-detail".into();
+        here.game_guard_reason = "fullscreen".into();
+        let frame = harness.settle(&vm, false);
+        expect(
+            &frame,
+            &[
+                text(lang, Key::AdviceEmergency),
+                text(lang, Key::AdviceFullscreen),
+                text(lang, Key::AdviceNoLink),
+            ],
+        );
+        assert!(!shows(&frame, "fixture-detail"));
+        let change = text_position(&mut harness, &vm, text(lang, Key::Change));
+        assert!(harness
+            .frame(&vm, false, SIZE, click_at(change))
+            .output
+            .actions
+            .contains(&Action::ToggleModal(Modal::Keys)));
+        vm.on_disconnected("fixture-detail".into());
+        let frame = harness.settle(&vm, false);
+        assert!(
+            !shows(&frame, text(lang, Key::AdviceEmergency)) && !shows(&frame, "fixture-detail")
+        );
+        let check = text_position(&mut harness, &vm, text(lang, Key::CheckComputer));
+        assert!(harness
+            .frame(&vm, false, SIZE, click_at(check))
+            .output
+            .actions
+            .contains(&Action::Diagnose));
+        let expand = text_position(&mut harness, &vm, text(lang, Key::ScanDetails));
+        harness.frame(&vm, false, SIZE, click_at(expand));
+        let frame = harness.settle(&vm, false);
+        expect(&frame, &["fixture-detail"]);
+    }
+}
+
+#[test]
+fn diagnostics_offer_a_real_crossing_for_an_unlinked_pair_on_each_side() {
+    use bifrost_gui::view_model::Side;
+    use ui_text::{text, Key};
+    for side in Side::ALL {
+        let mut vm = connected();
+        vm.look.reduce_motion = true;
+        vm.local(&Action::ToggleModal(Modal::Diag));
+        let mut harness = Harness::new();
+        harness.settle(&vm, false);
+        let expand = text_position(
+            &mut harness,
+            &vm,
+            text(vm.look.language, Key::AlignTransition),
+        );
+        harness.frame(&vm, false, SIZE, click_at(expand));
+        harness.settle(&vm, false);
+        let button = text_position(&mut harness, &vm, side.label(vm.look.language));
+        let output = harness.frame(&vm, false, SIZE, click_at(button)).output;
+        for action in &output.actions {
+            vm.local(action);
+        }
+        assert!(vm.modal.is_none());
+        let sent = vm.editor.save.sent.as_ref().expect("one layout proposal");
+        assert_eq!(sent.base_revision, 14);
+        assert_eq!(sent.links.len(), 1);
+        let link = &sent.links[0];
+        assert!(link.bidirectional);
+        let local = if link.from.node.ends_with(SELF_NODE) {
+            link.from.edge
+        } else {
+            link.to.edge
+        };
+        assert_eq!(local, side.edges().0);
+    }
+}
+
+#[test]
 fn every_modal_shows_its_own_real_data() {
     let mut vm = connected();
     vm.settings.lan.candidates = vec!["192.168.1.24".to_owned(), "10.0.0.5".to_owned()];
@@ -1283,6 +1369,7 @@ fn every_modal_shows_its_own_real_data() {
             Modal::Diag,
             &[
                 "Диагностика",
+                "Проверить этот компьютер",
                 "Сохранить диагностику",
                 "Отчёт ещё не сохранялся",
             ],

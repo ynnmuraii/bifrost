@@ -315,6 +315,10 @@ Linux artwork opens relative to held directory descriptors without following sym
 <details>
 <summary>Input reliability, diagnostics and game mode</summary>
 
+Open **Diagnostics** to see why a crossing or clipboard transfer may not work. The window uses the current session to suggest an action, such as changing an unavailable emergency shortcut. For two computers with no link, **Set up crossing** places the other computer on the side you choose. This saves the map; it does not change pairing or input permissions.
+
+**Check this computer** runs the same read-only checks as `bifrost doctor`, even if the service won’t start. Expand **All results and technical details** to see individual checks. Skipped checks are not passes. **Save diagnostics** is a separate action that needs the service.
+
 `bifrost doctor` inspects the session, profile, running core and ports. Use `--lang en` or `--lang ru` for text or `--json` for a versioned report. Exit codes: 0 without failed checks, 1 with failures, 2 for invalid options. The command reads legacy directories and valid backups in place, without migrating the profile or creating runtime directories. It does not open input devices or ask for desktop permissions.
 
 The last adopted owner and the highest observed claim number are saved separately when they differ. A pending transfer cannot assign its number to the previous owner. Older profiles use the saved pair as the initial counter; an already incorrect pair cannot be identified from that file alone. Before a downgrade keep a compatible profile backup: older versions reject unfamiliar settings.

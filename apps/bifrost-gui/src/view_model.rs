@@ -38,6 +38,7 @@ use protocol::ipc::GuiFrame;
 use ui_text::{fill, fill_named, text, Key, Lang};
 
 pub mod alignment;
+pub mod diagnostics;
 pub mod hotkeys;
 pub mod layout;
 
@@ -782,6 +783,7 @@ pub struct Settings {
     pub game_guard_apps_open: bool,
     /// The member «Удалить компьютер из пары» is aimed at.
     pub revoke: Option<String>,
+    pub scan: diagnostics::Scan,
     /// What `ExportDiagnostics` answered.
     pub export: Option<Outcome>,
     /// «Адрес в локальной сети»: what the file names, and what may be picked.
@@ -2249,7 +2251,7 @@ impl ViewModel {
     pub fn workspace(&self) -> Option<bifrost_desktop::workspace::Workspace<'_>> {
         self.status
             .as_ref()
-            .filter(|_| !self.silent)
+            .filter(|s| !self.silent && !s.focus.is_empty())
             .map(bifrost_desktop::workspace::Workspace)
     }
 
@@ -2781,6 +2783,7 @@ impl ViewModel {
                     self.outcome_hold = *hold;
                 }
             }
+            Action::PlacePeer { node_id, side } => self.place_peer(node_id, *side),
             Action::DropNode(node_id) => self.drop_node(node_id),
             Action::SetBridgeEnabled { link_id, enabled } => {
                 self.set_bridge_enabled(link_id, *enabled)
@@ -2990,6 +2993,10 @@ pub enum Action {
     RegisterUpdateCoordinator(u32),
     /// Ask the core for its state and the document again.
     Refresh,
+    PlacePeer {
+        node_id: String,
+        side: Side,
+    },
     Align(alignment::Edit),
     FindCursor,
     /// Begin, revise or dismiss the inline name editor.
@@ -3095,6 +3102,8 @@ pub enum Action {
     RetryAgent,
     /// Revoke a paired computer.
     RevokePeer(Vec<u8>),
+    /// Check this profile in a separate read-only process, even without a service.
+    Diagnose,
     /// Ask the core to write its diagnostics.
     ExportDiagnostics(String),
     /// Start `bifrost-core run` for this user, or try again after a start that failed.
@@ -3554,6 +3563,19 @@ impl Bridge {
             return;
         }
         match action {
+            Action::Diagnose => {
+                use diagnostics::Scan;
+                if self.view.settings.scan != Scan::Running {
+                    self.view.settings.scan = if self.client.commands.as_ref().is_some_and(|tx| {
+                        tx.try_send(Command::Diagnose(self.view.look.language))
+                            .is_ok()
+                    }) {
+                        Scan::Running
+                    } else {
+                        Scan::Unavailable
+                    };
+                }
+            }
             Action::StartCore => {
                 self.view.begin_service_start(now);
                 if !self.client.start_core() {
@@ -3732,6 +3754,7 @@ impl Bridge {
                 }
                 GuiEvent::NotSent { id } => self.view.on_not_sent(id),
                 GuiEvent::CoreStarted { started } => self.view.on_core_started(started),
+                GuiEvent::Diagnostics(scan) => self.view.settings.scan = scan,
             }
         }
         if let Some(pid) = self.view.take_timed_out_shutdown_pid(Instant::now()) {
@@ -3747,6 +3770,7 @@ impl Bridge {
 /// One message from the client thread to the window.
 #[derive(Debug)]
 pub enum GuiEvent {
+    Diagnostics(diagnostics::Scan),
     /// The link is up; the greeting frames follow.
     Connected {
         /// The endpoint, for the log.
@@ -3782,6 +3806,7 @@ pub enum GuiEvent {
 /// What the client thread is told to do.
 #[derive(Debug)]
 enum Command {
+    Diagnose(Lang),
     /// Put one request on the wire.
     Send {
         /// The `request_id` the window recorded.
@@ -3995,7 +4020,7 @@ async fn worker(
                 // §4 of the build spec: on connect, ask for the status **and** the document.
                 // The app does that when it sees `Connected` (one request counter, one place
                 // that records deadlines), so this loop only carries the link.
-                if let Some(why) = serve(&mut link, &mut commands, &events).await {
+                if let Some(why) = serve(&mut link, &mut commands, &events, &launch).await {
                     let _ = events.send(GuiEvent::Disconnected { why }).await;
                 }
             }
@@ -4016,6 +4041,7 @@ async fn worker(
                 command = commands.recv() => match command {
                     None => return,
                     Some(Command::ConnectAgain) => break,
+                    Some(Command::Diagnose(lang)) => diagnostics::start(&launch,lang,&events),
                     Some(Command::StartCore(unit)) => {
                         let started = launch_core_in_unit(&launch, unit.as_deref());
                         let _ = events.send(GuiEvent::CoreStarted { started }).await;
@@ -4045,6 +4071,7 @@ async fn serve<S>(
     link: &mut ::ipc::GuiLink<S>,
     commands: &mut tokio::sync::mpsc::Receiver<Command>,
     events: &Events,
+    launch: &Launch,
 ) -> Option<String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -4084,6 +4111,9 @@ where
                 }
             }
             Step::Command(Some(Command::ConnectAgain)) => return None,
+            Step::Command(Some(Command::Diagnose(lang))) => {
+                diagnostics::start(launch, lang, events)
+            }
             Step::Command(Some(Command::StartCore(unit))) => {
                 // systemd may have restarted the service before this queued start arrived.
                 let started = if unit.is_some() {
@@ -4103,6 +4133,7 @@ where
 /// Answers a command while no link exists.
 async fn answer_offline(command: Command, launch: &Launch, events: &Events) {
     match command {
+        Command::Diagnose(lang) => diagnostics::start(launch, lang, events),
         Command::Send { id, .. } => {
             let _ = events.send(GuiEvent::NotSent { id }).await;
         }
@@ -4839,7 +4870,14 @@ mod restart_tests {
             tx,
             wake: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
-        assert!(serve(&mut link, &mut requests, &events).await.is_none());
+        assert!(serve(
+            &mut link,
+            &mut requests,
+            &events,
+            &Launch::with_flags(Vec::new())
+        )
+        .await
+        .is_none());
         assert!(matches!(
             receiver.try_recv().unwrap(),
             GuiEvent::CoreStarted {
@@ -4955,7 +4993,8 @@ mod ingress_tests {
             tx,
             wake: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
-        let serving = serve(&mut link, &mut requests, &events);
+        let launch = Launch::with_flags(Vec::new());
+        let serving = serve(&mut link, &mut requests, &events, &launch);
         let close = async {
             tokio::task::yield_now().await;
             drop(receiver);

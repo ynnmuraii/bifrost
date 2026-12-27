@@ -239,7 +239,7 @@ fn draw_contents(
                 Modal::Pairs => pairs_body(ui, pal, vm, actions),
                 Modal::Keys => keys_body(ui, pal, vm, actions),
                 Modal::Clip => clip_body(ui, pal, vm, st, &mut relabel, actions),
-                Modal::Diag => diag_body(ui, pal, vm, actions),
+                Modal::Diag => super::diagnostics::body(ui, pal, vm, actions),
                 Modal::Settings => settings_body(ui, pal, vm, actions),
                 Modal::Appearance => super::appearance::body(ui, pal, vm, actions),
                 Modal::Audio => super::audio_settings::body(ui, pal, vm, actions),
@@ -1215,87 +1215,6 @@ fn clip_body(
                     .truncate(),
                 );
             });
-        }
-    });
-}
-
-fn diag_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
-    let lang = vm.look.language;
-    row(ui, pal, text(lang, Key::Report), false, |ui| {
-        act(
-            ui,
-            pal,
-            text(lang, Key::SaveTheDiagnostics2),
-            Kind::Solid,
-            vm.connection.is_connected(),
-            actions,
-            || Action::ExportDiagnostics(String::new()),
-        );
-        let line = match &vm.settings.export {
-            Some(outcome) => outcome.line(lang),
-            None => text(lang, Key::NoReportHasBeenSavedYet).to_owned(),
-        };
-        widgets::wrapped(ui, &line, 13.0, fam::sans(), pal.ink);
-        widgets::hint(
-            ui,
-            pal,
-            text(
-                lang,
-                Key::TheServiceWritesTheReportWithoutKeysAndWithoutTheClipboard,
-            ),
-        );
-        widgets::hint(ui, pal, text(lang, Key::DoctorCommandHint));
-    });
-    row(ui, pal, text(lang, Key::Directory), false, |ui| {
-        let dir = vm.config.state_dir.display().to_string();
-        let line = if dir.is_empty() {
-            text(lang, Key::TheServiceSStateDirectoryIsUnknown).to_owned()
-        } else {
-            dir
-        };
-        let galley = ui.painter().layout(
-            line,
-            font(12.0, fam::mono()),
-            pal.ink2,
-            ui.available_width(),
-        );
-        widgets::show_galley(ui, galley);
-    });
-    if let Some(reason) = vm.agent_degraded_reason() {
-        row(ui, pal, text(lang, Key::InputService), false, |ui| {
-            widgets::wrapped(ui, reason, 14.0, fam::sans(), pal.ink);
-            act(
-                ui,
-                pal,
-                text(lang, Key::StartAgain),
-                Kind::Plain,
-                vm.connection.is_connected(),
-                actions,
-                || Action::RetryAgent,
-            );
-        });
-    }
-    let lines = vm.limits();
-    let delay = vm.delay_line();
-    row(ui, pal, text(lang, Key::State2), true, |ui| {
-        widgets::text(
-            ui,
-            &fill(lang, Key::Link, &[&vm.link_line()]),
-            13.0,
-            fam::sans(),
-            pal.ink,
-        );
-        if let Some(quality) = vm
-            .workspace()
-            .and_then(|workspace| workspace.link_quality())
-        {
-            widgets::text(ui, text(lang, quality), 13.0, fam::sans_semibold(), pal.ink);
-        }
-        if let Some(delay) = delay {
-            widgets::text(ui, &delay, 13.0, fam::sans(), pal.ink);
-        }
-        for line in &lines {
-            widgets::hint(ui, pal, line);
         }
     });
 }

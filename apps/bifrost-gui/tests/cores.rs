@@ -1617,6 +1617,60 @@ fn the_claim_button_makes_the_follower_the_owner() {
 }
 
 #[test]
+fn gui_doctor_reads_the_selected_profile_offline_and_skips_busy_probes_with_a_live_service() {
+    use bifrost_gui::view_model::diagnostics::{Scan, Status};
+    use ui_text::Lang;
+    let _serial = serial();
+    let root = unique_dir("gui-doctor");
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    let path = root.join("config/config.toml");
+    let invalid = b"not a config";
+    std::fs::write(&path, invalid).unwrap();
+    let mut bridge = bridge_for(&root);
+    let check = |bridge: &mut Bridge, lang| {
+        bridge.view_mut().look.language = lang;
+        bridge.dispatch(Action::Diagnose, Instant::now());
+        assert_eq!(bridge.view().settings.scan, Scan::Running);
+        bridge.dispatch(Action::Diagnose, Instant::now());
+        wait_for(bridge, "GUI doctor result", |view| {
+            match &view.settings.scan {
+                Scan::Ready(report) => Some(report.clone()),
+                Scan::Unavailable => panic!("doctor failed to run"),
+                _ => None,
+            }
+        })
+    };
+    let report = check(&mut bridge, Lang::Ru);
+    assert!(report.current_language(Lang::Ru));
+    assert!(report
+        .checks
+        .iter()
+        .any(|c| c.id == "paths.config" && c.status == Status::Fail));
+    assert_eq!(std::fs::read(&path).unwrap(), invalid);
+    assert!(!bridge.view().connection.is_connected());
+    let ports = free_ports(2);
+    write_config(&root, ports[0], ports[1], "WORKSTATION", true);
+    let mut core = Core::start(root.clone(), "doctor", true);
+    wait_for(&mut bridge, "connected for live checks", |vm| {
+        vm.workspace().map(|_| ())
+    });
+    let report = check(&mut bridge, Lang::En);
+    assert!(report.current_language(Lang::En));
+    assert!(report
+        .checks
+        .iter()
+        .any(|c| c.id == "paths.config" && c.status == Status::Pass));
+    assert!(report
+        .checks
+        .iter()
+        .any(|c| c.id == "core.input_listener" && c.status == Status::Skipped));
+    assert!(bridge.view().connection.is_connected());
+    drop(bridge);
+    core.stop();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn the_window_restarts_its_core_and_applies_a_lan_address() {
     let _serial = serial();
     let root = unique_dir("gui-restart");

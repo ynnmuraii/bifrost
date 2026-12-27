@@ -20,6 +20,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Start straight in the tray at login or with `bifrost gui --tray`. If the tray cannot show an icon, the window opens instead. The tray uses the system language until you pick another one.
 - The main window remembers its size and stays reachable if a monitor is unplugged. On Wayland, the compositor chooses the position.
 - Follow the system theme or keep a fixed theme. Map and window motion can be reduced manually or by a supported OS accessibility setting.
+- Diagnostics explains common input and clipboard problems and offers fixes. Run a read-only check in the window, even while the service is stopped.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -38,6 +39,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - При входе и по команде `bifrost gui --tray` Bifrost запускается сразу в трей. Если значок недоступен, откроется окно. До выбора языка трей использует системный язык.
 - Главное окно запоминает размер и остаётся доступным после отключения монитора. В Wayland положение выбирает оконный менеджер.
 - Окно может следовать системной теме. Анимацию карты и окна можно сократить вручную или через настройки доступности системы.
+- «Диагностика» объясняет, что мешает управлению или обмену через буфер, и предлагает действия. Проверить компьютер можно прямо в окне, даже если служба не запускается.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11
