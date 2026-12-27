@@ -2817,8 +2817,8 @@ impl ViewModel {
             lang,
             Key::DelayJitterMs,
             &[
-                &(status.rtt_p95_us / 1_000),
-                &(status.rtt_jitter_us / 1_000),
+                &ui_text::milliseconds(lang, f64::from(status.rtt_p95_us) / 1_000.),
+                &ui_text::milliseconds(lang, f64::from(status.rtt_jitter_us) / 1_000.),
             ],
         ))
     }

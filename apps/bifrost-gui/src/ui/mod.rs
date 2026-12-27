@@ -38,6 +38,7 @@ mod setup;
 mod shortcuts;
 mod theme;
 mod theme_wave;
+mod timing;
 mod update;
 mod web_links;
 mod widgets;
@@ -156,6 +157,7 @@ pub struct UiState {
     map_shown: Vec<Pos2>,
     map_cache: crate::view_model::layout::MapCache,
     pub history: clipboard::HistoryPanel,
+    timing: Option<timing::Timing>,
     pub(crate) drop_position: Option<Pos2>,
 }
 
@@ -184,6 +186,7 @@ impl UiState {
             map_shown: Vec::new(),
             map_cache: crate::view_model::layout::MapCache::default(),
             history: Default::default(),
+            timing: None,
             drop_position: None,
         }
     }

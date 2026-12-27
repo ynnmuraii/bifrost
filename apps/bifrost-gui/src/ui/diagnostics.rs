@@ -11,7 +11,13 @@ use crate::view_model::diagnostics::{Report, Scan, Status};
 use crate::view_model::{Action, Modal, Request, Side, ViewModel};
 use bifrost_desktop::workspace::Remedy;
 
-pub(super) fn body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
+pub(super) fn body(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    vm: &ViewModel,
+    timing: &mut Option<super::timing::Timing>,
+    actions: &mut Vec<Action>,
+) {
     let lang = vm.look.language;
     row(ui, pal, text(lang, Key::State2), false, |ui| {
         if let Some(workspace) = vm.workspace().filter(|_| vm.connection.is_connected()) {
@@ -117,6 +123,7 @@ pub(super) fn body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &m
         ui.collapsing(text(lang, Key::ScanDetails), |ui| {
             details(ui, pal, vm, latest)
         });
+        super::timing::show(ui, pal, lang, timing);
     });
     row(ui, pal, text(lang, Key::Report), true, |ui| {
         act(

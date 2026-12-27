@@ -38,6 +38,9 @@ pub fn draw(
     actions: &mut Vec<Action>,
 ) -> Option<Duration> {
     let open = vm.appearance_open || vm.modal.is_some();
+    if vm.modal != Some(Modal::Diag) || vm.appearance_open {
+        super::timing::clear(&mut st.timing, ui.ctx());
+    }
     if !open {
         st.modal_focus_pending = false;
         if st.modal_open.is_some() {
@@ -257,7 +260,7 @@ fn draw_contents(
                 Modal::Clip => clip_body(ui, pal, vm, st, &mut relabel, actions),
                 Modal::Files => super::files::body(ui, pal, vm, actions),
                 Modal::Profiles => super::profiles::body(ui, pal, vm, actions),
-                Modal::Diag => super::diagnostics::body(ui, pal, vm, actions),
+                Modal::Diag => super::diagnostics::body(ui, pal, vm, &mut st.timing, actions),
                 Modal::Settings => settings_body(ui, pal, vm, actions),
                 Modal::Appearance => super::appearance::body(ui, pal, vm, actions),
                 Modal::Audio => super::audio_settings::body(ui, pal, vm, actions),

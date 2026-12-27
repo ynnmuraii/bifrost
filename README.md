@@ -379,7 +379,7 @@ The input lease defaults to `timing.lease_ttl_ms = 1000` (allowed range 300–10
 
 **Keys → Shortcuts by computer** lets you choose a trusted destination and change the physical shortcuts for copy (Ctrl+C or Ctrl+Shift+C), paste (Ctrl+V or Ctrl+Shift+V) and redo (Ctrl+Y or Ctrl+Shift+Z) in either direction. Everything is unchanged by default. Choose only the shortcuts the destination apps expect. A rule applies on the next crossing to that computer. It does not remap local input or other computers, and a conflicting Bifrost hotkey always wins. Releasing Ctrl early or pressing another key ends the mapped chord before that new event.
 
-### Input reliability in 0.4.0
+### Input reliability
 
 The newest absolute pointer position is kept outside the bounded input queue, rather than dropping it when that queue is full. A button, key or wheel event freezes the preceding position first; discrete events and lease boundaries keep their order. Pending motion is cleared at lease end and cannot carry into another lease.
 
@@ -390,6 +390,8 @@ The receiving core admits at most 64 native input batches and keeps at most 64 m
 **Diagnostics → Workday** starts an optional local check. It counts completed edge crossings from this computer, not refused attempts, shortcuts or returns. If a crossing was accidental, mark it in the tray or in Diagnostics. Mark a stuck key there too. You can undo marks before finishing. Closing the window keeps the check running. Clearing the results or stopping the service discards them. Counts are not shared or written to disk. Zero marks means no issues were reported, not proof that none occurred.
 
 Bounded diagnostics report p50/p95/p99, durations and counters for capture-receipt age, queue waiting, TLS writes, inbound dispatch, local injection and send-to-`InjectAck` round trips—never input coordinates, keys or content. The source's monotonic capture-receipt timestamp is not a hardware HID timestamp; no clocks are synchronized across computers. The RTT shown in the UI remains Ping RTT, not input latency.
+
+**Diagnostics → Details → Time a crossing from video** estimates motion-to-display latency from your own observations. Film your mouse and both displays together. Enter the recording frame rate, then 20–256 frame differences from mouse motion at the edge to the first visible motion on the other screen. The panel computes the nearest-rank p95 and shows the uncertainty from one frame in either direction. The wired LAN target is 30 ms, not a measured result. The app does not open a video or send the numbers anywhere. Closing Diagnostics clears them.
 
 Input still shares one reliable TLS/TCP stream: packet loss can cause retransmission and head-of-line stalls. The controlled [two-core Docker benchmark](apps/bifrost/tests/bench_b/README.md) checks delivery, ordering and release safety; its variable loss tails are **not a claim of reduced Wi-Fi p99**.
 

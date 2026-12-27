@@ -835,8 +835,8 @@ fn a_status_fills_the_screen_and_the_focus_says_where_input_goes() {
     vm.apply(event(Msg::Status(status)));
     assert_eq!(
         vm.delay_line().as_deref(),
-        Some("Задержка: 12 мс, джиттер 0 мс"),
-        "both numbers come from the core's window; a sub-millisecond jitter rounds down"
+        Some("Сеть (RTT p95): 12,4 мс, разброс 0,7 мс"),
+        "the network estimate must not silently erase submillisecond jitter"
     );
 
     let mut status = status_with("REMOTE");
@@ -845,8 +845,17 @@ fn a_status_fills_the_screen_and_the_focus_says_where_input_goes() {
     vm.apply(event(Msg::Status(status)));
     assert_eq!(
         vm.delay_line().as_deref(),
-        Some("Задержка: 12 мс, джиттер 2 мс")
+        Some("Сеть (RTT p95): 12,4 мс, разброс 2,6 мс")
     );
+    let mut tiny = status_with("REMOTE");
+    tiny.rtt_p95_us = 17;
+    vm.apply(event(Msg::Status(tiny)));
+    vm.look.language = ui_text::Lang::En;
+    assert_eq!(
+        vm.delay_line().as_deref(),
+        Some("Network (p95 RTT): <0.1 ms, jitter 0 ms")
+    );
+    vm.look.language = ui_text::Lang::Ru;
 
     let mut blocked = status_with("BLOCKED");
     blocked.focus = "BLOCKED".to_owned();

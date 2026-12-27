@@ -2298,6 +2298,45 @@ fn workday_records_user_marks_for_the_displayed_report_only_and_hides_legacy_con
 }
 
 #[test]
+fn diagnostics_calculate_motion_from_camera_frames_not_rtt_and_forget_the_input_on_close() {
+    use ui_text::{text, Key, Lang};
+    for (lang, theme, result) in [
+        (Lang::En, Theme::Light, "p95 ≈ 29.2 ms"),
+        (Lang::Ru, Theme::Dark, "p95 ≈ 29,2 мс"),
+    ] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.theme = theme;
+        vm.look.reduce_motion = true;
+        vm.status.as_mut().unwrap().rtt_p95_us = 55_000;
+        vm.local(&Action::ToggleModal(Modal::Diag));
+        let mut h = Harness::new();
+        h.settle(&vm, false);
+        let pos = text_position(&mut h, &vm, text(lang, Key::VideoTitle));
+        h.frame(&vm, false, SIZE, click_at(pos));
+        h.settle(&vm, false);
+        for (field, input) in [
+            ("recording-fps", "240".to_owned()),
+            ("frame-gaps", "7 ".repeat(20)),
+        ] {
+            h.ctx.memory_mut(|m| m.request_focus(egui::Id::new(field)));
+            let frame = h.frame(&vm, false, SIZE, vec![egui::Event::Text(input)]);
+            assert!(frame.output.actions.is_empty(), "the scratchpad is local");
+        }
+        expect(
+            &h.settle(&vm, false),
+            &[result, text(lang, Key::VideoIntersects)],
+        );
+        vm.local(&Action::CloseModal);
+        h.settle(&vm, false);
+        vm.local(&Action::ToggleModal(Modal::Diag));
+        let frame = h.settle(&vm, false);
+        assert!(!shows(&frame, result));
+        assert!(shows(&frame, text(lang, Key::VideoGaps)));
+    }
+}
+
+#[test]
 fn diagnostics_offer_a_real_crossing_for_an_unlinked_pair_on_each_side() {
     use bifrost_gui::view_model::Side;
     use ui_text::{text, Key};

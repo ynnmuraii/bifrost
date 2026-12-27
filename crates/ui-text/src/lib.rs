@@ -239,6 +239,18 @@ pub enum Key {
     ComputerName,
     InvalidComputerName,
     ComputerRenamed,
+    VideoTitle,
+    VideoHelp,
+    VideoRate,
+    VideoGaps,
+    VideoGoal,
+    VideoBadRate,
+    VideoBadInput,
+    VideoMore,
+    VideoResult,
+    VideoSpread,
+    VideoIntersects,
+    VideoClear,
     WorkdayTitle,
     WorkdayHelp,
     WorkdayBegin,
@@ -945,9 +957,7 @@ pub enum Key {
     WaylandInputCanOnlyBeCapturedThroughDesktopPortals,
     /// «Последнее сообщение: {}»
     LastMessage,
-    /// «Задержка: {} мс»
-    DelayMs,
-    /// «Задержка: {} мс, джиттер {} мс»
+    /// Network-only round trip and jitter, not motion-to-display latency.
     DelayJitterMs,
     /// «≈ {} мс»
     ApproxLatencyMs,
@@ -1869,6 +1879,18 @@ const fn ru(key: Key) -> &'static str {
         Key::ComputerName => "Имя компьютера",
         Key::InvalidComputerName => "Введите от 1 до 32 символов без скрытых знаков и повторных пробелов.",
         Key::ComputerRenamed => "Имя компьютера изменено",
+        Key::VideoTitle => "Время перехода по записи",
+        Key::VideoHelp => "Снимите мышь и оба экрана одним планом. Для каждого перехода посчитайте кадры от движения мыши у края до первого движения указателя на другом экране.",
+        Key::VideoRate => "Частота съёмки, кадров/с",
+        Key::VideoGaps => "Интервалы в кадрах через пробел",
+        Key::VideoGoal => "Цель для проводной сети: 95 % переходов за 30 мс или быстрее. Время ответа сети (RTT) этого не измеряет.",
+        Key::VideoBadRate => "Укажите частоту съёмки от 1 до 10 000 кадров/с, не скорость воспроизведения.",
+        Key::VideoBadInput => "Введите до 256 целых чисел от нуля, по одному на переход. Разделяйте их пробелами.",
+        Key::VideoMore => "Переходов: {}. Для расчёта p95 нужно хотя бы 20.",
+        Key::VideoResult => "Переходов: {} · p95 ≈ {} мс",
+        Key::VideoSpread => "С учётом шага съёмки: {}–{} мс. Это не учитывает ошибки при выборе кадра.",
+        Key::VideoIntersects => "Диапазон пересекает 30 мс. Для точного сравнения нужна более частая съёмка.",
+        Key::VideoClear => "Очистить замеры",
         Key::WorkdayTitle => "Рабочий день",
         Key::WorkdayHelp => "Отслеживайте переходы с этого компьютера. Случайные переходы и залипания отмечаете вы. Счётчики остаются здесь до очистки или остановки службы.",
         Key::WorkdayBegin => "Начать отсчёт",
@@ -2466,8 +2488,7 @@ const fn ru(key: Key) -> &'static str {
         Key::DesktopPortalsAreUnavailableOnThisSystem => "Порталы рабочего стола недоступны на этой системе",
         Key::WaylandInputCanOnlyBeCapturedThroughDesktopPortals => "Wayland: перехват ввода возможен только через порталы рабочего стола",
         Key::LastMessage => "Последнее сообщение: {}",
-        Key::DelayMs => "Задержка: {} мс",
-        Key::DelayJitterMs => "Задержка: {} мс, джиттер {} мс",
+        Key::DelayJitterMs => "Сеть (RTT p95): {} мс, разброс {} мс",
         Key::ApproxLatencyMs => "≈ {} мс",
         Key::SubMillisecondLatency => "<1 мс",
         Key::NoAddressIsSelectedPickOneInTheListAndPressApplyAgain => "адрес не выбран — выберите адрес в списке и нажмите «Применить» снова",
@@ -3038,6 +3059,18 @@ const fn en(key: Key) -> &'static str {
         Key::ComputerName => "Computer name",
         Key::InvalidComputerName => "Use 1 to 32 characters without hidden characters or repeated spaces.",
         Key::ComputerRenamed => "Computer renamed",
+        Key::VideoTitle => "Time a crossing from video",
+        Key::VideoHelp => "Film the mouse and both displays together. For each crossing, count frames from mouse motion at the edge to the first visible pointer movement on the other display.",
+        Key::VideoRate => "Recording frame rate (fps)",
+        Key::VideoGaps => "Frame counts, separated by spaces",
+        Key::VideoGoal => "Wired LAN goal: 95% of crossings in 30 ms or less. Network round-trip time (RTT) does not measure this.",
+        Key::VideoBadRate => "Enter 1 to 10,000 fps. Use the recording rate, not the playback rate.",
+        Key::VideoBadInput => "Enter up to 256 whole numbers, zero or higher. Separate crossings with spaces.",
+        Key::VideoMore => "Crossings: {}. Enter at least 20 to calculate p95.",
+        Key::VideoResult => "Crossings: {} · p95 ≈ {} ms",
+        Key::VideoSpread => "Frame resolution alone gives a range of {}–{} ms. This excludes errors in picking the frames.",
+        Key::VideoIntersects => "The range spans 30 ms. Record at a higher frame rate to distinguish the result.",
+        Key::VideoClear => "Clear samples",
         Key::WorkdayTitle => "Workday",
         Key::WorkdayHelp => "Count edge crossings from this computer. You mark accidental crossings and stuck keys. Counts stay here until you clear them or stop the service.",
         Key::WorkdayBegin => "Start counting",
@@ -3635,8 +3668,7 @@ const fn en(key: Key) -> &'static str {
         Key::DesktopPortalsAreUnavailableOnThisSystem => "Desktop portals are unavailable on this system",
         Key::WaylandInputCanOnlyBeCapturedThroughDesktopPortals => "Wayland: input can only be captured through desktop portals",
         Key::LastMessage => "Last message: {}",
-        Key::DelayMs => "Delay: {} ms",
-        Key::DelayJitterMs => "Delay: {} ms, jitter {} ms",
+        Key::DelayJitterMs => "Network (p95 RTT): {} ms, jitter {} ms",
         Key::ApproxLatencyMs => "≈ {} ms",
         Key::SubMillisecondLatency => "<1 ms",
         Key::NoAddressIsSelectedPickOneInTheListAndPressApplyAgain => "no address is selected — pick one in the list and press «Apply» again",
@@ -4102,7 +4134,10 @@ pub fn fill(lang: Lang, key: Key, args: &[&dyn std::fmt::Display]) -> String {
     while let Some(at) = rest.find("{}") {
         out.push_str(&rest[..at]);
         match next.next() {
-            Some(value) => out.push_str(&value.to_string()),
+            Some(value) => {
+                use std::fmt::Write;
+                write!(out, "{value}").expect("writing to a String");
+            }
             // A hole without a value stays as it is: a wrong string must not take the
             // window down.
             None => out.push_str("{}"),
@@ -4120,6 +4155,27 @@ pub fn fill_named(lang: Lang, key: Key, args: &[(&str, &dyn std::fmt::Display)])
         out = out.replace(&format!("{{{name}}}"), &value.to_string());
     }
     out
+}
+
+/// A nonnegative latency with a localized decimal separator. A small positive
+/// measurement must not read as zero. The caller supplies the unit.
+pub fn milliseconds(lang: Lang, ms: f64) -> impl std::fmt::Display {
+    struct Value(Lang, f64);
+    impl std::fmt::Display for Value {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let separator = if self.0 == Lang::Ru { ',' } else { '.' };
+            if self.1 > 0. && self.1 < 0.1 {
+                return write!(f, "<0{separator}1");
+            }
+            let tenths = (self.1 * 10.).round() as u64;
+            write!(f, "{}", tenths / 10)?;
+            if !tenths.is_multiple_of(10) {
+                write!(f, "{separator}{}", tenths % 10)?;
+            }
+            Ok(())
+        }
+    }
+    Value(lang, ms)
 }
 
 /// A compact binary clipboard size, with at most one fractional digit.
@@ -4415,6 +4471,18 @@ mod tests {
         Key::ComputerName,
         Key::InvalidComputerName,
         Key::ComputerRenamed,
+        Key::VideoTitle,
+        Key::VideoHelp,
+        Key::VideoRate,
+        Key::VideoGaps,
+        Key::VideoGoal,
+        Key::VideoBadRate,
+        Key::VideoBadInput,
+        Key::VideoMore,
+        Key::VideoResult,
+        Key::VideoSpread,
+        Key::VideoIntersects,
+        Key::VideoClear,
         Key::WorkdayTitle,
         Key::WorkdayHelp,
         Key::WorkdayBegin,
@@ -5008,7 +5076,6 @@ mod tests {
         Key::DesktopPortalsAreUnavailableOnThisSystem,
         Key::WaylandInputCanOnlyBeCapturedThroughDesktopPortals,
         Key::LastMessage,
-        Key::DelayMs,
         Key::DelayJitterMs,
         Key::ApproxLatencyMs,
         Key::SubMillisecondLatency,
