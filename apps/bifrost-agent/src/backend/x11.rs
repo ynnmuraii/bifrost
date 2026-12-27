@@ -64,7 +64,7 @@ pub struct X11 {
     /// [`platform_x11::clipboard::Change`] is an empty marker — so the content is what is left.
     /// Keeping its hash for a short window, instead of forgetting it after the first sighting,
     /// is what survives a clipboard manager re-owning the selection several times.)
-    clipboard: Option<platform_x11::clipboard::Clipboard>,
+    pub(super) clipboard: Option<platform_x11::clipboard::Clipboard>,
     pending_clipboard_read: Option<platform_x11::clipboard::PendingRead>,
     /// The payload this backend last applied from core, for [`EchoSuppressor`].
     echo: EchoSuppressor,

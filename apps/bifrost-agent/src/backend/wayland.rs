@@ -302,7 +302,7 @@ pub struct Wayland {
     ///
     /// `None` when this compositor does not implement it (GNOME has no data-control at all),
     /// in which case the portal route below is the only one (ADR-008).
-    clipboard: Option<platform_wayland::Clipboard>,
+    pub(super) clipboard: Option<platform_wayland::Clipboard>,
     /// The local selection through `org.freedesktop.portal.Clipboard`, the fallback used only
     /// when the compositor has no data-control. Never both: a selection has one owner.
     portal_clipboard: Option<platform_wayland::PortalClipboard>,

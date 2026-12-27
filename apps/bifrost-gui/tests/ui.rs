@@ -1230,6 +1230,68 @@ fn dropping_on_a_monitor_only_stages_the_path_and_sends_to_the_reviewed_authenti
 }
 
 #[test]
+fn file_clipboard_is_review_only_and_a_late_path_cannot_reopen_the_dialog() {
+    use bifrost_gui::view_model::{files::Edit, Request};
+    use ui_text::{text, Key};
+    let mut vm = connected();
+    vm.look.reduce_motion = true;
+    vm.status.as_mut().unwrap().files_enabled = true;
+    vm.local(&Action::ToggleModal(Modal::Files));
+    let mut h = Harness::new();
+    h.settle(&vm, false);
+    let at = text_position(&mut h, &vm, text(vm.look.language, Key::FromFileClipboard));
+    let stage = h.frame(&vm, false, SIZE, click_at(at)).output.actions;
+    assert_eq!(stage, vec![Action::File(Edit::FromClipboard)]);
+    let request = stage[0].wire().unwrap();
+    assert!(
+        matches!(request,(Request::ReadFile,Msg::FileClipboardRequest(ref q)) if q.saved_handle.is_empty())
+    );
+    let sample = std::env::temp_dir().join("report.txt");
+    let selected = || {
+        Msg::FileSelection(ipc::FileSelection {
+            path: sample.to_str().unwrap().into(),
+        })
+    };
+    vm.local(&stage[0]);
+    let id = vm.begin_request(request.0, h.now);
+    vm.apply(support::answer(id, selected()));
+    assert_eq!(vm.settings.files.name(), Some("report.txt"));
+    assert!(vm
+        .take_outgoing()
+        .iter()
+        .all(|(_, m)| !matches!(m, Msg::SendFile(_))));
+    vm.local(&stage[0]);
+    let id = vm.begin_request(request.0, h.now);
+    vm.local(&Action::CloseModal);
+    vm.apply(support::answer(id, selected()));
+    assert!(vm.settings.files.path.is_empty() && vm.modal.is_none());
+    let mut s = status_with("LOCAL");
+    s.files_enabled = true;
+    s.file_transfer = Some(ipc::FileTransfer {
+        handle: vec![9; 16],
+        name: "report.txt".into(),
+        peer_node_id: PEER_NODE.into(),
+        incoming: true,
+        phase: ipc::FilePhase::Saved as i32,
+        size: 100,
+        ..Default::default()
+    });
+    vm.apply(event(Msg::Status(s)));
+    vm.local(&Action::ToggleModal(Modal::Files));
+    h.settle(&vm, false);
+    let at = text_position(&mut h, &vm, text(vm.look.language, Key::CopyReceivedFile));
+    let actions = h.frame(&vm, false, SIZE, click_at(at)).output.actions;
+    assert!(
+        matches!(actions[0].wire(),Some((Request::CopyFile,Msg::FileClipboardRequest(c))) if c.saved_handle==vec![9;16])
+    );
+    vm.status.as_mut().unwrap().file_clipboard = false;
+    assert!(!shows(
+        &h.settle(&vm, false),
+        text(vm.look.language, Key::CopyReceivedFile)
+    ));
+}
+
+#[test]
 fn incoming_file_is_never_accepted_by_the_status_notification_or_escape() {
     use ui_text::{text, Key};
     for (lang, theme) in [

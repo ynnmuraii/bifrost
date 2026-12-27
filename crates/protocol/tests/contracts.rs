@@ -277,6 +277,42 @@ fn file_controls_do_not_grant_authority_to_an_old_peer_or_an_old_window() {
 }
 
 #[test]
+fn file_clipboard_keeps_a_failed_read_distinct_from_a_completed_native_copy() {
+    use prost::Message;
+    assert!(
+        !ipc::Status::decode([0x28, 1].as_slice())
+            .unwrap()
+            .file_clipboard
+    );
+    for path in [
+        None,
+        Some(String::new()),
+        Some("/tmp/selected.txt".to_owned()),
+    ] {
+        round_trip(
+            Channel::Ipc,
+            ipc::AgentFrame {
+                msg: Some(ipc::agent_frame::Msg::FileClipboardResult(
+                    ipc::FileClipboardResult { id: 4, path },
+                )),
+                ..Default::default()
+            },
+        );
+    }
+    round_trip(
+        Channel::Ipc,
+        ipc::GuiFrame {
+            msg: Some(ipc::gui_frame::Msg::FileClipboardRequest(
+                ipc::FileClipboardRequest {
+                    saved_handle: vec![8; 16],
+                },
+            )),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
 fn file_frames_carry_data_only_on_the_bounded_data_channel() {
     use wire::file_frame::Body;
     for body in [

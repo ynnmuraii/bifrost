@@ -234,6 +234,9 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
             ready
                 .capabilities
                 .push(::ipc::agent::DISPLAY_MARK.to_owned());
+            if backend.file_clipboard_available() {
+                ready.capabilities.push(::ipc::agent::FILE_CLIPBOARD.into());
+            }
             if let Some(driver) = crate::keyboard::Driver::select(&backend, &ready) {
                 driver.advertise(&mut ready);
             }
@@ -549,6 +552,7 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
     // The node's own display set and its revision (`Hello.displays_revision`).
     let mut displays = crate::displays::DisplaysState::default();
     let mut marks = crate::cues::Marks::default();
+    let mut file_job: Option<(u64, backend::FileJob)> = None;
     let mut clipboard_tick = tokio::time::interval(CLIPBOARD_POLL);
     // A slow tick must not queue up: the clipboard is polled, not scheduled.
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -594,6 +598,16 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                 };
                 if let Msg::DisplayMark(ref mark) = message {
                     marks.submit(mark, backend, &displays, link.sender());
+                } else if let Msg::FileClipboard(command)=message {
+                    let id=command.id;
+                    let work=(id!=0 && !clipboard.native_active && clipboard.active.is_none() && clipboard.inbound.is_none() && clipboard.pending.is_none())
+                        .then(||backend.file_clipboard(command.write_path)).flatten();
+                    if let Some(work)=work {
+                        clipboard.native_active=true;
+                        file_job=Some((id,work));
+                    } else {
+                        link.send(Msg::FileClipboardResult(ipc::FileClipboardResult{id,path:None})).await?;
+                    }
                 } else if let Msg::KeyboardCommand(command) = message {
                     let receiving=held_lease.receiver && deadline.as_ref().is_some_and(|(due,_)| *due>Instant::now());
                     if held_lease.matches(&command.lease_id)
@@ -609,6 +623,12 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                 ).await? {
                     return Ok(stop);
                 }
+            }
+            path=async{file_job.as_mut().expect("guarded file operation").1.as_mut().await}, if file_job.is_some()=>{
+                let (id,_)=file_job.take().expect("completed file operation");
+                clipboard.native_active=false;
+                link.send(Msg::FileClipboardResult(ipc::FileClipboardResult{id,path})).await?;
+                start_clipboard_work(backend,&mut clipboard);
             }
             completed = held_lease.keyboard.finished(), if held_lease.keyboard.running() => {
                 if let Some(result)=completed {
@@ -1652,7 +1672,7 @@ fn begin_native_clipboard_job(
 }
 
 fn start_clipboard_work(backend: &mut Backend, state: &mut ClipboardState) {
-    if state.active.is_some() {
+    if state.active.is_some() || state.native_active {
         return;
     }
     match state.pending.take() {

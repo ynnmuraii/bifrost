@@ -1,5 +1,5 @@
 //! Real paired cores, disposable files and the public GUI IPC. The clipboard
-//! stays off and the agents stay dry throughout.
+//! stays off. Only the two-Xvfb acceptance case uses real selection owners.
 use super::{common, gui_endpoint_of, Harness, Window, DEADLINE};
 use protocol::ipc::{self, gui_frame::Msg, FileChoice as Choice, FilePhase as Phase, FileTransfer};
 use std::{fs, path::Path};
@@ -21,6 +21,50 @@ fn ready(ui: &mut Window) {
         });
     }
 }
+#[cfg(target_os = "linux")]
+pub(super) fn native_file_clipboard(h: &Harness, a: &mut Window, b: &mut Window) {
+    let action = |handle| {
+        Msg::FileClipboardRequest(ipc::FileClipboardRequest {
+            saved_handle: handle,
+        })
+    };
+    assert!(matches!(a.request(action(vec![])),Msg::OpResult(r) if !r.ok));
+    for ui in [&mut *a, &mut *b] {
+        enable(ui, true);
+        assert!(ui.status().file_clipboard);
+    }
+    ready(a);
+    ready(b);
+    let input = h.a.root.join("Снимок #1.txt");
+    fs::write(&input, b"local selection sample").unwrap();
+    assert!(send(a, &h.b, &input).ok);
+    let offer = wait(b, Phase::Incoming);
+    assert!(matches!(b.request(action(offer.handle.clone())),Msg::OpResult(r) if !r.ok));
+    assert!(decide(b, &offer, Choice::Accept));
+    let saved = wait(b, Phase::Saved);
+    wait(a, Phase::Sent);
+    assert!(matches!(b.request(action(vec![0;16])),Msg::OpResult(r) if !r.ok));
+    assert!(matches!(b.request(action(saved.handle.clone())),Msg::OpResult(r) if r.ok));
+    let Msg::FileSelection(selection) = b.request(action(Vec::new())) else {
+        panic!("no native URI selection");
+    };
+    let local = h.b.root.join("state/received").join(&saved.name);
+    assert_eq!(Path::new(&selection.path), local);
+    assert!(decide(b, &saved, Choice::Dismiss));
+    assert!(matches!(b.request(action(saved.handle)),Msg::OpResult(r) if !r.ok));
+    assert!(send(b, &h.a, Path::new(&selection.path)).ok);
+    let back = wait(a, Phase::Incoming);
+    assert!(decide(a, &back, Choice::Accept));
+    wait(a, Phase::Saved);
+    wait(b, Phase::Sent);
+    assert_eq!(
+        fs::read(h.a.root.join("state/received").join(&back.name)).unwrap(),
+        fs::read(input).unwrap()
+    );
+    assert!(!a.status().clipboard_enabled && !b.status().clipboard_enabled);
+    assert!(!h.a.log().contains(&back.name) && !h.b.log().contains(&back.name));
+}
+
 fn windows(h: &Harness) -> (Window, Window) {
     h.wait_linked();
     let mut a = Window::open(&gui_endpoint_of(&h.a.root));

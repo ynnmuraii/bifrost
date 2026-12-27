@@ -334,9 +334,11 @@ impl Session {
                 ipc::GuiFeature::ActivityOwnership as i32,
                 ipc::GuiFeature::Keyboard as i32,
                 ipc::GuiFeature::Files as i32,
+                ipc::GuiFeature::FileClipboard as i32,
             ],
             files_enabled: self.files.enabled,
             file_transfer: self.files.report(),
+            file_clipboard: self.files.clipboard_supported,
             keyboard: Some(self.keyboard.preference()),
             keyboard_available: self.keyboard.available,
             keyboard_locks_available: self.keyboard.locks_available,
@@ -910,6 +912,10 @@ impl Session {
                 );
             }
             Msg::SetPointer(request) => self.set_pointer(request_id, connection_id, out, request),
+            Msg::FileClipboardRequest(request) => {
+                self.file_clipboard(request_id, out, request.saved_handle)
+                    .await
+            }
             Msg::SetFiles(set) => {
                 if !set.enabled && request_id != 0 && self.pending_preference.is_none() {
                     self.files.disable();

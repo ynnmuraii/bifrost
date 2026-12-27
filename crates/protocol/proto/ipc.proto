@@ -38,6 +38,7 @@ message AgentFrame {
     DisplayMark display_mark = 28; // only after DISPLAY_MARK in AgentReady
     WatchActivity watch_activity = 29; // only after WATCH_ACTIVITY in AgentReady
     KeyboardCommand keyboard_command = 30; // only after KEYBOARD_LANGUAGE in AgentReady
+    FileClipboard file_clipboard = 31; // local command after FILE_CLIPBOARD
 
     // agent -> core
     AgentReady ready = 40;
@@ -64,6 +65,7 @@ message AgentFrame {
     MarkResult mark_result = 61;
     LocalActivity local_activity = 62;
     KeyboardReading keyboard_reading = 63;
+    FileClipboardResult file_clipboard_result = 64;
   }
 }
 
@@ -80,6 +82,9 @@ message KeyboardCommand {
   bool read_locks = 5; // source only
 }
 message KeyboardReading { bytes lease_id = 1; string language = 2; optional uint32 locks = 3; }
+// The empty write_path requests a read. Otherwise only the local core's published file.
+message FileClipboard { uint64 id = 1; string write_path = 2; }
+message FileClipboardResult { uint64 id = 1; optional string path = 2; } // absent: rejected; empty: published
 
 enum AgentMode {
   AGENT_MODE_UNSPECIFIED = 0;
@@ -402,6 +407,8 @@ message GuiFrame {
     SetFiles set_files = 93;
     SendFile send_file = 94;
     FileDecision file_decision = 95;
+    FileClipboardRequest file_clipboard_request = 96;
+    FileSelection file_selection = 97;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -454,6 +461,7 @@ enum GuiFeature {
   GUI_FEATURE_ACTIVITY_OWNERSHIP = 11;
   GUI_FEATURE_KEYBOARD = 12;
   GUI_FEATURE_FILES = 13;
+  GUI_FEATURE_FILE_CLIPBOARD = 14;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -490,6 +498,8 @@ message KeyboardPreference { string mode = 1; bool locks = 2; } // independent, 
 message SetFiles { bool enabled = 1; }
 message SendFile { bytes peer_node_id = 1; string path = 2; } // local absolute UTF-8 path only
 message FileDecision { bytes handle = 1; FileChoice choice = 2; }
+message FileClipboardRequest { bytes saved_handle = 1; } // empty = read for review, otherwise copy this saved file
+message FileSelection { string path = 1; } // local GUI only, never on a peer connection
 enum FileChoice {
   FILE_CHOICE_UNSPECIFIED = 0;
   FILE_CHOICE_ACCEPT = 1;
@@ -654,6 +664,7 @@ message Status {
   bool keyboard_locks_available = 57;
   bool files_enabled = 58;
   FileTransfer file_transfer = 59;
+  bool file_clipboard = 60;
 }
 message PendingUnpairNotice {
   string node_id = 1;

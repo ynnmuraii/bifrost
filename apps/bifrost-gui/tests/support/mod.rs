@@ -81,6 +81,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
             ipc::GuiFeature::ActivityOwnership as i32,
             ipc::GuiFeature::Keyboard as i32,
             ipc::GuiFeature::Files as i32,
+            ipc::GuiFeature::FileClipboard as i32,
         ],
         keyboard: Some(ipc::KeyboardPreference {
             mode: "independent".into(),
@@ -90,6 +91,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
         keyboard_locks_available: false,
         files_enabled: false,
         file_transfer: None,
+        file_clipboard: true,
         activity_available: true,
         follow_activity: false,
         discovery_enabled: true,

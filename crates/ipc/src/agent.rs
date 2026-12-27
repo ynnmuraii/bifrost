@@ -35,6 +35,8 @@ pub const WATCH_ACTIVITY: &str = "WATCH_ACTIVITY";
 pub const KEYBOARD_LANGUAGE: &str = "KEYBOARD_LANGUAGE";
 /// Can inspect and directly request a verified Caps/Num modifier state.
 pub const KEYBOARD_LOCKS: &str = "KEYBOARD_LOCKS";
+/// Explicit native file references, independent of text or PNG synchronization.
+pub const FILE_CLIPBOARD: &str = "FILE_CLIPBOARD";
 
 /// The EIS sender ended, as opposed to a transient capture deactivation.
 pub const PORTAL_INJECTION_LOST: &str = "PORTAL_INJECTION_LOST";

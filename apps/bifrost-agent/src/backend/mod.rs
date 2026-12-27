@@ -37,6 +37,8 @@ mod wayland_barriers;
 mod clipboard;
 mod dry;
 mod dry_clipboard;
+mod file_clipboard;
+pub(crate) use file_clipboard::FileJob;
 mod ready;
 mod select;
 mod wire;

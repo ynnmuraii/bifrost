@@ -122,6 +122,19 @@ pub(super) fn body(ui: &mut Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
             {
                 actions.push(Action::File(Edit::Choose));
             }
+            if w.0.file_clipboard
+                && vm.gui_has(ipc::GuiFeature::FileClipboard)
+                && widgets::button(
+                    ui,
+                    pal,
+                    text(lang, Key::FromFileClipboard),
+                    Kind::Plain,
+                    can_pick,
+                )
+                .clicked()
+            {
+                actions.push(Action::File(Edit::FromClipboard));
+            }
             if !draft.manual
                 && widgets::button(ui, pal, text(lang, Key::FilePath), Kind::Link, can_pick)
                     .clicked()
@@ -240,6 +253,21 @@ fn transfer(
             }
             if t.incoming && matches!(stage, Phase::Incoming | Phase::Saved) {
                 widgets::hint(ui, pal, text(lang, Key::FileInbox));
+            }
+            if t.incoming
+                && stage == Phase::Saved
+                && vm.gui_has(ipc::GuiFeature::FileClipboard)
+                && vm.status.as_ref().is_some_and(|s| s.file_clipboard)
+                && widgets::button(
+                    ui,
+                    pal,
+                    text(lang, Key::CopyReceivedFile),
+                    Kind::Hot,
+                    can_act,
+                )
+                .clicked()
+            {
+                actions.push(Action::File(Edit::CopyReceived(t.handle.clone())));
             }
             widgets::duo(ui, |ui| {
                 let mut button = |key, kind, choice| {

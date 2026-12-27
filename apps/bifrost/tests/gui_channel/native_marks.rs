@@ -236,6 +236,9 @@ fn two_isolated_x_servers_confirm_guides_without_a_lease_then_find_the_active_po
         set(&mut right, "independent", false);
         assert!(!right.status().keyboard.unwrap().locks);
     }
+    if var("BIFROST_X11_FILE_SELECTION").as_deref() == Ok("1") {
+        super::files::native_file_clipboard(&h, &mut left, &mut right);
+    }
     h.a.ctl("quit").unwrap();
     h.b.ctl("quit").unwrap();
     assert!(first.0.wait().unwrap().success());

@@ -2022,7 +2022,9 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::ActivityOwnership as i32,
             ipc::GuiFeature::Keyboard as i32,
             ipc::GuiFeature::Files as i32,
+            ipc::GuiFeature::FileClipboard as i32,
         ],
+        file_clipboard: true,
         keyboard: Some(ipc::KeyboardPreference {
             mode: "independent".into(),
             locks: false,

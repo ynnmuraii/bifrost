@@ -83,9 +83,20 @@ impl Active {
     }
 }
 
+struct FileOperation {
+    id: u64,
+    deadline: u64,
+    write: bool,
+    request: u64,
+    out: crate::gui::Replies,
+}
+
 #[derive(Default)]
 pub(super) struct Files {
     pub enabled: bool,
+    pub clipboard_supported: bool,
+    next_operation: u64,
+    pending: Option<FileOperation>,
     peers: BTreeMap<NodeId, Peer>,
     active: Option<Active>,
     last: Option<FileTransfer>,
@@ -98,6 +109,50 @@ impl Files {
             .map(|a| &a.report)
             .or(self.last.as_ref())
             .cloned()
+    }
+    pub fn clipboard_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn expire_clipboard(&mut self, now: u64) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| now >= p.deadline || p.out.is_closed())
+        {
+            self.end_clipboard(None);
+        }
+    }
+    pub fn clipboard_result(&mut self, result: &ipc::FileClipboardResult, now: u64) {
+        if let Some(p) = self.pending.as_ref().filter(|p| p.id == result.id) {
+            self.end_clipboard(result.path.as_deref().filter(|_| now < p.deadline));
+        }
+    }
+    pub fn end_clipboard(&mut self, path: Option<&str>) {
+        use ipc::gui_frame::Msg;
+        let Some(p) = self.pending.take() else {
+            return;
+        };
+        let response = match path.filter(|_| self.enabled) {
+            Some("") if p.write => Msg::OpResult(ipc::OpResult {
+                ok: true,
+                error_code: String::new(),
+            }),
+            Some(path) if !p.write && files::source_name(Path::new(path)).is_ok() => {
+                Msg::FileSelection(ipc::FileSelection {
+                    path: path.to_owned(),
+                })
+            }
+            _ => Msg::OpResult(ipc::OpResult {
+                ok: false,
+                error_code: if p.write {
+                    "FILE_COPY_FAILED"
+                } else {
+                    "FILE_NOT_COPIED"
+                }
+                .into(),
+            }),
+        };
+        let _ = p.out.try_send((p.request, response));
     }
     pub fn busy(&self) -> bool {
         self.active.is_some()
@@ -137,6 +192,7 @@ impl Files {
     }
     pub fn disable(&mut self) {
         self.enabled = false;
+        self.end_clipboard(None);
         self.cancel(Phase::Cancelled, "", Some(FileStop::Cancelled));
         self.last = None;
     }
@@ -205,6 +261,70 @@ impl Session {
             id,
             size,
         })
+    }
+
+    pub(super) async fn file_clipboard(
+        &mut self,
+        request: u64,
+        out: crate::gui::Replies,
+        handle: Vec<u8>,
+    ) {
+        let fail = |code: &str| {
+            let _ = out.try_send((
+                request,
+                ipc::gui_frame::Msg::OpResult(ipc::OpResult {
+                    ok: false,
+                    error_code: code.into(),
+                }),
+            ));
+        };
+        if !self.files.enabled || !self.files.clipboard_supported || request == 0 {
+            return fail("FILE_UNAVAILABLE");
+        }
+        if self.files.busy() || self.files.clipboard_pending() {
+            return fail("FILE_BUSY");
+        }
+        let write = !handle.is_empty();
+        let write_path = if write {
+            let Some(saved) = self.files.last.as_ref().filter(|t| {
+                t.phase() == Phase::Saved
+                    && t.incoming
+                    && t.handle == handle
+                    && protocol::files::valid_name(&t.name)
+            }) else {
+                return fail("FILE_STALE");
+            };
+            let path = self.paths.state_dir().join("received").join(&saved.name);
+            let Ok(path) = path.into_os_string().into_string() else {
+                return fail("FILE_NAME");
+            };
+            if files::source_name(Path::new(&path)).is_err() {
+                return fail("FILE_NAME");
+            }
+            path
+        } else {
+            String::new()
+        };
+        self.files.next_operation = self.files.next_operation.wrapping_add(1).max(1);
+        let id = self.files.next_operation;
+        self.files.pending = Some(FileOperation {
+            id,
+            write,
+            request,
+            out,
+            deadline: self.now_ms() + 2500,
+        });
+        if self
+            .agent
+            .send(super::Msg::FileClipboard(ipc::FileClipboard {
+                id,
+                write_path,
+            }))
+            .await
+            .is_err()
+        {
+            self.files.end_clipboard(None);
+        }
     }
 
     pub(super) fn offer_file(&mut self, request: ipc::SendFile) -> Result<(), &'static str> {

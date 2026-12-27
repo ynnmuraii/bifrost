@@ -260,6 +260,8 @@ pub enum Request {
     ActivityOwnership,
     Keyboard,
     Files,
+    ReadFile,
+    CopyFile,
     PauseEdges,
     PauseClipboard,
     QuitDesktop,
@@ -339,6 +341,8 @@ impl Request {
             Request::ActivityOwnership => text(lang, Key::ActivitySource),
             Request::Keyboard => text(lang, Key::InputLanguage),
             Request::Files => text(lang, Key::Files),
+            Request::ReadFile => text(lang, Key::FromFileClipboard),
+            Request::CopyFile => text(lang, Key::CopyReceivedFile),
             Request::PauseEdges => text(lang, Key::PauseCrossings),
             Request::PauseClipboard => text(lang, Key::PauseClipboard),
             Request::QuitDesktop => text(lang, Key::QuitDesktop),
@@ -1605,6 +1609,10 @@ impl ViewModel {
         // `TopologyDoc`) and still carries the `request_id` it answers, so
         // those requests are retired here; the write half answers with an `OpResult`, which
         // is the one message that has to name its request to be understood.
+        if let Msg::FileSelection(selection) = msg {
+            self.selected_clipboard_file(frame.request_id, selection.path);
+            return;
+        }
         if let Msg::ClipboardMatches(found) = msg {
             if self
                 .inflight
@@ -4776,6 +4784,8 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::SetFiles(_) => "SetFiles",
         Msg::SendFile(_) => "SendFile",
         Msg::FileDecision(_) => "FileDecision",
+        Msg::FileClipboardRequest(_) => "FileClipboardRequest",
+        Msg::FileSelection(_) => "FileSelection",
         Msg::QuitDesktop(_) => "QuitDesktop",
         Msg::PauseEdges(_) => "PauseEdges",
         Msg::PauseClipboard(_) => "PauseClipboard",
@@ -4904,6 +4914,8 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::CheckCrossing => request.label(lang).to_owned(),
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
+        Request::CopyFile => text(lang, Key::FileCopyConfirmed).into(),
+        Request::ReadFile => request.label(lang).to_owned(),
         Request::Files
         | Request::Keyboard
         | Request::ActivityOwnership
@@ -4953,7 +4965,9 @@ fn failure_text(lang: Lang, request: Request, code: &str) -> String {
         {
             text(lang, Key::ThisSystemCannotCarryTheClipboard).into()
         }
-        Request::Files => text(lang, files::issue(code)).to_owned(),
+        Request::Files | Request::CopyFile | Request::ReadFile => {
+            text(lang, files::issue(code)).to_owned()
+        }
         Request::Keyboard if code == "KEYBOARD_UNAVAILABLE" => {
             text(lang, Key::LanguageUnavailable).to_owned()
         }

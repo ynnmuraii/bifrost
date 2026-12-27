@@ -1519,6 +1519,9 @@ impl Session {
             if self.files.busy() {
                 self.service_files().await;
             }
+            if self.files.clipboard_pending() {
+                self.files.expire_clipboard(self.now_ms());
+            }
             if self.clipboard_pause.is_some() {
                 self.service_clipboard_pause(self.now_ms()).await;
             }
@@ -3840,6 +3843,10 @@ impl Session {
             return Ok(());
         };
         match &message {
+            Msg::FileClipboardResult(result) => {
+                self.files.clipboard_result(result, self.now_ms());
+                return Ok(());
+            }
             Msg::KeyboardReading(reading) => {
                 self.keyboard_reading(reading).await;
                 return Ok(());
@@ -3954,6 +3961,10 @@ impl Session {
             }
         }
         if let Msg::Ready(ready) = &message {
+            self.files.clipboard_supported = ready
+                .capabilities
+                .iter()
+                .any(|name| name == ipc::agent::FILE_CLIPBOARD);
             self.keyboard.available = ready
                 .capabilities
                 .iter()
@@ -4889,6 +4900,8 @@ impl Session {
         self.game_guard_logged = false;
         self.fail_clipboard_applies().await;
         self.agent_lost_reported = true;
+        self.files.clipboard_supported = false;
+        self.files.end_clipboard(None);
         self.keyboard.reset();
         self.active_layout.clear();
         if self.keyboard.available {

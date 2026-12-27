@@ -10,6 +10,7 @@ pub struct Draft {
     pub peer: Option<String>,
     pub path: String,
     pub picking: bool,
+    pub reading: bool,
     pub manual: bool,
 }
 
@@ -25,6 +26,8 @@ pub enum Edit {
     Manual,
     Path(String),
     OpenFolder,
+    FromClipboard,
+    CopyReceived(Vec<u8>),
     Enable(bool),
     Send {
         peer: String,
@@ -37,6 +40,23 @@ pub enum Edit {
 }
 impl Edit {
     pub(super) fn wire(&self) -> Option<(Request, Msg)> {
+        match self {
+            Self::FromClipboard => {
+                return Some((
+                    Request::ReadFile,
+                    Msg::FileClipboardRequest(ipc::FileClipboardRequest::default()),
+                ))
+            }
+            Self::CopyReceived(id) => {
+                return Some((
+                    Request::CopyFile,
+                    Msg::FileClipboardRequest(ipc::FileClipboardRequest {
+                        saved_handle: id.clone(),
+                    }),
+                ))
+            }
+            _ => {}
+        }
         Some((
             Request::Files,
             match self {
@@ -69,7 +89,12 @@ impl Draft {
 
 impl ViewModel {
     pub fn file_pending(&self) -> bool {
-        self.inflight.iter().any(|r| r.request == Request::Files)
+        self.inflight.iter().any(|r| {
+            matches!(
+                r.request,
+                Request::Files | Request::ReadFile | Request::CopyFile
+            )
+        })
     }
 
     pub(super) fn edit_files(&mut self, edit: &Edit) {
@@ -94,6 +119,10 @@ impl ViewModel {
             }
             Edit::Target(id) => draft.peer = Some(id.clone()),
             Edit::Choose => draft.picking = true,
+            Edit::FromClipboard => {
+                draft.reading = true;
+                draft.path.clear();
+            }
             Edit::Manual => draft.manual = !draft.manual,
             Edit::Path(path) => draft.path.clone_from(path),
             Edit::Enable(false) => *draft = Draft::default(),
@@ -112,6 +141,25 @@ impl ViewModel {
             )));
         }
     }
+    pub(super) fn selected_clipboard_file(&mut self, id: u64, path: String) {
+        if self
+            .inflight
+            .iter()
+            .any(|r| r.id == id && r.request == Request::ReadFile)
+        {
+            self.take_inflight(id);
+            if std::mem::take(&mut self.settings.files.reading)
+                && self.modal == Some(Modal::Files)
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.files_enabled && s.file_clipboard)
+            {
+                self.file_selected(path.into());
+            }
+        }
+    }
+
     pub(crate) fn file_picker_returned(&mut self, answer: crate::file_picker::Selection) {
         let was_open = std::mem::take(&mut self.settings.files.picking);
         if !was_open
@@ -166,6 +214,8 @@ impl ViewModel {
 pub(crate) fn issue(code: &str) -> Key {
     match code {
         "FILES_OFF" => Key::FilesOff,
+        "FILE_NOT_COPIED" => Key::FileNotCopied,
+        "FILE_COPY_FAILED" => Key::FileCopyFailed,
         "FILE_NAME" => Key::FileNameRejected,
         "FILE_SOURCE" => Key::FileSourceFailed,
         "FILE_CHANGED" => Key::FileChanged,

@@ -961,6 +961,8 @@ pub fn agent_frame_name(frame: &ipc::agent_frame::Msg) -> &'static str {
         Msg::LocalActivity(_) => "LocalActivity",
         Msg::KeyboardCommand(_) => "KeyboardCommand",
         Msg::KeyboardReading(_) => "KeyboardReading",
+        Msg::FileClipboard(_) => "FileClipboard",
+        Msg::FileClipboardResult(_) => "FileClipboardResult",
         Msg::SetEffects(_) => "SetEffects",
         Msg::SetHotkeys(_) => "SetHotkeys",
         Msg::PortalClipboardPolicy(_) => "PortalClipboardPolicy",
