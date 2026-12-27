@@ -339,6 +339,16 @@ fn main() -> std::process::ExitCode {
             }
         } else {
             states.push((format!("{prefix}-main-{tag}"), mockup(theme, None, lang)));
+            let mut workday = mockup(theme, Some(Modal::Diag), lang);
+            workday.status.as_mut().unwrap().workday = Some(ipc::WorkdayReport {
+                revision: 3,
+                running: true,
+                minutes: 265,
+                crossings: 143,
+                unwanted: 1,
+                stuck: 0,
+            });
+            states.push((format!("{prefix}-workday-{tag}"), workday));
             for incoming in [true, false] {
                 use view_model::web_links::Edit;
                 let mut links = mockup(theme, Some(Modal::Clip), lang);
@@ -2183,6 +2193,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::AppEdges as i32,
             ipc::GuiFeature::EditingShortcuts as i32,
             ipc::GuiFeature::LinkReview as i32,
+            ipc::GuiFeature::Workday as i32,
         ],
         file_clipboard: true,
         keyboard: Some(ipc::KeyboardPreference {

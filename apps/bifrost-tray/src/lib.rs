@@ -224,6 +224,11 @@ async fn worker(
                             Some(Action::Stop) => Some(Msg::Shutdown(wire::Shutdown {})),
                             Some(Action::QuitDesktop)=>state.borrow().status.as_ref()
                                 .filter(|s|Workspace(s).desktop_controls()).map(|_|Msg::QuitDesktop(wire::QuitDesktop{})),
+                            Some(Action::MarkCrossing(revision)) => state.borrow().status.as_ref()
+                                .filter(|s| Workspace(s).can_mark_crossing() == Some(revision))
+                                .map(|_| Msg::EditWorkday(wire::EditWorkday {
+                                    revision, action: wire::WorkdayAction::Unwanted as i32,
+                                })),
                             Some(Action::PauseEdges(minutes))=>state.borrow().status.as_ref()
                                 .filter(|s|Workspace(s).desktop_controls() && (s.edge_pause_minutes>0)==(minutes==0))
                                 .map(|_|Msg::PauseEdges(wire::PauseEdges{minutes})),

@@ -20,6 +20,7 @@ pub(crate) enum Action {
     FindCursor,
     GameGuardToggle,
     PauseEdges(u32),
+    MarkCrossing(u64),
     QuitDesktop,
     Stop,
     Exit,
@@ -112,6 +113,9 @@ pub(crate) fn items(
                 action: None,
             });
         }
+        if let Some(revision) = workspace.can_mark_crossing() {
+            items.push(item(Key::WorkdayMark, Some(Action::MarkCrossing(revision))));
+        }
         if workspace.desktop_controls() {
             if s.edge_pause_minutes == 0 {
                 items.extend(Workspace::PAUSE_CHOICES.map(|minutes| Item {
@@ -171,6 +175,31 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn only_a_running_check_with_an_unmarked_crossing_offers_a_tray_action() {
+        use protocol::ipc::{GuiFeature, WorkdayReport};
+        let mut s = status();
+        s.features.push(GuiFeature::Workday as i32);
+        let offered = |s: &Status| {
+            items(Some(s), None, Lang::Ru)
+                .into_iter()
+                .any(|i| i.action == Some(Action::MarkCrossing(7)))
+        };
+        assert!(!offered(&s));
+        s.workday = Some(WorkdayReport {
+            revision: 7,
+            running: true,
+            crossings: 1,
+            ..Default::default()
+        });
+        assert!(offered(&s));
+        s.workday.as_mut().unwrap().unwanted = 1;
+        assert!(!offered(&s));
+        s.workday.as_mut().unwrap().crossings = 2;
+        s.workday.as_mut().unwrap().running = false;
+        assert!(!offered(&s));
     }
 
     #[test]

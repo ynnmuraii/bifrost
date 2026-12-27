@@ -387,6 +387,8 @@ Reading and coordination run independently of the single TLS writer. Lease/contr
 
 The receiving core admits at most 64 native input batches and keeps at most 64 more in a local FIFO, advancing on exact local completions matched by lease and sequence. It no longer evicts an outstanding offer and mistakes a successful burst for a partial injection. Lease/deadline controls remain independent of this input backlog; input does not wait for network `InjectAck` credit.
 
+**Diagnostics → Workday** starts an optional local check. It counts completed edge crossings from this computer, not refused attempts, shortcuts or returns. If a crossing was accidental, mark it in the tray or in Diagnostics. Mark a stuck key there too. You can undo marks before finishing. Closing the window keeps the check running. Clearing the results or stopping the service discards them. Counts are not shared or written to disk. Zero marks means no issues were reported, not proof that none occurred.
+
 Bounded diagnostics report p50/p95/p99, durations and counters for capture-receipt age, queue waiting, TLS writes, inbound dispatch, local injection and send-to-`InjectAck` round trips—never input coordinates, keys or content. The source's monotonic capture-receipt timestamp is not a hardware HID timestamp; no clocks are synchronized across computers. The RTT shown in the UI remains Ping RTT, not input latency.
 
 Input still shares one reliable TLS/TCP stream: packet loss can cause retransmission and head-of-line stalls. The controlled [two-core Docker benchmark](apps/bifrost/tests/bench_b/README.md) checks delivery, ordering and release safety; its variable loss tails are **not a claim of reduced Wi-Fi p99**.

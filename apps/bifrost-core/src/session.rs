@@ -57,6 +57,7 @@ mod shortcuts;
 mod test_support;
 mod transition_retry;
 pub(crate) mod update;
+mod workday;
 mod workspace;
 
 /// Attribution belongs to the operation, never to mutable "last requester" state.
@@ -715,6 +716,7 @@ pub struct Session {
     /// Session-only transferred texts; never persisted with configuration or diagnostics.
     clipboard_history: crate::clipboard_history::History,
     reviews: link_review::Reviews,
+    workday: workday::Check,
     clipboard_follow: clipboard_follow::State,
     /// The GUI's endpoint and the fan-out of pushed events.
     gui: crate::gui::Server,
@@ -922,6 +924,7 @@ impl Session {
             clipboard_links: BTreeMap::new(),
             clipboard_history: crate::clipboard_history::History::default(),
             reviews: link_review::Reviews::default(),
+            workday: workday::Check::default(),
             clipboard_follow: clipboard_follow::State::default(),
             gui: gui_server,
             gui_requests,
@@ -1710,6 +1713,13 @@ impl Session {
             self.keyboard.entry(&input);
         }
         let phase = self.router.focus();
+        let edge = matches!(
+            &input,
+            fr::Input::Local(fr::LocalInput::SwitchRequest {
+                trigger: fr::SwitchTrigger::Edge,
+                ..
+            })
+        );
         match &input {
             fr::Input::Local(fr::LocalInput::Emergency | fr::LocalInput::SuspendOrLock) => {
                 self.pending_target = None;
@@ -1719,6 +1729,9 @@ impl Session {
             _ => {}
         }
         let outputs = self.router.handle(now, input);
+        if phase != self.router.focus() {
+            self.workday.transition(edge, self.router.lease());
+        }
         let source = self.remote_input_lease();
         if previous_source != source {
             self.shortcuts.enter(source.map(|(node, _)| node));

@@ -1524,6 +1524,36 @@ fn activity_ownership_has_no_implicit_authority_from_an_old_gui_or_agent() {
 }
 
 #[test]
+fn local_workday_counts_require_a_new_core_and_do_not_reuse_clipboard_commands() {
+    use prost::Message;
+    let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
+    assert!(old.workday.is_none());
+    assert!(!old.features.contains(&(ipc::GuiFeature::Workday as i32)));
+    let command = ipc::GuiFrame {
+        msg: Some(ipc::gui_frame::Msg::EditWorkday(ipc::EditWorkday {
+            revision: 3,
+            action: ipc::WorkdayAction::Unwanted as i32,
+        })),
+        ..Default::default()
+    };
+    assert_eq!(&command.encode_to_vec()[..2], &[0xb2, 6]);
+    round_trip(Channel::Ipc, command);
+    let report = ipc::Status {
+        workday: Some(ipc::WorkdayReport {
+            revision: 4,
+            running: true,
+            minutes: 45,
+            crossings: 10,
+            unwanted: 1,
+            stuck: 0,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(&report.encode_to_vec()[..2], &[0xfa, 3]);
+    round_trip(Channel::Ipc, report);
+}
+
+#[test]
 fn desktop_control_ipc_keeps_legacy_shutdown_separate_and_pause_off_by_default() {
     use ipc::gui_frame::Msg;
     use prost::Message;

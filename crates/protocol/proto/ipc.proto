@@ -413,6 +413,7 @@ message GuiFrame {
     SetEditingShortcuts set_editing_shortcuts = 99;
     SendClipboardHistoryItem send_link = 100; // same ordinary text delivery and native ACK, not a launch receipt
     LinkReview resolve_link = 101; // consume the matching local prompt, never launch anything in core
+    EditWorkday edit_workday = 102; // local, opt-in counts only
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -469,6 +470,7 @@ enum GuiFeature {
   GUI_FEATURE_APP_EDGES = 15;
   GUI_FEATURE_EDITING_SHORTCUTS = 16;
   GUI_FEATURE_LINK_REVIEW = 17;
+  GUI_FEATURE_WORKDAY = 18;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -550,6 +552,28 @@ message FileTransfer {
   uint64 processed = 6;
   FilePhase phase = 7;
   string error_code = 8;
+}
+
+// Manual edits are conditional on the displayed revision. Crossing counts
+// do not identify a computer, display, application or individual input.
+enum WorkdayAction {
+  WORKDAY_ACTION_UNSPECIFIED = 0;
+  WORKDAY_ACTION_START = 1;
+  WORKDAY_ACTION_FINISH = 2;
+  WORKDAY_ACTION_CLEAR = 3;
+  WORKDAY_ACTION_UNWANTED = 4;
+  WORKDAY_ACTION_UNDO_UNWANTED = 5;
+  WORKDAY_ACTION_STUCK = 6;
+  WORKDAY_ACTION_UNDO_STUCK = 7;
+}
+message EditWorkday { uint64 revision = 1; WorkdayAction action = 2; }
+message WorkdayReport {
+  uint64 revision = 1;
+  bool running = 2;
+  uint32 minutes = 3;
+  uint32 crossings = 4;
+  uint32 unwanted = 5;
+  uint32 stuck = 6;
 }
 
 message PauseEdges { uint32 minutes = 1; } // 5, 15, 30; 0 resumes. No config edits.
@@ -685,6 +709,7 @@ message Status {
   bool file_clipboard = 60;
   repeated AppEdge app_edges = 61; // 0..16; no rule on older cores
   LinkReview link_review = 62; // a local, expiring receipt. No URI in status.
+  WorkdayReport workday = 63; // absent before Start and after Clear
 }
 message PendingUnpairNotice {
   string node_id = 1;

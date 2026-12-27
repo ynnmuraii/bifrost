@@ -108,6 +108,11 @@ pub(super) fn body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &m
             }
         });
     }
+    if vm.connection.is_connected() && vm.gui_has(protocol::ipc::GuiFeature::Workday) {
+        row(ui, pal, text(lang, Key::WorkdayTitle), false, |ui| {
+            workday(ui, pal, vm, actions);
+        });
+    }
     row(ui, pal, text(lang, Key::Details), false, |ui| {
         ui.collapsing(text(lang, Key::ScanDetails), |ui| {
             details(ui, pal, vm, latest)
@@ -137,6 +142,115 @@ pub(super) fn body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &m
             ),
         );
     });
+}
+
+fn workday(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
+    use protocol::ipc::{EditWorkday, WorkdayAction as Edit};
+    let Some(ws) = vm.workspace() else { return };
+    let lang = vm.look.language;
+    let enabled = !vm.silent && !vm.inflight.iter().any(|r| r.request == Request::Workday);
+    let edit = |action: Edit| {
+        Action::Workday(EditWorkday {
+            revision: ws.0.workday.as_ref().map_or(0, |report| report.revision),
+            action: action as i32,
+        })
+    };
+    let Some(run) = &ws.0.workday else {
+        widgets::hint(ui, pal, text(lang, Key::WorkdayHelp));
+        act(
+            ui,
+            pal,
+            text(lang, Key::WorkdayBegin),
+            Kind::Plain,
+            enabled,
+            actions,
+            || edit(Edit::Start),
+        );
+        return;
+    };
+    let state = if run.running {
+        Key::WorkdayLive
+    } else {
+        Key::WorkdayFinished
+    };
+    widgets::wrapped(
+        ui,
+        &fill(lang, state, &[&run.minutes]),
+        15.,
+        fam::sans_semibold(),
+        pal.ink,
+    );
+    widgets::wrapped(
+        ui,
+        &fill(lang, Key::WorkdayTotal, &[&run.crossings]),
+        14.,
+        fam::sans(),
+        pal.ink,
+    );
+    for (count, label, mark, undo, undo_label, key, can_mark) in [
+        (
+            run.unwanted,
+            Key::WorkdayUnwanted,
+            Edit::Unwanted,
+            Edit::UndoUnwanted,
+            Key::WorkdayUndoCrossing,
+            Key::WorkdayMark,
+            ws.can_mark_crossing().is_some(),
+        ),
+        (
+            run.stuck,
+            Key::WorkdayStuck,
+            Edit::Stuck,
+            Edit::UndoStuck,
+            Key::WorkdayUndoStuck,
+            Key::WorkdayMarkStuck,
+            run.stuck < u32::MAX,
+        ),
+    ] {
+        widgets::duo(ui, |ui| {
+            let ink = if count == 0 { pal.ink } else { pal.accent_ink };
+            widgets::text(
+                ui,
+                &fill(lang, label, &[&count]),
+                14.,
+                fam::sans_medium(),
+                ink,
+            );
+            if !run.running {
+                return;
+            }
+            if widgets::notice_button(ui, pal, text(lang, key), Kind::Plain, enabled && can_mark)
+                .clicked()
+            {
+                actions.push(edit(mark));
+            }
+            if count > 0 {
+                let undo_button =
+                    widgets::small_button(ui, pal, text(lang, Key::WorkdayUndo), enabled);
+                ui.ctx().accesskit_node_builder(undo_button.id, |node| {
+                    node.set_label(text(lang, undo_label))
+                });
+                if undo_button.clicked() {
+                    actions.push(edit(undo));
+                }
+            }
+        });
+    }
+    let (label, action) = if run.running {
+        widgets::hint(ui, pal, text(lang, Key::WorkdayNote));
+        (Key::WorkdayFinish, Edit::Finish)
+    } else {
+        (Key::WorkdayClear, Edit::Clear)
+    };
+    act(
+        ui,
+        pal,
+        text(lang, label),
+        Kind::Plain,
+        enabled,
+        actions,
+        || edit(action),
+    );
 }
 
 fn offer(

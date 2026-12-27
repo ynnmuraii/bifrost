@@ -412,6 +412,73 @@ fn shared_layout(a: &mut Window, b: &mut Window) -> protocol::ipc::TopologyDoc {
 }
 
 #[test]
+fn workday_follows_the_service_counts_committed_edge_departures_and_keeps_marks_local() {
+    use gui_frame::Msg;
+    use protocol::ipc::{EditWorkday, GuiFeature, WorkdayAction as Edit};
+    let _guard = common::serial();
+    let h = Harness::start_fault_controls(false, false);
+    h.wait_linked();
+    let mut a = Window::open(&gui_endpoint_of(&h.a.root));
+    let mut b = Window::open(&gui_endpoint_of(&h.b.root));
+    let update = |ui: &mut Window, revision, action: Edit| {
+        let response = ui.request(Msg::EditWorkday(EditWorkday {
+            revision,
+            action: action as i32,
+        }));
+        let Msg::OpResult(result) = response else {
+            panic!("workday result missing")
+        };
+        result.ok
+    };
+    let start = a.status();
+    assert!(start.features.contains(&(GuiFeature::Workday as i32)) && start.workday.is_none());
+    for ui in [&mut a, &mut b] {
+        assert!(update(ui, 0, Edit::Start));
+    }
+    h.cycle();
+    let first = a.status().workday.unwrap();
+    assert_eq!(first.crossings, 0, "manual switch is not an edge");
+    assert!(!update(&mut a, first.revision, Edit::Unwanted));
+    drop(a);
+    h.a.wait_dry_capture("Observe");
+    h.a.seed_dry_pointer(1600., 540.);
+    h.a.hold_dry_pointer(1960., 540.);
+    h.b.wait_for("remote crossing", DEADLINE, |s| s.focus == "Remote")
+        .unwrap();
+    h.a.hold_dry_pointer(1300., 540.);
+    h.a.wait_for("local again", DEADLINE, |s| s.is_idle())
+        .unwrap();
+    let mut a = Window::open(&gui_endpoint_of(&h.a.root));
+    assert_eq!(a.status().workday.unwrap().crossings, 1);
+    assert!(update(&mut a, first.revision, Edit::Unwanted));
+    assert!(!update(&mut a, first.revision, Edit::Stuck));
+    let mark = a.status().workday.unwrap();
+    assert_eq!((mark.crossings, mark.unwanted, mark.stuck), (1, 1, 0));
+    assert!(!update(&mut a, mark.revision, Edit::Unwanted));
+    for op in [
+        Edit::UndoUnwanted,
+        Edit::Stuck,
+        Edit::UndoStuck,
+        Edit::Finish,
+    ] {
+        let current = a.status().workday.unwrap();
+        assert!(update(&mut a, current.revision, op));
+    }
+    let done = a.status().workday.unwrap();
+    assert_eq!((done.crossings, done.unwanted, done.stuck), (1, 0, 0));
+    assert!(!done.running);
+    assert!(!update(&mut a, done.revision, Edit::Unwanted));
+    assert!(update(&mut a, done.revision, Edit::Clear));
+    assert!(a.status().workday.is_none());
+    let receiver = b.status().workday.unwrap();
+    assert!(receiver.running);
+    assert_eq!(
+        (receiver.crossings, receiver.unwanted, receiver.stuck),
+        (0, 0, 0)
+    );
+}
+
+#[test]
 fn setup_observes_the_actual_edge_without_changing_the_route_or_counting_a_manual_return() {
     use gui_frame::Msg;
     use protocol::ipc::{FinishTransition, GetTopology, GuiFeature, TrialStage, TryTransition};

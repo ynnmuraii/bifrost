@@ -128,6 +128,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
         file_clipboard: true,
         app_edges: vec![],
         link_review: None,
+        workday: None,
         activity_available: true,
         follow_activity: false,
         discovery_enabled: true,

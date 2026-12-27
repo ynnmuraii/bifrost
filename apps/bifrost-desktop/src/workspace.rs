@@ -123,6 +123,17 @@ impl<'a> Workspace<'a> {
         })
     }
 
+    pub fn can_mark_crossing(self) -> Option<u64> {
+        let run = self.0.workday.as_ref()?;
+        (run.running
+            && run.unwanted < run.crossings
+            && self
+                .0
+                .features
+                .contains(&(protocol::ipc::GuiFeature::Workday as i32)))
+        .then_some(run.revision)
+    }
+
     pub fn desktop_controls(self) -> bool {
         self.0
             .features

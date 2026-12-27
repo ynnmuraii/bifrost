@@ -341,12 +341,14 @@ impl Session {
                 ipc::GuiFeature::AppEdges as i32,
                 ipc::GuiFeature::EditingShortcuts as i32,
                 ipc::GuiFeature::LinkReview as i32,
+                ipc::GuiFeature::Workday as i32,
             ],
             files_enabled: self.files.enabled,
             file_transfer: self.files.report(),
             file_clipboard: self.files.clipboard_supported,
             app_edges: self.edges.applications(),
             link_review: self.review_prompt(),
+            workday: self.workday.snapshot(|| self.wall_ms()),
             keyboard: Some(self.keyboard.preference()),
             keyboard_available: self.keyboard.available,
             keyboard_locks_available: self.keyboard.locks_available,
@@ -1015,6 +1017,17 @@ impl Session {
             Msg::ResetPortalGrants(_) => {
                 let response = self.reset_portals().await;
                 answer(&out, request_id, Msg::OpResult(op_result(&response))).await;
+            }
+            Msg::EditWorkday(request) => {
+                let result = if request_id != 0 && self.workday.edit(request, self.wall_ms()) {
+                    ok()
+                } else {
+                    ipc::OpResult {
+                        ok: false,
+                        error_code: "WORKDAY_CHANGED".into(),
+                    }
+                };
+                answer(&out, request_id, Msg::OpResult(result)).await;
             }
             Msg::PauseEdges(request) => {
                 let result = if request_id != 0 && self.edges.pause(request.minutes, self.now_ms())

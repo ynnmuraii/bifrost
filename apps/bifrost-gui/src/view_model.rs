@@ -273,6 +273,7 @@ pub enum Request {
     CopyFile,
     PauseEdges,
     PauseClipboard,
+    Workday,
     QuitDesktop,
     /// `ClaimOwnership`.
     Claim,
@@ -360,6 +361,7 @@ impl Request {
             Request::CopyFile => text(lang, Key::CopyReceivedFile),
             Request::PauseEdges => text(lang, Key::PauseCrossings),
             Request::PauseClipboard => text(lang, Key::PauseClipboard),
+            Request::Workday => text(lang, Key::WorkdayTitle),
             Request::QuitDesktop => text(lang, Key::QuitDesktop),
             Request::Claim => text(lang, Key::TakeControl),
             Request::ReturnInput => text(lang, Key::ReturnInput),
@@ -1195,6 +1197,7 @@ impl ViewModel {
             status.file_transfer = None;
             status.files_enabled = false;
             status.edge_pause_minutes = 0;
+            status.workday = None;
         }
         self.inflight.clear();
         self.profiles.disconnected();
@@ -2290,6 +2293,7 @@ impl ViewModel {
                     | Request::ActivityOwnership
                     | Request::PauseEdges
                     | Request::PauseClipboard
+                    | Request::Workday
                     | Request::QuitDesktop
                     | Request::SetClipboard
                     | Request::SetClipboardImages
@@ -2349,6 +2353,7 @@ impl ViewModel {
                 | Request::ActivityOwnership
                 | Request::PauseEdges
                 | Request::PauseClipboard
+                | Request::Workday
                 | Request::SetClipboardImages
                 | Request::SetPortalClipboardText
                 | Request::SetAppearance
@@ -3246,6 +3251,7 @@ pub enum Action {
     Profile(profiles::Edit),
     PauseEdges(u32),
     PauseClipboard(u32),
+    Workday(ipc::EditWorkday),
     QuitDesktop,
     EditPointer {
         peer: String,
@@ -3514,6 +3520,7 @@ impl Action {
                 Request::ActivityOwnership,
                 Msg::SetActivityOwnership(ipc::SetActivityOwnership { enabled: *enabled }),
             ),
+            Action::Workday(edit) => (Request::Workday, Msg::EditWorkday(*edit)),
             Action::PauseClipboard(minutes) => (
                 Request::PauseClipboard,
                 Msg::PauseClipboard(ipc::PauseClipboard { minutes: *minutes }),
@@ -4914,6 +4921,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::QuitDesktop(_) => "QuitDesktop",
         Msg::PauseEdges(_) => "PauseEdges",
         Msg::PauseClipboard(_) => "PauseClipboard",
+        Msg::EditWorkday(_) => "EditWorkday",
         Msg::SetClipboardImages(_) => "SetClipboardImages",
         Msg::SetPortalClipboardText(_) => "SetPortalClipboardText",
         Msg::SetClipboardPolicy(_) => "SetClipboardPolicy",
@@ -4963,6 +4971,7 @@ fn message_name(msg: &Msg) -> &'static str {
 fn code_label(lang: Lang, code: &str) -> String {
     match code {
         "GUI_QUEUE_FULL" => text(lang, Key::GuiQueueFull).to_owned(),
+        "WORKDAY_CHANGED" => text(lang, Key::WorkdayStale).into(),
         "" => text(lang, Key::NoCode).to_owned(),
         "EMERGENCY_HOTKEY" => text(lang, Key::NoEmergencyKey).to_owned(),
         "RECEIVER_TAKEOVER" => text(lang, Key::TheSessionCannotBeEndedWithPhysicalInput).to_owned(),
@@ -5057,6 +5066,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         | Request::ActivityOwnership
         | Request::PauseEdges
         | Request::PauseClipboard
+        | Request::Workday
         | Request::QuitDesktop => request.label(lang).to_owned(),
         Request::Pointer(op) => text(
             lang,

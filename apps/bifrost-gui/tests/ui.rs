@@ -2227,6 +2227,77 @@ fn diagnostics_give_actions_without_exposing_technical_details_or_stale_controls
 }
 
 #[test]
+fn workday_records_user_marks_for_the_displayed_report_only_and_hides_legacy_controls() {
+    use ui_text::{text, Key, Lang};
+    for lang in [Lang::Ru, Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        vm.local(&Action::ToggleModal(Modal::Diag));
+        let mut harness = Harness::new();
+        assert!(!shows(
+            &harness.settle(&vm, false),
+            text(lang, Key::WorkdayBegin)
+        ));
+        vm.status
+            .as_mut()
+            .unwrap()
+            .features
+            .push(ipc::GuiFeature::Workday as i32);
+        let click = |h: &mut Harness, vm: &ViewModel, key: Key| {
+            h.settle(vm, false);
+            let pos = text_position(h, vm, text(lang, key));
+            h.frame(vm, false, SIZE, click_at(pos)).output.actions
+        };
+        let command = |revision, action: ipc::WorkdayAction| {
+            Action::Workday(ipc::EditWorkday {
+                revision,
+                action: action as i32,
+            })
+        };
+        assert!(click(&mut harness, &vm, Key::WorkdayBegin)
+            .contains(&command(0, ipc::WorkdayAction::Start)));
+        vm.status.as_mut().unwrap().workday = Some(ipc::WorkdayReport {
+            revision: 14,
+            running: true,
+            ..Default::default()
+        });
+        assert!(!click(&mut harness, &vm, Key::WorkdayMark)
+            .iter()
+            .any(|a| matches!(a, Action::Workday(_))));
+        vm.status
+            .as_mut()
+            .unwrap()
+            .workday
+            .as_mut()
+            .unwrap()
+            .crossings = 2;
+        assert!(click(&mut harness, &vm, Key::WorkdayMark)
+            .contains(&command(14, ipc::WorkdayAction::Unwanted)));
+        assert!(click(&mut harness, &vm, Key::WorkdayMarkStuck)
+            .contains(&command(14, ipc::WorkdayAction::Stuck)));
+        vm.status
+            .as_mut()
+            .unwrap()
+            .workday
+            .as_mut()
+            .unwrap()
+            .running = false;
+        let frame = harness.settle(&vm, false);
+        assert!(frame.texts.iter().all(|(label, _)| {
+            label != text(lang, Key::WorkdayMarkStuck) && label != text(lang, Key::WorkdayMark)
+        }));
+        assert!(click(&mut harness, &vm, Key::WorkdayClear)
+            .contains(&command(14, ipc::WorkdayAction::Clear)));
+        vm.on_disconnected("fixture".into());
+        assert!(!shows(
+            &harness.settle(&vm, false),
+            text(lang, Key::WorkdayClear)
+        ));
+    }
+}
+
+#[test]
 fn diagnostics_offer_a_real_crossing_for_an_unlinked_pair_on_each_side() {
     use bifrost_gui::view_model::Side;
     use ui_text::{text, Key};
