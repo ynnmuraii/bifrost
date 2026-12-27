@@ -35,6 +35,8 @@ You can skip setup with **Go to map**. Arrange larger groups on the map. Select 
 
 Select a display or bridge to see its properties beside the map. The local display shows this computer’s address. Click the zoom percentage to fit the screens again; **Esc** closes the properties panel.
 
+**Keyboard:** Tab and Shift+Tab move between controls, including displays and bridges. Enter or Space opens properties; Escape goes back. With a display focused, use the arrows to move its computer (Shift for a larger step). F2 on a local display starts renaming. Use Left and Right inside a row of options. Screen readers can also adjust the crossing marks as percentages.
+
 <details>
 <summary>How pairing works</summary>
 

@@ -70,6 +70,13 @@ pub(super) fn show(
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
                 });
+                if let Some((_, pending)) = &mut st.inspector_focus {
+                    if *pending {
+                        response.request_focus();
+                        *pending = false;
+                    }
+                }
+                widgets::focus_ring(ui, pal, &response);
                 if response.hovered() || response.has_focus() {
                     ui.painter()
                         .circle_filled(button.center(), 16.0, pal.accent_soft);
@@ -107,6 +114,9 @@ pub(super) fn show(
         {
             actions.push(Action::EditName(None));
         }
+        if let Some((id, _)) = st.inspector_focus.take() {
+            ui.memory_mut(|mem| mem.request_focus(id));
+        }
         st.selected_display = None;
         st.selected_bridge = None;
         ui.ctx().request_repaint();
@@ -139,6 +149,17 @@ pub(super) fn show(
             } else if let Some(link) = bridge {
                 bridge_details(ui, pal, vm, model, link, actions);
                 widgets::hint(ui, pal, text(lang, Key::BridgeAllSegments));
+            }
+            if let Some(focus) = ui
+                .memory(|m| m.focused())
+                .and_then(|id| ui.ctx().read_response(id))
+            {
+                if focus.gained_focus()
+                    && !focus.interact_rect.contains_rect(focus.rect)
+                    && focus.layer_id == ui.layer_id()
+                {
+                    focus.scroll_to_me(None);
+                }
             }
             ui.add_space(12.0);
         });

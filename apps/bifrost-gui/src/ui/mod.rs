@@ -137,6 +137,8 @@ pub struct UiState {
     pub selected_display: Option<(String, String)>,
     /// Selected bridge properties; all fragments share this parent identity.
     pub selected_bridge: Option<String>,
+    // Invoking control and whether focus has yet to enter the properties panel.
+    inspector_focus: Option<(egui::Id, bool)>,
     paddle_reveals: std::collections::HashMap<String, f32>,
     paddle_hover: Option<String>,
     hover: Option<(usize, usize)>,
@@ -165,6 +167,7 @@ impl UiState {
             display_resize: None,
             selected_display: None,
             selected_bridge: None,
+            inspector_focus: None,
             paddle_reveals: std::collections::HashMap::new(),
             paddle_hover: None,
             hover: None,
@@ -421,7 +424,7 @@ fn topbar(
         // The theme toggle: a 40 px circle.
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let hover = response.hovered();
+        let hover = response.hovered() || response.has_focus();
         let label = if pal.theme == Theme::Dark {
             text(lang, Key::LightTheme)
         } else {

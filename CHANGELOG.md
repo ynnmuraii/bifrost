@@ -23,6 +23,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Diagnostics explains common input and clipboard problems and offers fixes. Run a read-only check in the window, even while the service is stopped.
 - One refused crossing no longer hides all manual destinations. The reason clears when that edge can be tried again.
 - First launch guides you through discovery, code comparison, placement and a real round trip. You can skip the guide or repeat a crossing check from the map.
+- Navigate bridges and display properties by keyboard, preview placement before saving and adjust edge marks with a screen reader.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -44,6 +45,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - «Диагностика» объясняет, что мешает управлению или обмену через буфер, и предлагает действия. Проверить компьютер можно прямо в окне, даже если служба не запускается.
 - После отказа в переходе можно по-прежнему выбрать компьютер вручную. Сообщение о блокировке исчезает, когда переход снова доступен.
 - При первом запуске Bifrost помогает найти второй компьютер, сверить код, расположить экраны и проверить переход туда и обратно. Настройку можно пропустить, а проверку повторить с карты.
+- Клавиатурой можно выбирать мосты и свойства экранов. Расположение видно до сохранения, а метки перехода можно двигать через экранный диктор.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

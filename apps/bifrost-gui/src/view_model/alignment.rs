@@ -29,7 +29,7 @@ pub struct Side {
     pub mark: f64,
     pub logical: f64,
     pub extent: f64,
-    limits: (f64, f64),
+    pub(crate) limits: (f64, f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

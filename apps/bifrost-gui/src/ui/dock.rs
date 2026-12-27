@@ -123,6 +123,7 @@ fn draw_content(
             text(lang, Key::Pairing),
         )
     });
+    widgets::focus_ring(ui, pal, &response);
     let label = painter.layout_no_wrap(
         text(lang, Key::Pairing).to_owned(),
         font(12.0, fam::sans_medium()),
@@ -684,7 +685,7 @@ pub(super) fn dial(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &m
     if vm.active_guide().is_none() {
         cell_head(ui, pal, "C", text(lang, Key::ConnectByAddress2));
     }
-    widgets::text(
+    let label = widgets::text(
         ui,
         text(lang, Key::TheAddressFromTheOtherComputerSScreen),
         12.0,
@@ -726,7 +727,12 @@ pub(super) fn dial(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &m
                 })
                 .inner
             })
-            .inner;
+            .inner
+            .labelled_by(label.id);
+        widgets::focus_ring(ui, pal, &response);
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             submit = true;
         }

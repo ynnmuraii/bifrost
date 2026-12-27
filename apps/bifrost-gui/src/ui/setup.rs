@@ -33,11 +33,10 @@ pub(super) fn show(
         Page::Place => 3,
         _ => 4,
     };
-    let side = match guide.page {
+    let mut side = match guide.page {
         Page::Placed(side) | Page::Check { side, .. } | Page::Done(side) => side,
         _ => Side::Right,
     };
-    diagram(ui, sketch.shrink(24.0), pal, vm, guide, side, step);
     let inset = body.shrink2(Vec2::new(22.0, 18.0));
     let mut panel = ui.new_child(
         egui::UiBuilder::new()
@@ -45,6 +44,10 @@ pub(super) fn show(
             .max_rect(inset),
     );
     panel.set_clip_rect(inset.intersect(ui.clip_rect()));
+    panel.ctx().accesskit_node_builder(panel.id(), |node| {
+        node.set_role(egui::accesskit::Role::Group);
+        node.set_label(fill(lang, Key::GuideStep, &[&step]));
+    });
     let mut footer = panel.new_child(egui::UiBuilder::new().id_salt("guide-footer").max_rect(
         Rect::from_min_max(inset.left_bottom() - Vec2::new(0.0, 46.0), inset.max),
     ));
@@ -83,7 +86,7 @@ pub(super) fn show(
         .show(&mut panel, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10., 12.);
             let title = |ui: &mut Ui, key| {
-                widgets::wrapped(ui, text(lang, key), 26., fam::sans_semibold(), pal.ink);
+                guide_title(ui, pal, text(lang, key));
             };
             if matches!(guide.page, Page::Find | Page::Manual) {
                 if vm.pairing.prompt.is_some() {
@@ -147,7 +150,14 @@ pub(super) fn show(
                     title(ui, Key::GuideFind);
                     widgets::wrapped(
                         ui,
-                        text(lang, Key::GuideFindHint),
+                        text(
+                            lang,
+                            if vm.discovered_peers().next().is_some() {
+                                Key::GuideFindHint
+                            } else {
+                                Key::FirstRunHint
+                            },
+                        ),
                         15.,
                         fam::sans(),
                         pal.ink2,
@@ -155,7 +165,7 @@ pub(super) fn show(
                     nearby(ui, pal, vm, actions);
                 }
             } else {
-                paired(ui, pal, vm, guide, now, actions);
+                paired(ui, pal, vm, guide, now, actions, &mut side);
             }
             if let Some(reason) = vm.outcome.as_ref().filter(|o| !o.is_success()) {
                 widgets::wrapped(ui, &reason.text, 14., fam::sans_medium(), pal.accent_ink);
@@ -173,6 +183,17 @@ pub(super) fn show(
                 }
             }
         });
+    diagram(ui, sketch.shrink(24.0), pal, vm, guide, side, step);
+}
+
+fn guide_title(ui: &mut Ui, pal: &Palette, label: &str) {
+    let title = widgets::wrapped(ui, label, 26., fam::sans_semibold(), pal.ink);
+    ui.ctx().accesskit_node_builder(title.id, |node| {
+        node.set_role(egui::accesskit::Role::Heading);
+        node.set_label(label);
+        node.set_level(1);
+        node.set_live(egui::accesskit::Live::Polite);
+    });
 }
 
 fn nearby(ui: &mut Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
@@ -224,7 +245,7 @@ fn nearby(ui: &mut Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>)
                     );
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
-                        let label = ui.add(
+                        ui.add(
                             egui::Label::new(
                                 egui::RichText::new(name)
                                     .font(font(18., fam::sans_semibold()))
@@ -232,7 +253,9 @@ fn nearby(ui: &mut Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>)
                             )
                             .truncate(),
                         );
-                        connect.labelled_by(label.id);
+                        ui.ctx().accesskit_node_builder(connect.id, |node| {
+                            node.set_label(fill(lang, Key::ChooseDiscovered, &[&name]))
+                        });
                         if !peer.system_name.is_empty() {
                             ui.add(
                                 egui::Label::new(
@@ -283,13 +306,14 @@ fn paired(
     guide: &Guide,
     now: Instant,
     actions: &mut Vec<Action>,
+    preview: &mut Side,
 ) {
     let lang = vm.look.language;
     let ws = vm
         .workspace()
         .expect("only a connected guide reaches this view");
     let title = |ui: &mut Ui, s: &str| {
-        widgets::wrapped(ui, s, 26., fam::sans_semibold(), pal.ink);
+        guide_title(ui, pal, s);
     };
     let explain = |ui: &mut Ui, key| {
         widgets::wrapped(ui, text(lang, key), 15., fam::sans(), pal.ink2);
@@ -346,7 +370,7 @@ fn paired(
                 explain(ui, Key::GuideSideHelp);
                 ui.horizontal_wrapped(|ui| {
                     for side in Side::ALL {
-                        act(
+                        let choice = act(
                             ui,
                             pal,
                             side.label(lang),
@@ -358,6 +382,9 @@ fn paired(
                                 side,
                             },
                         );
+                        if choice.hovered() || choice.has_focus() {
+                            *preview = side;
+                        }
                     }
                 });
             } else {

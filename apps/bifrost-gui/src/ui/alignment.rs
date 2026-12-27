@@ -249,6 +249,43 @@ fn draw_pair(
             },
         );
         response.widget_info(|| egui::WidgetInfo::slider(editing, side.mark * 100.0, &side.name));
+        if editing {
+            use egui::accesskit::{Action as Access, ActionData, Orientation};
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_orientation(if upright {
+                    Orientation::Vertical
+                } else {
+                    Orientation::Horizontal
+                });
+                node.set_min_numeric_value(side.limits.0 * 100.);
+                node.set_max_numeric_value(side.limits.1 * 100.);
+                node.set_numeric_value_step(0.5);
+                node.remove_action(Access::Click);
+                node.add_action(Access::SetValue);
+                if side.mark < side.limits.1 {
+                    node.add_action(Access::Increment);
+                }
+                if side.mark > side.limits.0 {
+                    node.add_action(Access::Decrement);
+                }
+            });
+            let change = ui.input(|input| {
+                for request in input.accesskit_action_requests(response.id, Access::SetValue) {
+                    if let Some(ActionData::NumericValue(value)) = request.data {
+                        if value.is_finite() {
+                            return Some(value / 100.);
+                        }
+                    }
+                }
+                let delta = input.num_accesskit_action_requests(response.id, Access::Increment)
+                    as f64
+                    - input.num_accesskit_action_requests(response.id, Access::Decrement) as f64;
+                (delta != 0.).then_some(side.mark + delta * 0.005)
+            });
+            if let Some(mark) = change {
+                actions.push(Action::Align(Edit::Mark(index, mark)));
+            }
+        }
         let on_edge = |frac: f64| {
             if upright {
                 Pos2::new(

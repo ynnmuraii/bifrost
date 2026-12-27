@@ -238,6 +238,18 @@ pub fn button(ui: &mut Ui, pal: &Palette, label: &str, kind: Kind, enabled: bool
     button_sized(ui, pal, label, kind, enabled, BTN)
 }
 
+/// A visible focus ring for custom controls that paint outside egui's button widget.
+pub(super) fn focus_ring(ui: &Ui, pal: &Palette, response: &Response) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.),
+            5.,
+            Stroke::new(2., pal.accent),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 /// The small pill: 22 px high, 9 px padding, 12 px text.
 pub fn small_button(ui: &mut Ui, pal: &Palette, label: &str, enabled: bool) -> Response {
     button_sized(ui, pal, label, Kind::Plain, enabled, SMALL)
@@ -474,6 +486,30 @@ pub fn seg(ui: &mut Ui, pal: &Palette, items: &[&str], on: usize) -> Option<usiz
         }
         if response.clicked() {
             clicked = Some(i);
+        }
+        if response.has_focus() && items.len() > 1 {
+            ui.memory_mut(|mem| {
+                mem.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            let next = ui.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                    Some((i + 1) % items.len())
+                } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                    Some((i + items.len() - 1) % items.len())
+                } else {
+                    None
+                }
+            });
+            if let Some(next) = next {
+                clicked = Some(next);
+                ui.memory_mut(|mem| mem.request_focus(id.with(next)));
+            }
         }
         let painter = ui.painter();
         let ink = if i == nearest {

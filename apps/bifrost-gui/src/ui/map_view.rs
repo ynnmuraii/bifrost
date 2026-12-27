@@ -278,8 +278,16 @@ pub fn draw(
                     text(lang, Key::RenameComputer),
                 )
             });
+            widgets::focus_ring(ui, pal, &name);
+            let rename = ui.input(|i| i.key_pressed(egui::Key::F2))
+                && ui.memory(|mem| {
+                    mem.has_focus(name.id)
+                        || (0..node.mons.len())
+                            .any(|m| mem.has_focus(egui::Id::new(("mon", &node.node_id, m))))
+                });
             if name.double_clicked()
-                || (name.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                || (name.clicked() && !name.clicked_by(egui::PointerButton::Primary))
+                || rename
             {
                 if let Some(mon) = node.mons.first() {
                     st.selected_bridge = None;
@@ -291,6 +299,7 @@ pub fn draw(
         node_ui(
             ui,
             &painter,
+            lang,
             pal,
             st,
             node,
@@ -468,15 +477,20 @@ fn zoom_controls(
             .layout(Layout::left_to_right(Align::Center)),
     );
     let enabled = vm.modal.is_none() && !vm.appearance_open && st.drag.is_none();
-    if widgets::button(
+    let zoom = |controls: &mut egui::Ui, symbol: &str, key, active| {
+        let response = widgets::button(controls, pal, symbol, Kind::Ghost, active);
+        let label = text(vm.look.language, key);
+        controls
+            .ctx()
+            .accesskit_node_builder(response.id, |node| node.set_label(label));
+        response.on_hover_text(label).clicked()
+    };
+    if zoom(
         &mut controls,
-        pal,
         "−",
-        Kind::Ghost,
+        Key::ZoomOutMap,
         enabled && current > ZOOM_MIN,
-    )
-    .clicked()
-    {
+    ) {
         wanted = zoom_from_display(display - 5.0);
     }
     let fit = text(vm.look.language, Key::FitMonitors);
@@ -489,6 +503,7 @@ fn zoom_controls(
         .sense(Sense::click()),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, fit));
+    widgets::focus_ring(&controls, pal, &response);
     if response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(fit)
@@ -502,15 +517,12 @@ fn zoom_controls(
             ..vm.look.clone()
         }));
     }
-    if widgets::button(
+    if zoom(
         &mut controls,
-        pal,
         "+",
-        Kind::Ghost,
+        Key::ZoomInMap,
         enabled && current < ZOOM_MAX,
-    )
-    .clicked()
-    {
+    ) {
         wanted = zoom_from_display(display + 5.0);
     }
     if enabled {
@@ -978,8 +990,8 @@ fn bridge_interaction(
         .filter(|p| clip.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()));
     let mut blocked = false;
     for (index, link) in model.links.iter().enumerate() {
+        let (a, b) = link_ends(model, link, shown, xf);
         let hit = pointer.is_some_and(|p| {
-            let (a, b) = link_ends(model, link, shown, xf);
             segment_distance(p, [a, b]) <= 5.0
                 || [true, false].into_iter().any(|from| {
                     segment_distance(p, paddle_ends(model, link, from, shown, xf)) <= 5.0
@@ -1000,30 +1012,60 @@ fn bridge_interaction(
             })
         });
         let capture = hit && (secondary || link.disabled || !endpoint);
-        let hit_rect = if capture {
-            Rect::from_center_size(pointer.expect("hit has pointer"), Vec2::splat(10.0))
-                .intersect(clip)
+        // The visible bridge has a real keyboard/AT target even without a pointer.
+        // Never let its bounding box intercept dragging a monitor or a paddle.
+        let bounds = Rect::from_two_pos(a, b).expand(7.).intersect(clip);
+        if !capture && !bounds.is_positive() {
+            continue;
+        }
+        let (hit_rect, sense) = if capture {
+            (
+                Rect::from_center_size(pointer.expect("hit has pointer"), Vec2::splat(10.))
+                    .intersect(clip),
+                Sense::click(),
+            )
         } else {
-            Rect::NOTHING
+            (bounds, Sense::focusable_noninteractive())
         };
-        let response = ui.interact(
-            hit_rect,
-            egui::Id::new(("bridge-menu", &link.id, index)),
-            Sense::click(),
-        );
+        let id = egui::Id::new(("bridge-menu", &link.id, index));
+        let response = ui.interact(hit_rect, id, sense);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                ui_text::fill(
+                    vm.look.language,
+                    Key::BridgeFromTo,
+                    &[&model.nodes[link.a].name, &model.nodes[link.b].name],
+                ),
+            )
+        });
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.add_action(egui::accesskit::Action::Click);
+            node.set_description(bridge_description(model, link, vm.look.language));
+        });
+        let activate = !capture
+            && ((response.has_focus()
+                && ui.input(|i| {
+                    i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                }))
+                || ui
+                    .input(|i| i.has_accesskit_action_request(id, egui::accesskit::Action::Click)));
         if capture {
             response
                 .clone()
                 .on_hover_text(bridge_description(model, link, vm.look.language));
         }
-        if response.clicked() || response.secondary_clicked() {
+        if activate || response.clicked() || response.secondary_clicked() {
+            st.inspector_focus = (!response.secondary_clicked()
+                && !response.clicked_by(egui::PointerButton::Primary))
+            .then_some((response.id, true));
             st.selected_bridge = Some(link.bridge_id.clone());
             st.selected_display = None;
         }
         let popup = egui::Popup::context_menu(&response);
         let size = popup.get_expected_size().unwrap_or(Vec2::new(260.0, 220.0));
         let bounds = popup_bounds(clip);
-        let (a, b) = link_ends(model, link, shown, xf);
         let anchor = popup.get_anchor_rect().map_or(a.lerp(b, 0.5), |r| r.min);
         let position = Pos2::new(
             anchor
@@ -1076,8 +1118,14 @@ fn paint_bridge_endpoints(
     shown: &[Pos2],
     xf: Xf,
 ) {
-    for link in &model.links {
-        let selected = st.selected_bridge.as_deref() == Some(link.bridge_id.as_str());
+    let focus = painter.ctx().memory(|m| m.focused());
+    for (index, link) in model.links.iter().enumerate() {
+        let focused = focus.is_some_and(|id| id == egui::Id::new(("bridge-menu", &link.id, index)));
+        if focused {
+            let (a, b) = link_ends(model, link, shown, xf);
+            painter.circle_stroke(a.lerp(b, 0.5), 9., Stroke::new(2., pal.accent));
+        }
+        let selected = focused || st.selected_bridge.as_deref() == Some(link.bridge_id.as_str());
         if !link.disabled && !selected {
             continue;
         }
@@ -1442,8 +1490,8 @@ fn phantom_ui(
             Sense::hover()
         },
     );
-    let hovered = enabled && response.hovered();
-    if hovered {
+    let hovered = enabled && (response.hovered() || response.has_focus());
+    if response.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     painter.rect_filled(rect, 8.0, pal.bg2);
@@ -1479,6 +1527,14 @@ fn phantom_ui(
     } else {
         &peer.system_name
     };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            enabled,
+            format!("{name} · {system} · {}", text(lang, Key::PhantomNotPaired)),
+        )
+    });
+    widgets::focus_ring(ui, pal, &response);
     let rows = [
         (name.to_owned(), 13.0, pal.ink2),
         (format!("{} · {system}", peer.address), 11.0, pal.ink2),
@@ -1561,6 +1617,7 @@ fn monitor_hit_rect(monitor: Rect, map: Rect) -> Option<Rect> {
 fn node_ui(
     ui: &mut egui::Ui,
     painter: &egui::Painter,
+    lang: ui_text::Lang,
     pal: &Palette,
     st: &mut UiState,
     node: &MapNode,
@@ -1608,15 +1665,21 @@ fn node_ui(
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
                 enabled,
-                format!("{} · {}", node.name, mon.num),
+                ui_text::fill(
+                    lang,
+                    Key::MapScreenLabel,
+                    &[&node.name, &mon.num, &node.focus],
+                ),
             )
         });
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(text(lang, Key::MapScreenHelp))
+        });
         response.clone().on_hover_text(&node.name);
-        if enabled
-            && (response.clicked()
-                || response.secondary_clicked()
-                || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-        {
+        if enabled && (response.clicked() || response.secondary_clicked()) {
+            st.inspector_focus = (!response.secondary_clicked()
+                && !response.clicked_by(egui::PointerButton::Primary))
+            .then_some((response.id, true));
             st.selected_display = Some((node.node_id.clone(), mon.display_id.clone()));
             st.selected_bridge = None;
         }
@@ -1948,6 +2011,17 @@ fn banner(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, rect: Rect, actions:
         let response = ui
             .interact(pill, egui::Id::new("outcome"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                ui_text::fill(lang, Key::NoticeDismiss, &[&galley.text()]),
+            )
+        });
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_live(egui::accesskit::Live::Polite)
+        });
+        widgets::focus_ring(ui, pal, &response);
         let painter = ui.painter();
         painter.rect(
             pill,
@@ -1968,9 +2042,10 @@ fn banner(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, rect: Rect, actions:
         let held = ui
             .ctx()
             .data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
-        if held != response.hovered() {
-            actions.push(Action::HoldToast(response.hovered()));
-            ui.ctx().data_mut(|d| d.insert_temp(id, response.hovered()));
+        let paused = response.hovered() || response.has_focus();
+        if held != paused {
+            actions.push(Action::HoldToast(paused));
+            ui.ctx().data_mut(|d| d.insert_temp(id, paused));
         }
         if response.clicked() {
             actions.push(Action::DismissOutcome);
@@ -2051,6 +2126,7 @@ mod transform_tests {
                         node_ui(
                             ui,
                             &painter,
+                            ui_text::Lang::Ru,
                             &Palette::of(crate::gui_settings::Theme::Light),
                             &mut UiState::new(std::time::Instant::now()),
                             &model.nodes[0],
@@ -2111,6 +2187,7 @@ mod transform_tests {
                     node_ui(
                         ui,
                         &painter,
+                        ui_text::Lang::Ru,
                         &Palette::of(crate::gui_settings::Theme::Light),
                         &mut UiState::new(std::time::Instant::now()),
                         node,
@@ -2881,6 +2958,7 @@ mod transform_tests {
                         node_ui(
                             ui,
                             &painter,
+                            ui_text::Lang::Ru,
                             &pal,
                             &mut st,
                             &node,
@@ -3315,6 +3393,7 @@ mod transform_tests {
                                 node_ui(
                                     ui,
                                     &painter,
+                                    ui_text::Lang::Ru,
                                     &pal,
                                     &mut st,
                                     node,
@@ -3403,6 +3482,7 @@ mod transform_tests {
                     node_ui(
                         ui,
                         &painter,
+                        ui_text::Lang::Ru,
                         &pal,
                         &mut st,
                         &node,
@@ -3481,6 +3561,7 @@ mod transform_tests {
                         node_ui(
                             ui,
                             &painter,
+                            ui_text::Lang::Ru,
                             &pal,
                             &mut st,
                             &node,

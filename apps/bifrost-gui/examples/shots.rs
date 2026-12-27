@@ -387,6 +387,7 @@ fn main() -> std::process::ExitCode {
                 if !vertical {
                     use view_model::setup::{Guide, Page};
                     let mut setup = align.clone();
+                    setup.editor = Default::default();
                     let mut fresh = setup.status.clone().unwrap();
                     fresh.members.clear();
                     fresh.connected = false;
@@ -426,6 +427,18 @@ fn main() -> std::process::ExitCode {
                         ("finish", Page::Done(view_model::Side::Top)),
                     ] {
                         let mut view = align.clone();
+                        if matches!(
+                            page,
+                            Page::Check {
+                                stage: ipc::TrialStage::Away,
+                                ..
+                            }
+                        ) {
+                            let status = view.status.as_mut().unwrap();
+                            status.focus = "REMOTE".into();
+                            status.active_peer = "LAPTOP".into();
+                            status.active_peer_node_id = LAPTOP.to_owned();
+                        }
                         view.pairing.guide = Some(Box::new(Guide {
                             peer: LAPTOP.to_owned(),
                             page,

@@ -195,6 +195,11 @@ fn draw_contents(
             .layout(Layout::top_down(Align::Min)),
     );
     let dialog = &mut dialog;
+    dialog.ctx().accesskit_node_builder(dialog.id(), |node| {
+        node.set_role(egui::accesskit::Role::Dialog);
+        node.set_label(modal.title(lang));
+        node.set_modal();
+    });
     dialog.set_clip_rect(reveal.intersect(full));
     dialog.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -525,6 +530,10 @@ fn row_with_padding(
             add(ui);
         },
     );
+    ui.ctx().accesskit_node_builder(inner.response.id, |node| {
+        node.set_role(egui::accesskit::Role::Group);
+        node.set_label(label);
+    });
     let bottom = inner.response.rect.max.y.max(label_bottom).max(top + 20.0) + bottom_padding;
     // The scope already advanced the cursor past its contents, not the row padding.
     ui.add_space((bottom - ui.cursor().min.y).max(0.0));

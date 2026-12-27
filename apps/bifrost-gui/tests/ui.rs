@@ -291,6 +291,8 @@ struct Frame {
     texts: Vec<(String, egui::Rect)>,
     text_clips: Vec<egui::Rect>,
     buttons: Vec<(egui::accesskit::NodeId, String)>,
+    sliders: Vec<(egui::accesskit::NodeId, String)>,
+    radios: Vec<(egui::accesskit::NodeId, String)>,
     visible_texts: Vec<(String, egui::Rect)>,
     rects: Vec<egui::Rect>,
     output: Output,
@@ -344,18 +346,24 @@ impl Harness {
             texts: Vec::new(),
             text_clips: Vec::new(),
             buttons: Vec::new(),
+            sliders: Vec::new(),
+            radios: Vec::new(),
             visible_texts: Vec::new(),
             rects: Vec::new(),
             output: produced,
         };
         if let Some(update) = &output.platform_output.accesskit_update {
-            frame
-                .buttons
-                .extend(update.nodes.iter().filter_map(|(id, node)| {
-                    (node.role() == egui::accesskit::Role::Button)
-                        .then(|| node.label().map(|label| (*id, label.to_owned())))
-                        .flatten()
-                }));
+            for (id, node) in &update.nodes {
+                let group = match node.role() {
+                    egui::accesskit::Role::Button => &mut frame.buttons,
+                    egui::accesskit::Role::Slider => &mut frame.sliders,
+                    egui::accesskit::Role::RadioButton => &mut frame.radios,
+                    _ => continue,
+                };
+                if let Some(label) = node.label() {
+                    group.push((*id, label.to_owned()));
+                }
+            }
         }
         for clipped in &output.shapes {
             collect(&clipped.shape, clipped.clip_rect, &mut frame);
@@ -877,6 +885,118 @@ fn checking_a_bridge_needs_a_matching_round_trip_and_never_grants_optional_permi
     expect(&frame, &[text(lang, Key::GuideWaitAccess)]);
 }
 
+fn access_event(
+    node: egui::accesskit::NodeId,
+    action: egui::accesskit::Action,
+    data: Option<egui::accesskit::ActionData>,
+) -> egui::Event {
+    egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: node,
+        data,
+    })
+}
+
+#[test]
+fn keyboard_and_assistive_actions_reach_display_properties_rename_and_zoom_without_a_pointer() {
+    use egui::accesskit::Action as Access;
+    use ui_text::{text, Key};
+    let vm = connected();
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let frame = h.settle(&vm, false);
+    let display = frame
+        .buttons
+        .iter()
+        .find(|(_, s)| s.contains("Workstation"))
+        .unwrap()
+        .0;
+    let zoom = frame
+        .buttons
+        .iter()
+        .find(|(_, s)| s == text(vm.look.language, Key::ZoomInMap))
+        .unwrap()
+        .0;
+    let update = h.frame(
+        &vm,
+        false,
+        SIZE,
+        vec![access_event(zoom, Access::Click, None)],
+    );
+    assert!(
+        matches!(update.output.actions.as_slice(),[Action::SetLook(l)] if l.zoom_percent>vm.look.zoom_percent)
+    );
+    h.frame(
+        &vm,
+        false,
+        SIZE,
+        vec![access_event(display, Access::Focus, None)],
+    );
+    h.settle(&vm, false);
+    let frame = h.frame(&vm, false, SIZE, vec![key(egui::Key::F2)]);
+    assert!(frame
+        .output
+        .actions
+        .contains(&Action::EditName(Some("Workstation".into()))));
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.settle(&vm, false);
+    h.frame(
+        &vm,
+        false,
+        SIZE,
+        vec![access_event(display, Access::Click, None)],
+    );
+    let open = h.settle(&vm, false);
+    expect(&open, &[text(vm.look.language, Key::DisplayProperties)]);
+    let close = open
+        .buttons
+        .iter()
+        .find(|(_, s)| s == text(vm.look.language, Key::ClosePanel))
+        .unwrap()
+        .0;
+    assert_eq!(
+        h.ctx.memory(|m| m.focused().map(|id| id.accesskit_id())),
+        Some(close)
+    );
+    h.frame(&vm, false, SIZE, vec![key(egui::Key::Escape)]);
+    h.settle(&vm, false);
+    assert_eq!(
+        h.ctx.memory(|m| m.focused().map(|id| id.accesskit_id())),
+        Some(display)
+    );
+}
+
+#[test]
+fn horizontal_keys_select_one_radio_option_and_do_not_move_a_background_monitor() {
+    use egui::accesskit::Action as Access;
+    use ui_text::{text, Key};
+    let mut vm = connected();
+    vm.look.reduce_motion = true;
+    vm.appearance_open = true;
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let frame = h.settle(&vm, false);
+    let sys = frame
+        .radios
+        .iter()
+        .find(|(_, s)| s == text(vm.look.language, Key::SystemTheme))
+        .unwrap()
+        .0;
+    h.frame(
+        &vm,
+        false,
+        SIZE,
+        vec![access_event(sys, Access::Focus, None)],
+    );
+    h.settle(&vm, false);
+    let frame = h.frame(&vm, false, SIZE, vec![key(egui::Key::ArrowLeft)]);
+    assert!(
+        matches!(frame.output.actions.as_slice(),[Action::SetLook(l)] if l.theme==Theme::Dark && !l.follow_system_theme)
+    );
+}
+
 #[test]
 fn setup_from_a_bridge_has_working_marks_keyboard_cancel_and_an_actual_try_request() {
     use bifrost_gui::view_model::alignment::Edit;
@@ -902,8 +1022,25 @@ fn setup_from_a_bridge_has_working_marks_keyboard_cancel_and_an_actual_try_reque
         });
         vm.apply(event(Msg::TopologyDoc(doc)));
         let mut harness = Harness::new();
-        harness.state.selected_bridge = Some(vm.map_model().links[0].bridge_id.clone());
+        harness.ctx.enable_accesskit();
+        let buttons = harness.settle(&vm, false).buttons;
+        let bridge = buttons
+            .iter()
+            .find(|(_, s)| s.contains("Workstation") && s.contains("linux-box"))
+            .expect("accessible bridge without any pointer event")
+            .0;
+        harness.frame(
+            &vm,
+            false,
+            SIZE,
+            vec![access_event(bridge, egui::accesskit::Action::Focus, None)],
+        );
+        harness.frame(&vm, false, SIZE, vec![key(egui::Key::Space)]);
         harness.settle(&vm, false);
+        assert_eq!(
+            harness.state.selected_bridge.as_deref(),
+            Some(vm.map_model().links[0].bridge_id.as_str())
+        );
         let at = text_position(
             &mut harness,
             &vm,
@@ -919,6 +1056,40 @@ fn setup_from_a_bridge_has_working_marks_keyboard_cancel_and_an_actual_try_reque
         let small = egui::vec2(760.0, 520.0);
         harness.frame(&vm, false, small, vec![]);
         let frame = harness.frame(&vm, false, small, vec![]);
+        use egui::accesskit::{Action as Access, ActionData};
+        let slider = frame
+            .sliders
+            .iter()
+            .find(|(_, s)| s == "Workstation")
+            .unwrap()
+            .0;
+        for (mode, value, expected) in [
+            (Access::SetValue, Some(ActionData::NumericValue(72.0)), 0.72),
+            (Access::Decrement, None, 0.715),
+            (Access::Increment, None, 0.72),
+        ] {
+            let out = harness
+                .frame(&vm, false, small, vec![access_event(slider, mode, value)])
+                .output;
+            for action in out.actions {
+                vm.local(&action);
+            }
+            assert!((vm.alignment.as_ref().unwrap().sides[0].mark - expected).abs() < 0.00001);
+        }
+        assert!(harness
+            .frame(
+                &vm,
+                false,
+                small,
+                vec![access_event(
+                    slider,
+                    Access::SetValue,
+                    Some(ActionData::NumericValue(f64::NAN))
+                )]
+            )
+            .output
+            .actions
+            .is_empty());
         let apply = ui_text::text(lang, ui_text::Key::TryTransition);
         assert!(
             frame
