@@ -428,12 +428,16 @@ pub fn seg(ui: &mut Ui, pal: &Palette, items: &[&str], on: usize) -> Option<usiz
         target_x += width + 2.0;
     }
     let id = response.id;
-    let x = ui
-        .ctx()
-        .animate_value_with_time(id.with("x"), target_x, SEG_SLIDE);
-    let width = ui
-        .ctx()
-        .animate_value_with_time(id.with("w"), widths[on], SEG_SLIDE);
+    let (x, width) = if ui.style().animation_time == 0.0 {
+        (target_x, widths[on])
+    } else {
+        (
+            ui.ctx()
+                .animate_value_with_time(id.with("x"), target_x, SEG_SLIDE),
+            ui.ctx()
+                .animate_value_with_time(id.with("w"), widths[on], SEG_SLIDE),
+        )
+    };
     let pill = Rect::from_min_size(Pos2::new(x, outer.min.y + 3.0), Vec2::new(width, 38.0));
     ui.painter().rect_filled(pill, pal.rad_btn(38.0), pal.ink);
     // The option the pill is closest to carries the pill's own ink, so exactly one label is

@@ -279,7 +279,11 @@ pub fn install_fonts(ctx: &egui::Context) {
 }
 
 /// Paints egui's own widgets (text fields, drop-downs, scroll bars) with the theme's tokens.
-pub fn apply(ctx: &egui::Context, pal: &Palette) {
+pub fn apply(ctx: &egui::Context, pal: &Palette, reduced: bool) {
+    ctx.set_theme(match pal.theme {
+        Theme::Light => egui::Theme::Light,
+        Theme::Dark => egui::Theme::Dark,
+    });
     let mut visuals = match pal.theme {
         Theme::Light => egui::Visuals::light(),
         Theme::Dark => egui::Visuals::dark(),
@@ -332,7 +336,7 @@ pub fn apply(ctx: &egui::Context, pal: &Palette) {
         style.spacing.interact_size = egui::vec2(40.0, 44.0);
         style.spacing.scroll.floating = true;
         style.spacing.scroll.bar_width = 6.0;
-        style.animation_time = 0.12;
+        style.animation_time = if reduced { 0.0 } else { 0.12 };
         style
             .text_styles
             .insert(egui::TextStyle::Body, font(14.0, fam::sans()));

@@ -138,7 +138,7 @@ pub struct UiState {
     paddle_reveals: std::collections::HashMap<String, f32>,
     paddle_hover: Option<String>,
     hover: Option<(usize, usize)>,
-    applied: Option<Theme>,
+    applied: Option<(Theme, bool)>,
     theme_wave: Option<theme_wave::Wave>,
     modal_open: Option<(Modal, f32)>,
     modal_return_focus: Option<egui::Id>,
@@ -204,11 +204,16 @@ pub fn draw(ui: &mut egui::Ui, vm: &ViewModel, st: &mut UiState, env: Env) -> Ou
         ui.ctx().request_repaint();
         return Output::default();
     }
+    let reduced = vm.reduces_motion();
+    let env = Env {
+        animate: env.animate && !reduced,
+        ..env
+    };
     let pal = Palette::of(vm.look.theme);
-    let theme_applied = st.applied != Some(pal.theme);
+    let theme_applied = st.applied != Some((pal.theme, reduced));
     if theme_applied {
-        theme::apply(ui.ctx(), &pal);
-        st.applied = Some(pal.theme);
+        theme::apply(ui.ctx(), &pal, reduced);
+        st.applied = Some((pal.theme, reduced));
     }
     let mut out = Output::default();
     let full = ui.ctx().content_rect();
@@ -260,7 +265,7 @@ pub fn draw(ui: &mut egui::Ui, vm: &ViewModel, st: &mut UiState, env: Env) -> Ou
     }
 
     // The service banner's wait: its indicator moves while a core is on its way.
-    if vm.waiting_for_core() {
+    if vm.waiting_for_core() && !reduced {
         wants = Some(wants.map_or(Duration::from_millis(50), |w| {
             w.min(Duration::from_millis(50))
         }));
@@ -428,6 +433,7 @@ fn topbar(
         if response.on_hover_text(label).clicked() {
             let mut look = vm.look.clone();
             look.theme = look.theme.toggled();
+            look.follow_system_theme = false;
             actions.push(Action::SetLook(look));
         }
         ui.add_space(6.0);

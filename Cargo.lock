@@ -686,12 +686,14 @@ dependencies = [
 name = "bifrost-gui"
 version = "0.6.0"
 dependencies = [
+ "ashpd",
  "audio-model",
  "bifrost-desktop",
  "config",
  "eframe",
  "egui_kittest",
  "flate2",
+ "futures-util",
  "image",
  "ipc",
  "logging",

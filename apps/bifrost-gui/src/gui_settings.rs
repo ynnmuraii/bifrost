@@ -246,6 +246,8 @@ pub struct Look {
     pub language: Lang,
     /// The theme.
     pub theme: Theme,
+    pub follow_system_theme: bool,
+    pub reduce_motion: bool,
     /// The particle field.
     pub field: FieldMode,
     /// The speed of the particles, `SPEED_MIN..=SPEED_MAX`.
@@ -315,6 +317,8 @@ impl Default for Look {
         Look {
             language: Lang::default(),
             theme: Theme::default(),
+            follow_system_theme: true,
+            reduce_motion: false,
             field: FieldMode::default(),
             speed: SPEED_DEFAULT,
             clouds: true,
@@ -357,7 +361,9 @@ impl Pace {
 struct Stored {
     /// `None` in a file of the window before it had a language: the system's own.
     language: Option<Lang>,
-    theme: Theme,
+    theme: Option<Theme>,
+    follow_system_theme: Option<bool>,
+    reduce_motion: bool,
     field: FieldMode,
     clouds: bool,
     link_style: LinkStyle,
@@ -381,7 +387,9 @@ impl Default for Stored {
         let look = Look::default();
         Stored {
             language: None,
-            theme: look.theme,
+            theme: None,
+            follow_system_theme: None,
+            reduce_motion: false,
             field: look.field,
             clouds: look.clouds,
             link_style: look.link_style,
@@ -403,7 +411,10 @@ impl From<Stored> for Look {
     fn from(stored: Stored) -> Look {
         Look {
             language: stored.language.unwrap_or_else(Lang::from_system),
-            theme: stored.theme,
+            theme: stored.theme.unwrap_or_default(),
+            // Old files named a light/dark theme before there was a System option.
+            follow_system_theme: stored.follow_system_theme.unwrap_or(stored.theme.is_none()),
+            reduce_motion: stored.reduce_motion,
             field: stored.field,
             // A file with both says the speed; one with neither is a file of the pace era.
             speed: stored
@@ -496,6 +507,8 @@ mod tests {
         let look = Look {
             language: Lang::Ru,
             theme: Theme::Dark,
+            follow_system_theme: false,
+            reduce_motion: true,
             field: FieldMode::Repel,
             speed: 1.4,
             clouds: false,
@@ -578,6 +591,12 @@ mod tests {
             "the system's language"
         );
         assert_eq!(partial.theme, Theme::Dark);
+        assert!(!partial.follow_system_theme);
+        assert!(
+            toml::from_str::<Look>("language='ru'")
+                .unwrap()
+                .follow_system_theme
+        );
         assert_eq!(partial.field, FieldMode::Attract);
         assert_eq!(partial.zoom_percent, 100);
         let _ = std::fs::remove_dir_all(&dir);

@@ -45,6 +45,7 @@ pub mod gui_settings;
 pub mod headless_update;
 pub mod map;
 mod quiet;
+mod system_look;
 pub mod ui;
 pub mod updater;
 pub mod updater_runtime;

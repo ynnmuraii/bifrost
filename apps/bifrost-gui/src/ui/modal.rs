@@ -105,7 +105,11 @@ fn draw_contents(
             t
         }
     };
-    let progress = ((t - started) / OPEN_FOR).clamp(0.0, 1.0);
+    let progress = if vm.reduces_motion() {
+        1.0
+    } else {
+        ((t - started) / OPEN_FOR).clamp(0.0, 1.0)
+    };
     if progress < 1.0 {
         ui.ctx().request_repaint();
     }

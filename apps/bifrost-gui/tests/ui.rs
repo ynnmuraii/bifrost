@@ -1932,6 +1932,33 @@ fn theme_wave_finishes_reverses_and_skips_unfocused_windows() {
 }
 
 #[test]
+fn less_motion_skips_theme_and_panel_animations_but_keeps_all_controls() {
+    for from_os in [true, false] {
+        let mut vm = connected();
+        vm.look.reduce_motion = !from_os;
+        vm.settings.system_reduced_motion = from_os;
+        vm.look.follow_system_theme = true;
+        let mut harness = Harness::new();
+        harness.settle(&vm, true);
+        let frame = harness.frame(&vm, true, SIZE, click_at(egui::pos2(SIZE.x - 26., 30.)));
+        assert_eq!(frame.output.repaint_after, None);
+        assert!(frame.output.actions.iter().any(
+            |a| matches!(a,Action::SetLook(l) if l.theme!=vm.look.theme && !l.follow_system_theme)
+        ));
+        vm.appearance_open = true;
+        harness.settle(&vm, true);
+        let opened = harness.frame(&vm, true, SIZE, vec![]);
+        let key = if from_os {
+            ui_text::Key::SystemReducesMotion
+        } else {
+            ui_text::Key::ReduceMotion
+        };
+        expect(&opened, &[ui_text::text(vm.look.language, key)]);
+        assert_eq!(opened.output.repaint_after, None);
+    }
+}
+
+#[test]
 fn appearance_theme_row_starts_the_same_wave() {
     let mut vm = connected();
     vm.appearance_open = true;

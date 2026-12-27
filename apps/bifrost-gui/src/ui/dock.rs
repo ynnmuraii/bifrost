@@ -942,7 +942,7 @@ fn code(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, now: Instant, actions:
         widgets::wrapped(ui, line, 14.0, fam::sans(), pal.ink);
         let waiting = window_open || vm.pairing.dialing;
         // The «waiting» highlight steps once a second, with the countdown's own repaint.
-        let lit = waiting.then(|| {
+        let lit = (waiting && ui.style().animation_time > 0.).then(|| {
             let secs = vm
                 .pairing
                 .window_deadline

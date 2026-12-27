@@ -62,6 +62,7 @@ pub struct GuiApp {
     saved_look: Look,
     window: Option<gui_settings::Placement>,
     save_window_at: Option<Instant>,
+    appearance: crate::system_look::Observer,
     /// The minimised flag `egui` reported last frame, so a change is logged exactly once.
     ///
     /// The other half of the diagnosis: a window that minimises *without* a
@@ -115,9 +116,19 @@ impl GuiApp {
             saved_look,
             window,
             save_window_at: None,
+            appearance: crate::system_look::Observer::new(&cc.egui_ctx),
             reported_minimized: None,
             updater: crate::updater_runtime::Runtime::new(),
         }
+    }
+
+    fn pump(&mut self, ctx: &egui::Context) -> bool {
+        let arrived = self.bridge.pump();
+        if self.bridge.view().settings.quit_desktop {
+            QUIT_DESKTOP.store(true, std::sync::atomic::Ordering::Release);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        arrived
     }
 
     fn remember_window(&mut self, ctx: &egui::Context, now: Instant) {
@@ -151,6 +162,14 @@ impl GuiApp {
 }
 
 impl eframe::App for GuiApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().visible()) == Some(false) {
+            // eframe skips `ui` for hidden windows. Drain core events there too,
+            // or a tray exit can leave a hidden window and a blocked IPC reader.
+            self.pump(ctx);
+        }
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.bridge.view_mut().look.window = self.window;
         self.save_look();
@@ -164,12 +183,12 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         self.remember_window(ui.ctx(), now);
-        let arrived = self.bridge.pump();
+        let arrived = self.pump(ui.ctx());
         if self.bridge.view().settings.quit_desktop {
-            QUIT_DESKTOP.store(true, std::sync::atomic::Ordering::Release);
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        let view = self.bridge.view_mut();
+        view.settings.system_reduced_motion = self.appearance.apply(ui.ctx(), &mut view.look);
         if crate::audio::NAVIGATION_WAKE.swap(false, std::sync::atomic::Ordering::AcqRel) {
             crate::audio::consume_navigation(self.bridge.view_mut(), false);
         }

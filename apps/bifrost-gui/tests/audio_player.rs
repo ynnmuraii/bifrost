@@ -914,7 +914,7 @@ fn player_volume_track_has_control_contrast_in_the_production_theme() {
     for theme in [Theme::Dark, Theme::Light] {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
-        ui::apply_theme(&ctx, &ui::Palette::of(theme));
+        ui::apply_theme(&ctx, &ui::Palette::of(theme), false);
         ctx.enable_accesskit();
         let cards = fixtures("system");
         draw_frame(&ctx, &cards, theme, Lang::En, Vec::new());

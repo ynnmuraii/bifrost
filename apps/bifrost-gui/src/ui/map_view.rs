@@ -161,7 +161,11 @@ pub fn draw(
                 .display_resize
                 .as_ref()
                 .is_some_and(|d| d.node_id == node.node_id);
-        let time = if dragging { 0.0 } else { 0.45 };
+        let time = if dragging || vm.reduces_motion() {
+            0.0
+        } else {
+            0.45
+        };
         let x =
             ui.ctx()
                 .animate_value_with_time(egui::Id::new(("node-x", i)), node.at.x as f32, time);
@@ -819,6 +823,8 @@ fn paint_paddles(
             || st.paddle_hover.as_deref() == Some(link.id.as_str());
         if held {
             st.reveal_paddle_at(&link.id, now);
+        } else if st.applied.is_some_and(|(_, reduced)| reduced) {
+            continue;
         }
         let alpha = paddle_alpha(st.paddle_reveals.get(&link.id).copied(), now);
         if alpha <= 0.0 {
@@ -1887,7 +1893,11 @@ fn banner(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, rect: Rect, actions:
                 rgba(pal.accent.r(), pal.accent.g(), pal.accent.b(), 0.25),
             );
             let span = track.width() * 0.3;
-            let phase = (ui.input(|input| input.time) as f32 * 0.7).fract();
+            let phase = if ui.style().animation_time == 0. {
+                0.5
+            } else {
+                (ui.input(|input| input.time) as f32 * 0.7).fract()
+            };
             let bar = Rect::from_min_size(
                 Pos2::new(track.left() + (track.width() - span) * phase, track.top()),
                 Vec2::new(span, track.height()),

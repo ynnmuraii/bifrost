@@ -11,3 +11,22 @@ pub use instance::{
 #[cfg(windows)]
 pub use process::named_pipe_is_released;
 pub use process::process_has_exited;
+
+/// Windows' client-area animation accessibility setting. Read-only and local.
+#[cfg(windows)]
+pub fn reduced_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    };
+    let mut enabled = 1i32;
+    // SAFETY: this getter writes one BOOL to a valid, live output buffer.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            std::ptr::addr_of_mut!(enabled).cast(),
+            0,
+        )
+    };
+    read != 0 && enabled == 0
+}

@@ -58,6 +58,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `libwayland-dev`, while with it the library is loaded at runtime exactly as x11-dl and
 # glutin are. The window also uses winit's current monitor bounds to restore its position.
 winit = "0.30.13"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already shipped by the portal adapter. Settings signals do not require a grant.
+ashpd = { version = "0.13", features = ["settings"] }
+futures-util = {version="0.3",default-features=false}
+
 # `CREATE_NO_WINDOW`, so the service this window starts has no console to flash: the value is
 # the one Windows documents, and taking it from the same crate the core does keeps it that way.
 [target.'cfg(windows)'.dependencies]

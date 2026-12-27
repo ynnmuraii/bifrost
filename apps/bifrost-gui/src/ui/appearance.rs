@@ -16,10 +16,26 @@ pub(super) fn body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &m
         if let Some(i) = widgets::seg(
             ui,
             pal,
-            &[text(lang, Key::Light), text(lang, Key::Dark)],
-            usize::from(look.theme == Theme::Dark),
+            &[
+                text(lang, Key::Light),
+                text(lang, Key::Dark),
+                text(lang, Key::SystemTheme),
+            ],
+            if look.follow_system_theme {
+                2
+            } else {
+                usize::from(look.theme == Theme::Dark)
+            },
         ) {
-            look.theme = if i == 0 { Theme::Light } else { Theme::Dark };
+            look.follow_system_theme = i == 2;
+            if !look.follow_system_theme {
+                look.theme = if i == 0 { Theme::Light } else { Theme::Dark };
+            }
+        }
+        if vm.settings.system_reduced_motion {
+            widgets::hint(ui, pal, text(lang, Key::SystemReducesMotion));
+        } else {
+            ui.checkbox(&mut look.reduce_motion, text(lang, Key::ReduceMotion));
         }
     });
     row(ui, pal, text(lang, Key::AppearanceLinks), false, |ui| {

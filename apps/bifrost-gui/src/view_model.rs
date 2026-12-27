@@ -770,6 +770,7 @@ pub struct Settings {
     /// Keep a failed rename editable without changing the displayed, committed name.
     pub rename_draft: Option<String>,
     pub quit_desktop: bool,
+    pub system_reduced_motion: bool,
     /// Only the selected computer can consume this unsaved draft.
     pub pointer: Option<(String, config::PointerProfile)>,
     /// What a clipboard toggle asked for, until `Status` shows it or the core refuses.
@@ -2409,9 +2410,12 @@ impl ViewModel {
             })
     }
 
-    /// `true` when the core named `code` among the capabilities the active backend cannot
-    /// provide. A window greys out the control that would use it rather than offering a switch
-    /// that cannot do anything.
+    /// An OS request applies independently of the user's saved choice.
+    pub fn reduces_motion(&self) -> bool {
+        self.look.reduce_motion || self.settings.system_reduced_motion
+    }
+
+    /// Whether the active backend explicitly reported `code` as unavailable.
     pub fn capability_missing(&self, code: &str) -> bool {
         self.status.as_ref().is_some_and(|status| {
             status

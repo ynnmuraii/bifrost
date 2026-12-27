@@ -127,7 +127,7 @@ fn frame_with_events(
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
     let palette = Palette::of(vm.look.theme);
-    ui::apply_theme(ctx, &palette);
+    ui::apply_theme(ctx, &palette, vm.reduces_motion());
     let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
