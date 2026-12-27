@@ -377,6 +377,8 @@ message GuiFrame {
     FindCursor find_cursor = 83;
     SetPointer set_pointer = 84;
     SetEdgeRule set_edge_rule = 85;
+    PauseEdges pause_edges = 86;
+    QuitDesktop quit_desktop = 87;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -421,6 +423,7 @@ enum GuiFeature {
   GUI_FEATURE_SCREEN_CUE = 3;
   GUI_FEATURE_POINTER = 4;
   GUI_FEATURE_EDGE_RULES = 5;
+  GUI_FEATURE_DESKTOP_CONTROLS = 6;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -452,6 +455,9 @@ message EdgePolicy {
   string taskbar = 6; // empty, bottom, top, left, right
 }
 message SetEdgeRule { string link_id = 1; uint64 revision = 2; bytes author = 3; EdgePolicy policy = 4; }
+
+message PauseEdges { uint32 minutes = 1; } // 5, 15, 30; 0 resumes. No config edits.
+message QuitDesktop {} // request to core; pushed as an event to its local clients before shutdown
 
 // A trial adjusts only the two spans of a live bidirectional link. Document order,
 // display-local logical coordinates. The request id identifies this connection's trial.
@@ -568,6 +574,7 @@ message Status {
   bool clipboard_images_supported = 48; // this computer's backend reported CLIPBOARD_IMAGE
   optional bool allow_unclassified_portal_text = 49; // absent unless this reader supports the switch
   repeated GuiFeature features = 50;
+  uint32 edge_pause_minutes = 51; // remaining, rounded up; zero if not paused
 }
 message PendingUnpairNotice {
   string node_id = 1;

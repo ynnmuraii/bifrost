@@ -28,6 +28,10 @@ use crate::gui_settings::{self, Look};
 use crate::ui::{self, Env, UiState};
 use crate::view_model::{self, Bridge};
 
+/// Distinct from closing the window: a paired exit event must not restart the tray.
+pub(crate) static QUIT_DESKTOP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The window's options: the size the mockup was drawn for, and the smallest it stays usable at.
 pub fn native_options() -> eframe::NativeOptions {
     let (width, height, rgba) = bifrost_desktop::assets::icon_rgba();
@@ -127,6 +131,11 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let arrived = self.bridge.pump();
+        if self.bridge.view().settings.quit_desktop {
+            QUIT_DESKTOP.store(true, std::sync::atomic::Ordering::Release);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if crate::audio::NAVIGATION_WAKE.swap(false, std::sync::atomic::Ordering::AcqRel) {
             crate::audio::consume_navigation(self.bridge.view_mut(), false);
         }
@@ -147,9 +156,8 @@ impl eframe::App for GuiApp {
         {
             // The one place this window is asked to go away, and the one place it decides
             // what "away" means. The origin is the OS (the X, Alt+F4, a taskbar close, a
-            // shutdown): nothing in this workspace sends a close request of its own, and the
-            // tray and a second launch only ever send *show* (`bifrost_desktop::acquire`,
-            // `app::close_decision`). Logged at INFO because it is rare and because an owner
+            // shutdown). Whole-desktop exit is handled separately above.
+            // Logged at INFO because it is rare and because an owner
             // once reported the window minimising on «Открыть окно сопряжения» with a
             // collapsed dock, and the file has to answer that next time.
             let tray_ready = bifrost_desktop::tray_is_ready();

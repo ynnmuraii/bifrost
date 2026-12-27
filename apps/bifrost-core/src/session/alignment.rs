@@ -158,6 +158,7 @@ impl Session {
             || !self.router.can_be_source()
             || self.router.focus() != fr::FocusState::Local
             || self.layout_editing_disabled.is_some()
+            || self.edges.remaining_minutes(self.now_ms()) > 0
             || self.game_guard.reason(&self.game_guard_signals).is_some()
         {
             return Err("TRIAL_BLOCKED");

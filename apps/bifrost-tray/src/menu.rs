@@ -17,6 +17,8 @@ pub(crate) enum Action {
     DisableClipboard,
     FindCursor,
     GameGuardToggle,
+    PauseEdges(u32),
+    QuitDesktop,
     Stop,
     Exit,
 }
@@ -87,11 +89,21 @@ pub(crate) fn items(
         if s.clipboard_enabled {
             items.push(item(Key::DisableClipboard, Some(Action::DisableClipboard)));
         }
-        if !s.game_guard_reason.is_empty() {
+        if s.edge_pause_minutes > 0 || !s.game_guard_reason.is_empty() {
             items.push(Item {
-                label: ui_text::game_guard_state(lang, &s.game_guard_reason),
+                label: workspace.edge_note(lang),
                 action: None,
             });
+        }
+        if workspace.desktop_controls() {
+            if s.edge_pause_minutes == 0 {
+                items.extend(Workspace::PAUSE_CHOICES.map(|minutes| Item {
+                    label: fill(lang, Key::PauseCrossingsFor, &[&minutes]),
+                    action: Some(Action::PauseEdges(minutes)),
+                }));
+            } else {
+                items.push(item(Key::ResumeCrossings, Some(Action::PauseEdges(0))));
+            }
         }
     }
     let mode = match status.map(|s| s.game_guard_mode.as_str()) {
@@ -103,8 +115,11 @@ pub(crate) fn items(
         label: format!("{}: {}", text(lang, Key::GameMode), text(lang, mode)),
         action: status.map(|_| Action::GameGuardToggle),
     });
-    items.push(item(Key::StopTheService, status.map(|_| Action::Stop)));
+    items.push(item(Key::StopTheService2, status.map(|_| Action::Stop)));
     items.push(item(Key::QuitTheServiceKeepsRunning, Some(Action::Exit)));
+    if status.is_some_and(|s| Workspace(s).desktop_controls()) {
+        items.push(item(Key::QuitDesktop, Some(Action::QuitDesktop)));
+    }
     items
 }
 
@@ -186,6 +201,44 @@ mod tests {
                 targets(&items(Some(&s), None, Lang::En)),
                 if home { vec![""] } else { vec![] }
             );
+        }
+    }
+
+    #[test]
+    fn pausing_keeps_manual_destinations_and_leaves_close_stop_and_quit_distinct() {
+        for lang in [Lang::Ru, Lang::En] {
+            let mut s = status();
+            let menu = |s: &Status| items(Some(s), None, lang);
+            let pauses = |items: Vec<Item>| {
+                items
+                    .into_iter()
+                    .filter_map(|m| {
+                        if let Some(Action::PauseEdges(n)) = m.action {
+                            Some(n)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(pauses(menu(&s)).is_empty());
+            s.features
+                .push(protocol::ipc::GuiFeature::DesktopControls as i32);
+            assert_eq!(pauses(menu(&s)), [5, 15, 30]);
+            s.edge_pause_minutes = 12;
+            assert_eq!(pauses(menu(&s)), [0]);
+            let paused = menu(&s);
+            assert!(paused.iter().any(|i| i.label.contains("12")));
+            assert_eq!(targets(&paused), ["distant", "neighbour"]);
+            let find = |a| {
+                &paused
+                    .iter()
+                    .find(|i| i.action.as_ref() == Some(a))
+                    .unwrap()
+                    .label
+            };
+            assert_ne!(find(&Action::QuitDesktop), find(&Action::Exit));
+            assert_ne!(find(&Action::QuitDesktop), find(&Action::Stop));
         }
     }
 

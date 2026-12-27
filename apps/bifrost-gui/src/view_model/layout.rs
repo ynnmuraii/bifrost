@@ -191,6 +191,7 @@ struct MapCacheEntry {
     status_present: bool,
     backend: String,
     guard: String,
+    pause_minutes: u32,
     versions: std::collections::BTreeMap<String, String>,
     release: Option<String>,
     model: MapModel,
@@ -208,6 +209,7 @@ impl MapCache {
             .status
             .as_ref()
             .map_or("", |status| status.game_guard_reason.as_str());
+        let pause_minutes = vm.status.as_ref().map_or(0, |s| s.edge_pause_minutes);
         let release = match (&vm.checked_release, &vm.update) {
             (Some(release), _) | (None, crate::updater::State::Available(release)) => {
                 Some(release.tag_name.as_str())
@@ -222,6 +224,7 @@ impl MapCache {
                 || entry.status_present != vm.status.is_some()
                 || entry.backend != backend
                 || entry.guard != guard
+                || entry.pause_minutes != pause_minutes
                 || entry.versions != vm.app_versions
                 || entry.release.as_deref() != release
         }) {
@@ -233,6 +236,7 @@ impl MapCache {
                 status_present: vm.status.is_some(),
                 backend: backend.to_owned(),
                 guard: guard.to_owned(),
+                pause_minutes,
                 versions: vm.app_versions.clone(),
                 release: release.map(str::to_owned),
                 model: vm.map_model(),
@@ -1566,7 +1570,7 @@ impl ViewModel {
                 game_guard_badge: if this == Some(i) {
                     self.status
                         .as_ref()
-                        .map(|status| ui_text::game_guard_state(lang, &status.game_guard_reason))
+                        .map(|status| bifrost_desktop::workspace::Workspace(status).edge_note(lang))
                         .unwrap_or_default()
                 } else {
                     String::new()

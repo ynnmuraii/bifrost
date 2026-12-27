@@ -391,6 +391,9 @@ fn main() -> std::process::ExitCode {
                 let axis = if vertical { "stacked" } else { "side" };
                 states.push((format!("{prefix}-align-{axis}-{tag}"), align));
             }
+            let mut paused = mockup(theme, Some(Modal::Settings), lang);
+            paused.status.as_mut().unwrap().edge_pause_minutes = 14;
+            states.push((format!("{prefix}-paused-{tag}"), paused));
             let mut edge = mockup(theme, None, lang);
             edge.editor.links[0].policy = Some(
                 config::edge::Policy {
@@ -1914,6 +1917,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::ScreenCue as i32,
             ipc::GuiFeature::Pointer as i32,
             ipc::GuiFeature::EdgeRules as i32,
+            ipc::GuiFeature::DesktopControls as i32,
         ],
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,

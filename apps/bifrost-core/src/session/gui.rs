@@ -316,6 +316,7 @@ impl Session {
                 ipc::GuiFeature::ScreenCue as i32,
                 ipc::GuiFeature::Pointer as i32,
                 ipc::GuiFeature::EdgeRules as i32,
+                ipc::GuiFeature::DesktopControls as i32,
             ],
             role: if self.router.is_owner() {
                 "owner".to_owned()
@@ -416,6 +417,7 @@ impl Session {
             pending_unpairs,
             unpair_notice: self.unpair_notice.clone(),
             unpair_notice_id: self.unpair_notice_id,
+            edge_pause_minutes: self.edges.remaining_minutes(self.now_ms()),
         }
     }
 
@@ -907,6 +909,20 @@ impl Session {
             Msg::ResetPortalGrants(_) => {
                 let response = self.reset_portals().await;
                 answer(&out, request_id, Msg::OpResult(op_result(&response))).await;
+            }
+            Msg::PauseEdges(request) => {
+                let result = if request_id != 0 && self.edges.pause(request.minutes, self.now_ms())
+                {
+                    ok()
+                } else {
+                    bad_request()
+                };
+                answer(&out, request_id, Msg::OpResult(result)).await;
+            }
+            Msg::QuitDesktop(_) if request_id != 0 => {
+                self.publish(Msg::QuitDesktop(ipc::QuitDesktop {}));
+                answer(&out, request_id, Msg::OpResult(ok())).await;
+                self.shutdown_agent().await;
             }
             Msg::Shutdown(_) => {
                 answer(&out, request_id, Msg::OpResult(ok())).await;

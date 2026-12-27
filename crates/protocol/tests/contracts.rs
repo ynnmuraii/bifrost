@@ -1138,6 +1138,28 @@ fn edge_rules_and_local_pressure_require_new_endpoints_and_leave_old_defaults_al
 }
 
 #[test]
+fn desktop_control_ipc_keeps_legacy_shutdown_separate_and_pause_off_by_default() {
+    use ipc::gui_frame::Msg;
+    use prost::Message;
+    let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
+    assert_eq!(old.edge_pause_minutes, 0);
+    assert!(!old
+        .features
+        .contains(&(ipc::GuiFeature::DesktopControls as i32)));
+    for (tag, command) in [
+        (0xb2, Msg::PauseEdges(ipc::PauseEdges { minutes: 15 })),
+        (0xba, Msg::QuitDesktop(ipc::QuitDesktop {})),
+    ] {
+        let frame = ipc::GuiFrame {
+            msg: Some(command),
+            ..Default::default()
+        };
+        assert_eq!(&frame.encode_to_vec()[..2], &[tag, 5]);
+        round_trip(Channel::Ipc, frame);
+    }
+}
+
+#[test]
 fn local_trial_features_are_absent_on_old_cores_and_progress_is_correlated() {
     use ipc::gui_frame::Msg;
     use prost::Message;

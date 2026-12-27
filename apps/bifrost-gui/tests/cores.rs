@@ -1690,6 +1690,38 @@ fn the_window_restarts_its_core_and_applies_a_lan_address() {
     let _ = std::fs::remove_dir_all(root);
 }
 #[test]
+fn quit_desktop_notifies_every_attached_window_before_service_exit() {
+    let _serial = serial();
+    let mut lab = Lab::unpaired("quit-desktop");
+    let mut requester = bridge_for(lab.a_root());
+    let mut observer = bridge_for(lab.a_root());
+    for client in [&mut requester, &mut observer] {
+        wait_for(client, "desktop commands supported", |view| {
+            view.gui_has(protocol::ipc::GuiFeature::DesktopControls)
+                .then_some(())
+        });
+    }
+    requester.dispatch(Action::QuitDesktop, Instant::now());
+    for client in [&mut requester, &mut observer] {
+        wait_for(client, "explicit exit, not a lost connection", |view| {
+            view.settings.quit_desktop.then_some(())
+        });
+    }
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        if let Some(exit) = lab.a.child.try_wait().unwrap() {
+            assert!(exit.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "desktop shutdown did not stop the core"
+        );
+        std::thread::sleep(FRAME);
+    }
+}
+
+#[test]
 fn the_window_stops_a_core_it_did_not_start() {
     let _serial = serial();
     let mut lab = Lab::unpaired("gui-shutdown");
@@ -1720,6 +1752,7 @@ fn the_window_stops_a_core_it_did_not_start() {
         std::thread::sleep(FRAME);
     };
     assert!(exit.success(), "the core exited cleanly: {exit}");
+    assert!(!window.view().settings.quit_desktop);
 }
 
 /// Revocation removes local active trust, but the coordinator's map exclusion reaches

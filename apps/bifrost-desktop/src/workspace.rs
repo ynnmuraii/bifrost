@@ -59,6 +59,21 @@ impl<'a> Workspace<'a> {
         }
     }
 
+    pub const PAUSE_CHOICES: [u32; 3] = [5, 15, 30];
+
+    pub fn desktop_controls(self) -> bool {
+        self.0
+            .features
+            .contains(&(protocol::ipc::GuiFeature::DesktopControls as i32))
+    }
+
+    pub fn edge_note(self, lang: Lang) -> String {
+        match self.0.edge_pause_minutes {
+            0 => ui_text::game_guard_state(lang, &self.0.game_guard_reason),
+            left => fill(lang, Key::EdgesPaused, &[&left]),
+        }
+    }
+
     pub fn can_claim(self) -> bool {
         let s = self.0;
         !s.is_owner

@@ -249,6 +249,8 @@ pub enum Request {
     RenameComputer,
     Pointer(ipc::PointerOperation),
     EdgeRule,
+    PauseEdges,
+    QuitDesktop,
     /// `ClaimOwnership`.
     Claim,
     /// Directional home command, never a toggle.
@@ -320,6 +322,8 @@ impl Request {
             Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
+            Request::PauseEdges => text(lang, Key::PauseCrossings),
+            Request::QuitDesktop => text(lang, Key::QuitDesktop),
             Request::Claim => text(lang, Key::TakeControl),
             Request::ReturnInput => text(lang, Key::ReturnInput),
             Request::Abandon => text(lang, Key::GiveControlBack),
@@ -765,6 +769,7 @@ impl Pairing {
 pub struct Settings {
     /// Keep a failed rename editable without changing the displayed, committed name.
     pub rename_draft: Option<String>,
+    pub quit_desktop: bool,
     /// Only the selected computer can consume this unsaved draft.
     pub pointer: Option<(String, config::PointerProfile)>,
     /// What a clipboard toggle asked for, until `Status` shows it or the core refuses.
@@ -1126,6 +1131,7 @@ impl ViewModel {
             status.active_peer.clear();
             status.active_peer_node_id.clear();
             status.active_layout.clear();
+            status.edge_pause_minutes = 0;
         }
         self.inflight.clear();
         self.audio.reset();
@@ -1560,6 +1566,7 @@ impl ViewModel {
             }
             Msg::GuideResult(result) => self.guides_result(frame.request_id, result),
             Msg::TransitionProgress(progress) => self.alignment_progress(progress),
+            Msg::QuitDesktop(_) if frame.request_id == 0 => self.settings.quit_desktop = true,
             Msg::Status(status) => self.apply_status(status),
             Msg::TopologyDoc(doc) => self.apply_topology(doc),
             Msg::PairingWindow(window) => self.apply_pairing_window(window),
@@ -2079,7 +2086,9 @@ impl ViewModel {
             // A toggle shows its own state; a sentence under it says nothing new.
             if !matches!(
                 request,
-                Request::SetClipboard
+                Request::PauseEdges
+                    | Request::QuitDesktop
+                    | Request::SetClipboard
                     | Request::SetClipboardImages
                     | Request::SetPortalClipboardText
                     | Request::SetClipboardPolicy
@@ -2101,6 +2110,7 @@ impl ViewModel {
                         self.config.display_name = name;
                     }
                 }
+                Request::QuitDesktop => self.settings.quit_desktop = true,
                 Request::EdgeRule => {
                     let id = self.begin_request(Request::GetTopology, Instant::now());
                     self.outgoing
@@ -2131,6 +2141,7 @@ impl ViewModel {
                         .push((id, Msg::GetClipboardHistory(ipc::GetClipboardHistory {})));
                 }
                 Request::SetClipboardPolicy
+                | Request::PauseEdges
                 | Request::SetClipboardImages
                 | Request::SetPortalClipboardText
                 | Request::SetAppearance
@@ -2982,6 +2993,8 @@ pub enum Action {
     /// Change this node's public label, not its identity.
     RenameComputer(String),
     SetEdgeRule(ipc::SetEdgeRule),
+    PauseEdges(u32),
+    QuitDesktop,
     EditPointer {
         peer: String,
         profile: config::PointerProfile,
@@ -3232,6 +3245,11 @@ impl Action {
             ),
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
             Action::SetEdgeRule(edit) => (Request::EdgeRule, Msg::SetEdgeRule(edit.clone())),
+            Action::PauseEdges(minutes) => (
+                Request::PauseEdges,
+                Msg::PauseEdges(ipc::PauseEdges { minutes: *minutes }),
+            ),
+            Action::QuitDesktop => (Request::QuitDesktop, Msg::QuitDesktop(ipc::QuitDesktop {})),
             Action::SetPointer {
                 peer,
                 operation,
@@ -4555,6 +4573,8 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::RenameComputer(_) => "RenameComputer",
         Msg::SetPointer(_) => "SetPointer",
         Msg::SetEdgeRule(_) => "SetEdgeRule",
+        Msg::QuitDesktop(_) => "QuitDesktop",
+        Msg::PauseEdges(_) => "PauseEdges",
         Msg::SetClipboardImages(_) => "SetClipboardImages",
         Msg::SetPortalClipboardText(_) => "SetPortalClipboardText",
         Msg::SetClipboardPolicy(_) => "SetClipboardPolicy",
@@ -4672,6 +4692,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         }
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
+        Request::PauseEdges | Request::QuitDesktop => request.label(lang).to_owned(),
         Request::Pointer(op) => text(
             lang,
             match op {

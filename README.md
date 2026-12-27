@@ -94,7 +94,9 @@ Clipboard and audio sharing are opt-in. Text clipboard items are capped at 1 MiB
 
 Use a trusted LAN. Discovery announces computer names and connection metadata to that LAN without encryption; it never advertises pairing codes, keystrokes or clipboard content. You can disable discovery or use manual addresses.
 
-Closing the window does not stop the core or an active session. Use the app's explicit controls to return input or stop sharing.
+Closing the window keeps the service and your current session running. If the desktop cannot show the tray icon, the window minimizes instead. **Close tray** removes only the icon, **Stop** in Settings stops the service, and **Quit Bifrost** closes the window, tray and service on this computer.
+
+Use the tray or **Settings → Pause crossings** to pause automatic edge switching for 5, 15 or 30 minutes. Manual switches and emergency return still work. **Resume crossings** ends the pause early. The timer never changes your game mode, edge rules or sharing permissions.
 
 ## Platform support
 

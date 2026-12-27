@@ -686,7 +686,7 @@ pub struct Session {
     remote_node: Option<NodeId>,
     /// A link the pointer left through *while remote*; applied once the lease is
     /// released, which is how a chain A→B→C is walked as two leases and no relay.
-    pending_target: Option<(NodeId, geometry::Position)>,
+    pending_target: Option<(NodeId, geometry::Position, fr::SwitchTrigger)>,
     /// Whether the agent currently holds the local observation (`BeginCapture(OBSERVE)`).
     ///
     /// The FSM only asks for capture when a transition starts, but an edge has to be
@@ -1235,6 +1235,9 @@ impl Session {
     }
 
     fn suppress_guarded_edge(&mut self) -> bool {
+        if self.edges.remaining_minutes(self.now_ms()) > 0 {
+            return true;
+        }
         let Some(reason) = self.game_guard.reason(&self.game_guard_signals) else {
             self.game_guard_logged = false;
             return false;
@@ -4104,13 +4107,16 @@ impl Session {
         // A link the pointer left through while remote waits for the current lease to be
         // released: a chain is two leases, not a relay.
         if matches!(self.router.lease(), fr::LeaseSlot::Idle) {
-            if let Some((target, entry_position)) = self.pending_target.take() {
+            if let Some((target, entry_position, trigger)) = self.pending_target.take() {
+                if trigger == fr::SwitchTrigger::Edge && self.suppress_guarded_edge() {
+                    return;
+                }
                 tracing::info!(peer = %target, "walking the chained link");
                 let topology_revision = self.router.topology_revision();
                 self.remote_pointer = Some(entry_position.clone());
                 self.remote_node = Some(target);
                 self.feed(fr::Input::Local(fr::LocalInput::SwitchRequest {
-                    trigger: fr::SwitchTrigger::Edge,
+                    trigger,
                     target,
                     entry_position,
                     topology_revision,
@@ -4640,7 +4646,7 @@ impl Session {
 
     async fn chain_to(&mut self, target: NodeId, entry: geometry::Position) {
         let display = entry.display_id.clone();
-        self.pending_target = Some((target, entry));
+        self.pending_target = Some((target, entry, fr::SwitchTrigger::Edge));
         self.remote_pointer = None;
         self.remote_node = None;
         self.leave_at_edge(display).await;
@@ -5296,7 +5302,7 @@ impl Session {
                 let entry_position = self
                     .receiver_start_position(target)
                     .unwrap_or_else(|| geometry::Position::new(String::new(), 0.0, 0.0));
-                self.pending_target = Some((target, entry_position));
+                self.pending_target = Some((target, entry_position, fr::SwitchTrigger::Hotkey));
                 self.remote_pointer = None;
                 self.remote_node = None;
                 self.feed(fr::Input::Local(fr::LocalInput::SwitchRequest {

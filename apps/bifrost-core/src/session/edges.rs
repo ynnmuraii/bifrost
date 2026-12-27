@@ -16,6 +16,7 @@ pub(super) struct Edges {
     policies: Vec<Policy>,
     contact: Option<Contact>,
     await_retreat: bool,
+    paused_until: u64,
 }
 
 struct Contact {
@@ -276,6 +277,23 @@ impl Edges {
             c.waiting = Wait::Ready;
         }
     }
+    pub(super) fn pause(&mut self, minutes: u32, now: u64) -> bool {
+        if !matches!(minutes, 0 | 5 | 15 | 30) {
+            return false;
+        }
+        self.cancel();
+        self.paused_until = if minutes == 0 {
+            0
+        } else {
+            now.saturating_add(u64::from(minutes) * 60_000)
+        };
+        true
+    }
+
+    pub(super) fn remaining_minutes(&self, now: u64) -> u32 {
+        self.paused_until.saturating_sub(now).div_ceil(60_000) as u32
+    }
+
     pub(super) fn deadline(&self) -> Option<u64> {
         self.contact.as_ref().map(|c| c.until)
     }

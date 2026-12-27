@@ -39,6 +39,25 @@ fn gate(mode: Mode) -> Edges {
 }
 
 #[test]
+fn pauses_expire_at_each_requested_deadline_and_never_resurrect_a_dwell() {
+    let mut edges = gate(Mode::Dwell);
+    for minutes in [5, 15, 30] {
+        let (hit, p) = crossing(Edge::Right, 500.);
+        edges.consider(hit, &p, SCREEN, Point::new(1., 0.), 100);
+        assert!(edges.pause(minutes, 110));
+        let end = 110 + u64::from(minutes) * 60_000;
+        assert_eq!(edges.remaining_minutes(110), minutes);
+        assert!(!edges.pause(1, 111));
+        assert_eq!(edges.remaining_minutes(end - 1), 1);
+        assert_eq!(edges.remaining_minutes(end), 0);
+        assert!(edges.take_ready(280).is_none());
+        assert!(edges.pause(minutes, end));
+        assert!(edges.pause(0, end + 1));
+        assert_eq!(edges.remaining_minutes(end + 1), 0);
+    }
+}
+
+#[test]
 fn an_explicit_return_ignores_outside_samples_until_a_real_retreat() {
     let mut edges = gate(Mode::Free);
     for side in Edge::ALL {

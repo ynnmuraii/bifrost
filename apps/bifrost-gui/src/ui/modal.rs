@@ -194,7 +194,7 @@ fn draw_contents(
     dialog.set_clip_rect(reveal.intersect(full));
     dialog.spacing_mut().item_spacing = Vec2::ZERO;
 
-    header(dialog, pal, lang, modal, rect, actions);
+    header(dialog, pal, vm, modal, rect, actions);
     if let Some((galley, edge)) = clipboard_feedback {
         let top = rect.top() + HEAD_H;
         let painter = dialog.painter();
@@ -307,11 +307,12 @@ fn has_footer(modal: Modal) -> bool {
 fn header(
     ui: &mut egui::Ui,
     pal: &Palette,
-    lang: Lang,
+    vm: &ViewModel,
     modal: Modal,
     rect: Rect,
     actions: &mut Vec<Action>,
 ) {
+    let lang = vm.look.language;
     let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEAD_H));
     let painter = ui.painter().clone();
     painter.line_segment(
@@ -329,7 +330,64 @@ fn header(
         pal.accent_ink,
     );
     let tx = head.left() + 64.0;
-    let title_width = (head.max.x - 16.0 - 44.0 - 16.0 - tx).max(1.0);
+    let right = head.max.x - 76.;
+    let mut title_width = (right - tx).max(1.);
+    if modal == Modal::Settings && vm.gui_has(protocol::ipc::GuiFeature::DesktopControls) {
+        use bifrost_desktop::workspace::Workspace;
+        let status = vm
+            .status
+            .as_ref()
+            .expect("a current feature requires a status");
+        let paused = status.edge_pause_minutes > 0;
+        let top = if paused {
+            head.top() + 12.
+        } else {
+            head.center().y - 16.
+        };
+        let mut controls = ui.new_child(
+            UiBuilder::new()
+                .id_salt("edge-pause")
+                .max_rect(Rect::from_min_max(
+                    Pos2::new(right - 240., top),
+                    Pos2::new(right, head.bottom()),
+                ))
+                .layout(Layout::top_down(Align::Max)),
+        );
+        let button = widgets::notice_button(
+            &mut controls,
+            pal,
+            text(
+                lang,
+                if paused {
+                    Key::ResumeCrossings
+                } else {
+                    Key::PauseCrossings
+                },
+            ),
+            Kind::Plain,
+            !vm.silent,
+        )
+        .on_hover_text(text(lang, Key::ResumeCrossingsHint));
+        if paused {
+            if button.clicked() {
+                actions.push(Action::PauseEdges(0));
+            }
+            widgets::hint(&mut controls, pal, &Workspace(status).edge_note(lang));
+        } else {
+            egui::Popup::menu(&button).show(|ui| {
+                for minutes in Workspace::PAUSE_CHOICES {
+                    if ui
+                        .button(fill(lang, Key::PauseCrossingsFor, &[&minutes]))
+                        .clicked()
+                    {
+                        actions.push(Action::PauseEdges(minutes));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        title_width = (controls.min_rect().left() - 16. - tx).max(1.);
+    }
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         if modal == Modal::Audio && rect.width() < 520.0 {
             text(lang, Key::AudioDiagnostics)
@@ -1525,6 +1583,19 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
                 actions,
                 || Action::StopCore,
             );
+            if vm.gui_has(protocol::ipc::GuiFeature::DesktopControls)
+                && widgets::button(
+                    ui,
+                    pal,
+                    text(lang, Key::QuitDesktop),
+                    Kind::Link,
+                    !busy && !vm.silent,
+                )
+                .on_hover_text(text(lang, Key::QuitDesktopHint))
+                .clicked()
+            {
+                actions.push(Action::QuitDesktop);
+            }
         });
         if let Some(line) = &vm.settings.service.line {
             widgets::wrapped(ui, &line.line(lang), 13.0, fam::sans(), pal.ink);

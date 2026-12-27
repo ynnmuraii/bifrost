@@ -37,7 +37,10 @@ impl State {
         let lang = language_of(self.look_file.as_deref());
         let mut items = menu::items(self.status.as_ref(), self.topology.as_ref(), lang);
         let audio_items = self.audio.items(lang);
-        let end = items.len().saturating_sub(2);
+        let end = items
+            .iter()
+            .position(|item| item.action == Some(Action::Stop))
+            .unwrap_or_else(|| items.len().saturating_sub(2));
         items.splice(end..end, audio_items);
         items
     }
@@ -187,6 +190,7 @@ async fn worker(
                     }
                     frame = link.recv() => match frame {
                         Ok(frame) => match frame.msg {
+                            Some(Msg::QuitDesktop(_)) if frame.request_id==0=>return,
                             Some(Msg::Status(status)) => { state.send_modify(|s| s.status = Some(status)); }
                             Some(Msg::TopologyDoc(topology)) => { state.send_modify(|s| s.topology = Some(topology)); }
                             Some(msg) => {
@@ -205,6 +209,11 @@ async fn worker(
                     action = commands.recv() => {
                         let msg = match action {
                             Some(Action::Stop) => Some(Msg::Shutdown(wire::Shutdown {})),
+                            Some(Action::QuitDesktop)=>state.borrow().status.as_ref()
+                                .filter(|s|Workspace(s).desktop_controls()).map(|_|Msg::QuitDesktop(wire::QuitDesktop{})),
+                            Some(Action::PauseEdges(minutes))=>state.borrow().status.as_ref()
+                                .filter(|s|Workspace(s).desktop_controls() && (s.edge_pause_minutes>0)==(minutes==0))
+                                .map(|_|Msg::PauseEdges(wire::PauseEdges{minutes})),
                             // Recheck the latest snapshot without rebuilding a menu or reading gui.toml.
                             Some(Action::Switch(peer)) => state.borrow().status.as_ref()
                                 .filter(|s| Workspace(s).can_switch(&peer))

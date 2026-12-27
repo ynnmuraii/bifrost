@@ -1013,6 +1013,33 @@ fn settings_version_is_a_padded_bottom_row_in_both_languages_and_themes() {
 }
 
 #[test]
+fn resume_crossings_is_available_without_altering_game_mode() {
+    for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        let status = vm.status.as_mut().unwrap();
+        status.edge_pause_minutes = 14;
+        status.game_guard_mode = "always".into();
+        vm.local(&Action::ToggleModal(Modal::Settings));
+        let mut h = Harness::new();
+        h.frame(&vm, false, SIZE, Vec::new());
+        h.now += Duration::from_millis(500);
+        h.settle(&vm, false);
+        let at = text_position(
+            &mut h,
+            &vm,
+            ui_text::text(lang, ui_text::Key::ResumeCrossings),
+        );
+        let out = h.frame(&vm, false, SIZE, click_at(at)).output;
+        assert!(out.actions.contains(&Action::PauseEdges(0)));
+        assert!(!out
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SetGameGuard(_))));
+    }
+}
+
+#[test]
 fn settings_discovery_and_pairing_toggles_have_independent_stable_interactions() {
     for theme in [Theme::Dark, Theme::Light] {
         let mut vm = connected();
@@ -2907,6 +2934,7 @@ fn cached_map_reuses_stable_presentation_without_stale_focus_language_or_drag() 
         "language",
         "drag",
         "guard",
+        "pause",
         "version",
         "disconnect",
     ] {
@@ -2915,6 +2943,7 @@ fn cached_map_reuses_stable_presentation_without_stale_focus_language_or_drag() 
             "language" => vm.look.language = ui_text::Lang::En,
             "drag" => vm.editor.placement[0].x += 30.0,
             "guard" => vm.status.as_mut().unwrap().game_guard_reason = "fullscreen".into(),
+            "pause" => vm.status.as_mut().unwrap().edge_pause_minutes = 5,
             "version" => {
                 vm.app_versions.insert(PEER_NODE.into(), "999.0.0".into());
             }

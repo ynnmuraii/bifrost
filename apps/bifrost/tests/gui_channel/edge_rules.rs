@@ -4,6 +4,42 @@ use protocol::ipc::{self, gui_frame::Msg};
 use std::time::{Duration, Instant};
 
 #[test]
+fn pausing_prevents_an_automatic_lease_but_not_manual_switches_or_return() {
+    let _guard = common::serial();
+    let h = Harness::start_fault_controls(false, false);
+    h.wait_linked();
+    let mut ui = Window::open(&gui_endpoint_of(&h.a.root));
+    let pause = |ui: &mut Window, minutes| matches!(ui.request(Msg::PauseEdges(ipc::PauseEdges{minutes})),Msg::OpResult(r) if r.ok);
+    let before = ui.status();
+    for n in [5, 15, 30] {
+        assert!(pause(&mut ui, n));
+        assert_eq!(ui.status().edge_pause_minutes, n);
+    }
+    assert!(!pause(&mut ui, 2));
+    assert_eq!(ui.status().edge_pause_minutes, 30);
+    h.a.wait_dry_capture("Observe");
+    h.a.seed_dry_pointer(1650., 480.);
+    h.a.hold_dry_pointer(1920., 480.);
+    let old_clicks = h.a.dry_local_passthrough();
+    h.a.trigger_dry_click();
+    h.a.wait_for("only local clicks while paused", DEADLINE, |s| {
+        s.is_idle() && h.a.dry_local_passthrough() > old_clicks
+    })
+    .unwrap();
+    h.cycle();
+    assert!(pause(&mut ui, 0));
+    let after = ui.status();
+    assert_eq!(after.edge_pause_minutes, 0);
+    assert_eq!(after.game_guard_mode, before.game_guard_mode);
+    assert_eq!(after.clipboard_enabled, before.clipboard_enabled);
+    h.a.seed_dry_pointer(1650., 480.);
+    h.a.hold_dry_pointer(1920., 480.);
+    h.a.wait_for("the edge is live again", DEADLINE, |s| s.focus == "Remote")
+        .unwrap();
+    h.return_to_local();
+}
+
+#[test]
 fn edge_rules_live_on_the_source_and_do_not_block_explicit_or_emergency_return() {
     let _guard = common::serial();
     let (h, ()) = Harness::start_with(false, true, |a, b| {

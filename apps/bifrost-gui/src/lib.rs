@@ -136,7 +136,9 @@ pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
         Ok(()) => {
             // The close handler only lets the window go while the icon is up; this covers a
             // tray that died in between.
-            if !bifrost_desktop::tray_is_ready() {
+            if !app::QUIT_DESKTOP.load(std::sync::atomic::Ordering::Acquire)
+                && !bifrost_desktop::tray_is_ready()
+            {
                 if let Err(error) =
                     bifrost_desktop::start_tray(&tray_args, bifrost_desktop::TRAY_START_TIMEOUT)
                 {
