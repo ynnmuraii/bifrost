@@ -339,6 +339,19 @@ fn main() -> std::process::ExitCode {
             }
         } else {
             states.push((format!("{prefix}-main-{tag}"), mockup(theme, None, lang)));
+            let mut shortcuts = mockup(theme, Some(Modal::Keys), lang);
+            shortcuts.settings.editing_peer = Some(LAPTOP.clone());
+            if let Some(s) = &mut shortcuts.status {
+                s.members[1].editing_shortcuts = Some(
+                    config::shortcuts::Rules {
+                        paste: config::shortcuts::Direction::AddShift,
+                        redo: config::shortcuts::Direction::RemoveShift,
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            states.push((format!("{prefix}-shortcuts-{tag}"), shortcuts));
             let mut apps = mockup(theme, Some(Modal::Settings), lang);
             apps.settings.game_guard_apps_open = true;
             if let Some(s) = apps.status.as_mut() {
@@ -2090,6 +2103,8 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         pairing_maybe_removed: false,
         clipboard_enabled: Some(name != "LAPTOP"),
         pointer_profile: Some(config::PointerProfile::default().into()),
+        editing_shortcuts: None,
+        editing_conflict: false,
         pointer_trial_s: 0,
         files_enabled: online,
         node_id: id.to_owned(),
@@ -2128,6 +2143,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::Files as i32,
             ipc::GuiFeature::FileClipboard as i32,
             ipc::GuiFeature::AppEdges as i32,
+            ipc::GuiFeature::EditingShortcuts as i32,
         ],
         file_clipboard: true,
         keyboard: Some(ipc::KeyboardPreference {
@@ -2332,6 +2348,8 @@ fn with_vertical_peer(view: &ViewModel) -> Option<ViewModel> {
             pairing_maybe_removed: false,
             clipboard_enabled: None,
             pointer_profile: None,
+            editing_shortcuts: None,
+            editing_conflict: false,
             pointer_trial_s: 0,
             files_enabled: false,
             node_id: peer,

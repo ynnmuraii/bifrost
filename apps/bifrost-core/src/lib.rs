@@ -799,6 +799,7 @@ async fn run_async(
     session.set_keyboard_source(config.input.keyboard_mode, config.input.share_locks);
     session.set_file_source(config.files.enabled);
     session.set_pointer_source(config.input.pointer_profiles);
+    session.set_shortcut_source(config.input.editing_shortcuts);
     session.set_edge_source(
         config.input.edge_dwell_ms,
         config.input.edge_rules,

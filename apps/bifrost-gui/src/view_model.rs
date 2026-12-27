@@ -263,6 +263,7 @@ pub enum Request {
     Pointer(ipc::PointerOperation),
     EdgeRule,
     AppEdge,
+    EditingShortcuts,
     Profile,
     ActivityOwnership,
     Keyboard,
@@ -346,6 +347,7 @@ impl Request {
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
             Request::AppEdge => text(lang, Key::AppCrossings),
+            Request::EditingShortcuts => text(lang, Key::EditingShortcuts),
             Request::Profile => text(lang, Key::WorkspaceProfiles),
             Request::ActivityOwnership => text(lang, Key::ActivitySource),
             Request::Keyboard => text(lang, Key::InputLanguage),
@@ -812,6 +814,7 @@ pub struct Settings {
     pub system_reduced_motion: bool,
     /// Only the selected computer can consume this unsaved draft.
     pub pointer: Option<(String, config::PointerProfile)>,
+    pub editing_peer: Option<String>,
     pub files: files::Draft,
     /// What a clipboard toggle asked for, until `Status` shows it or the core refuses.
     pub clipboard_pending: Option<bool>,
@@ -1187,6 +1190,7 @@ impl ViewModel {
         }
         self.inflight.clear();
         self.profiles.disconnected();
+        self.settings.editing_peer = None;
         self.audio.reset();
         self.audio_player.replace_cards(Vec::new(), false);
         // History belongs to the lost core session, not to the last known status.
@@ -1263,6 +1267,7 @@ impl ViewModel {
                     | Request::Profile
                     | Request::EdgeRule
                     | Request::AppEdge
+                    | Request::EditingShortcuts
                     | Request::Pointer(ipc::PointerOperation::Save) => {
                         config::lock::ACQUIRE_TIMEOUT + REQUEST_TIMEOUT
                     }
@@ -1860,6 +1865,14 @@ impl ViewModel {
     /// `Status` is a response and an event, and both are the same fold.
     fn apply_status(&mut self, status: ipc::Status) {
         self.fold_transfer(&status);
+        if self
+            .settings
+            .editing_peer
+            .as_ref()
+            .is_some_and(|id| !status.members.iter().any(|p| &p.node_id == id))
+        {
+            self.settings.editing_peer = None;
+        }
         for member in &status.members {
             self.app_versions.insert(
                 member.node_id.clone(),
@@ -2316,6 +2329,7 @@ impl ViewModel {
                 | Request::SetDiscovery
                 | Request::SetPairingRequests
                 | Request::AppEdge
+                | Request::EditingShortcuts
                 | Request::SetGameGuard => {
                     let id = self.begin_request(Request::GetStatus, Instant::now());
                     self.outgoing.push((id, Msg::GetStatus(ipc::GetStatus {})));
@@ -2914,6 +2928,7 @@ impl ViewModel {
             }
             Action::Align(edit) => self.edit_alignment(edit),
             Action::EditName(draft) => self.settings.rename_draft.clone_from(draft),
+            Action::ChooseEditingPeer(id) => self.settings.editing_peer.clone_from(id),
             Action::EditPointer { peer, profile } => {
                 self.settings.pointer = Some((peer.clone(), *profile))
             }
@@ -3187,6 +3202,11 @@ pub enum Action {
     RenameComputer(String),
     SetEdgeRule(ipc::SetEdgeRule),
     SetAppEdge(ipc::AppEdge),
+    ChooseEditingPeer(Option<String>),
+    SetEditingShortcuts {
+        peer: String,
+        rules: config::shortcuts::Rules,
+    },
     SetActivityOwnership(bool),
     SetKeyboard(ipc::KeyboardPreference),
     File(files::Edit),
@@ -3447,6 +3467,13 @@ impl Action {
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
             Action::SetEdgeRule(edit) => (Request::EdgeRule, Msg::SetEdgeRule(edit.clone())),
             Action::SetAppEdge(edit) => (Request::AppEdge, Msg::SetAppEdge(edit.clone())),
+            Action::SetEditingShortcuts { peer, rules } => (
+                Request::EditingShortcuts,
+                Msg::SetEditingShortcuts(ipc::SetEditingShortcuts {
+                    peer_node_id: config::node_id_from_hex(peer)?.to_vec(),
+                    rules: Some((*rules).into()),
+                }),
+            ),
             Action::SetKeyboard(pref) => (Request::Keyboard, Msg::SetKeyboard(pref.clone())),
             Action::File(edit) => return edit.wire(),
             Action::SetActivityOwnership(enabled) => (
@@ -4818,6 +4845,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::SetPointer(_) => "SetPointer",
         Msg::SetEdgeRule(_) => "SetEdgeRule",
         Msg::SetAppEdge(_) => "SetAppEdge",
+        Msg::SetEditingShortcuts(_) => "SetEditingShortcuts",
         Msg::SetActivityOwnership(_) => "SetActivityOwnership",
         Msg::SetKeyboard(_) => "SetKeyboard",
         Msg::SetFiles(_) => "SetFiles",
@@ -4924,6 +4952,7 @@ fn code_label(lang: Lang, code: &str) -> String {
         "EDGE_NEEDS_KEY" => text(lang, Key::EdgeNeedsKey).to_owned(),
         "EDGE_RULE_LIMIT" => text(lang, Key::EdgeLimit).to_owned(),
         "APP_EDGE_LIMIT" => text(lang, Key::AppEdgeLimit).into(),
+        "SHORTCUT_RESERVED" => text(lang, Key::EditingConflict).into(),
         "BAD_APP_NAME" => text(lang, Key::AppBadName).into(),
         "POINTER_RANGE" => text(lang, Key::PointerRange).to_owned(),
         "POINTER_OFFLINE" => text(lang, Key::PointerOffline).to_owned(),
@@ -4956,6 +4985,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
         Request::AppEdge => text(lang, Key::AppEdgeSaved).into(),
+        Request::EditingShortcuts => text(lang, Key::EditingSaved).into(),
         Request::CopyFile => text(lang, Key::FileCopyConfirmed).into(),
         Request::ReadFile | Request::Profile => request.label(lang).to_owned(),
         Request::Files

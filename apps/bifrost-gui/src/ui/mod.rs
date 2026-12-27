@@ -35,6 +35,7 @@ mod phantom;
 mod profiles;
 mod rename;
 mod setup;
+mod shortcuts;
 mod theme;
 mod theme_wave;
 mod update;

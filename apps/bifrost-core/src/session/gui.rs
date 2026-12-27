@@ -291,6 +291,8 @@ impl Session {
                         .filter(|_| connected)
                         .and_then(|info| info.clipboard_enabled),
                     pointer_profile: Some(self.pointer.saved(record.node_id).into()),
+                    editing_shortcuts: self.shortcuts.saved(record.node_id),
+                    editing_conflict: self.shortcuts.conflict(record.node_id),
                     pointer_trial_s: self.pointer.remaining(record.node_id, self.now_ms()),
                     files_enabled: connected && self.files.available(&record.node_id),
                     is_owner: owner == Some(record.node_id),
@@ -336,6 +338,7 @@ impl Session {
                 ipc::GuiFeature::Files as i32,
                 ipc::GuiFeature::FileClipboard as i32,
                 ipc::GuiFeature::AppEdges as i32,
+                ipc::GuiFeature::EditingShortcuts as i32,
             ],
             files_enabled: self.files.enabled,
             file_transfer: self.files.report(),
@@ -984,6 +987,10 @@ impl Session {
             Msg::SetEdgeRule(request) => {
                 self.checked_preference(request_id, out, self.edge_edit(&request))
                     .await
+            }
+            Msg::SetEditingShortcuts(request) => {
+                self.checked_preference(request_id, out, self.edit_shortcuts(request))
+                    .await;
             }
             Msg::SetAppEdge(request) => {
                 self.checked_preference(request_id, out, self.app_edge_edit(request))

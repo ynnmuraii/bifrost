@@ -51,6 +51,7 @@ mod pair_requests;
 /// The pairing window and its ceremonies (ALPN `pair/1` on the link listener).
 mod pairing;
 mod pointer;
+mod shortcuts;
 #[cfg(test)]
 mod test_support;
 mod transition_retry;
@@ -768,6 +769,7 @@ pub struct Session {
     /// The receiver's active keyboard layout while a lease is remote (`ActiveLayout`).
     active_layout: String,
     keyboard: keyboard::Keyboard,
+    shortcuts: shortcuts::Shortcuts,
     files: files::Files,
     /// The last pairing refusal, for `Status.last_error_code`.
     pairing_error: Option<String>,
@@ -958,6 +960,7 @@ impl Session {
             portal_state: String::new(),
             active_layout: String::new(),
             keyboard: keyboard::Keyboard::default(),
+            shortcuts: shortcuts::Shortcuts::default(),
             files: files::Files::default(),
             last_agent_inject_log: None,
             last_input_flow_log: None,
@@ -1712,6 +1715,10 @@ impl Session {
             _ => {}
         }
         let outputs = self.router.handle(now, input);
+        let source = self.remote_input_lease();
+        if previous_source != source {
+            self.shortcuts.enter(source.map(|(node, _)| node));
+        }
         if phase != self.router.focus() || !self.router.is_owner() {
             self.edges.cancel();
         }
@@ -1728,7 +1735,7 @@ impl Session {
                     } if *leaving == lease_id
                 )
             });
-            if previous_source != self.remote_input_lease() && !normal_leave {
+            if previous_source != source && !normal_leave {
                 if let Some(handle) = self.manager.handle(&peer).await {
                     handle.abort_input_lease(lease_id);
                 }
@@ -4788,6 +4795,7 @@ impl Session {
             }
             let mut frozen = freeze_capture_run(segment, self.remote_pointer.as_ref());
             self.pointer.scroll(&mut frozen);
+            self.shortcuts.project(&mut frozen);
             self.forward_captured(frozen).await;
         }
     }

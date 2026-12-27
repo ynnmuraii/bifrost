@@ -54,6 +54,8 @@ pointer_gain = 1.0
 # Индивидуальная скорость и прокрутка задаются в свойствах второго экрана.
 # [input.pointer_profiles."<id>"]: motion_percent, scroll_percent (25–400),
 # match_distance, reverse_vertical, reverse_horizontal (по умолчанию false).
+# [input.editing_shortcuts."<id>"]: copy, paste, redo — off (по умолчанию),
+# add_shift или remove_shift. Меняется только ввод на выбранном компьютере.
 edge_dwell_ms = 0                    # задержка у края против случайного перехода
 # app_edges = { "editor.exe" = "smart", "game.exe" = "blocked" }
 # Только для приложения на этом компьютере (имя exe или WM_CLASS в нижнем регистре).

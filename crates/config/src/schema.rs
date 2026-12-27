@@ -1016,6 +1016,9 @@ pub struct InputConfig {
     /// Per-user preference keyed only by the authenticated destination's hex id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pointer_profiles: BTreeMap<String, PointerProfile>,
+    /// Limited editing-key equivalents per authenticated destination.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub editing_shortcuts: BTreeMap<String, crate::shortcuts::Rules>,
     /// Dwell time at an edge before crossing, to avoid accidental transitions.
     #[serde(default)]
     pub edge_dwell_ms: u32,
@@ -1056,6 +1059,7 @@ impl Default for InputConfig {
             hotkeys: HotkeyBindings::default(),
             pointer_gain: default_pointer_gain(),
             pointer_profiles: BTreeMap::new(),
+            editing_shortcuts: BTreeMap::new(),
             edge_dwell_ms: 0,
             edge_rules: Vec::new(),
             app_edges: BTreeMap::new(),
@@ -1102,6 +1106,15 @@ impl InputConfig {
                 "invalid application rules",
                 "up to 16 lowercase application identifiers and a non-free crossing mode",
             ));
+        }
+        for id in self.editing_shortcuts.keys() {
+            if crate::node_id_from_hex(id).is_none() || id.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(ConfigError::invalid(
+                    "input.editing_shortcuts",
+                    id,
+                    "a lowercase node id",
+                ));
+            }
         }
         for (id, profile) in &self.pointer_profiles {
             if crate::node_id_from_hex(id).is_none()

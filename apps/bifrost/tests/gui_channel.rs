@@ -26,6 +26,8 @@ mod files;
 #[cfg(target_os = "linux")]
 #[path = "gui_channel/native_marks.rs"]
 mod native_marks;
+#[path = "gui_channel/shortcuts.rs"]
+mod shortcuts;
 
 use std::time::{Duration, Instant};
 

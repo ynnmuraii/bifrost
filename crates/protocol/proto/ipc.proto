@@ -410,6 +410,7 @@ message GuiFrame {
     FileClipboardRequest file_clipboard_request = 96;
     FileSelection file_selection = 97;
     AppEdge set_app_edge = 98;
+    SetEditingShortcuts set_editing_shortcuts = 99;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -464,6 +465,7 @@ enum GuiFeature {
   GUI_FEATURE_FILES = 13;
   GUI_FEATURE_FILE_CLIPBOARD = 14;
   GUI_FEATURE_APP_EDGES = 15;
+  GUI_FEATURE_EDITING_SHORTCUTS = 16;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -497,6 +499,15 @@ message EdgePolicy {
 message SetEdgeRule { string link_id = 1; uint64 revision = 2; bytes author = 3; EdgePolicy policy = 4; }
 // Source-local basename or WM_CLASS only. "inherit" deletes an override.
 message AppEdge { string app = 1; string mode = 2; }
+
+// Source-only, applies on the next entry to this trusted computer. No macros.
+enum ShortcutDirection {
+  SHORTCUT_DIRECTION_OFF = 0;
+  SHORTCUT_DIRECTION_ADD_SHIFT = 1;
+  SHORTCUT_DIRECTION_REMOVE_SHIFT = 2;
+}
+message EditingShortcuts { ShortcutDirection copy = 1; ShortcutDirection paste = 2; ShortcutDirection redo = 3; }
+message SetEditingShortcuts { bytes peer_node_id = 1; EditingShortcuts rules = 2; }
 message SetActivityOwnership { bool enabled = 1; }
 message KeyboardPreference { string mode = 1; bool locks = 2; } // independent, indicate, share
 message SetFiles { bool enabled = 1; }
@@ -699,6 +710,8 @@ message MemberStatus {
   PointerProfile pointer_profile = 10; // last saved, independent of temporary trials
   uint32 pointer_trial_s = 11;
   bool files_enabled = 12; // peer has opted in on this connection only
+  EditingShortcuts editing_shortcuts = 13; // absent: no mappings
+  bool editing_conflict = 14; // a local Bifrost shortcut takes precedence
 }
 
 // Source-local observations only; never sent over the network.

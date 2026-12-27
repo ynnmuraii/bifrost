@@ -172,6 +172,17 @@ impl Dry {
         }
     }
 
+    pub(super) fn record_release(&self, released: &super::Released) {
+        if let Some(dir) = &self.control_dir {
+            if released.keys != 0 || released.buttons != 0 {
+                let counts = format!("{} {}", released.keys, released.buttons);
+                if let Err(error) = write_control(&dir.join("released-counts.txt"), &counts) {
+                    tracing::warn!(%error, "cannot record dry release counts");
+                }
+            }
+        }
+    }
+
     pub(super) async fn poll_control(&mut self) -> Option<InputEvent> {
         let dir = self.control_dir.as_ref()?;
         // File-only HID input for process tests; the dry backend never installs OS hooks.
@@ -193,7 +204,10 @@ impl Dry {
                 })
                 .collect();
             if let Some(keys) = keys {
-                if std::fs::remove_file(keys_path).is_ok() && self.capturing {
+                // The caller only polls while armed. Observe must see physical
+                // ups after an emergency; ending a lease releases synthetic
+                // holds, not keys the person is still physically holding.
+                if std::fs::remove_file(keys_path).is_ok() {
                     self.motion.extend(keys.into_iter().map(Some));
                 }
             }

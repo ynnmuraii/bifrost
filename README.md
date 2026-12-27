@@ -371,6 +371,8 @@ The last adopted owner and the highest observed claim number are saved separatel
 
 The input lease defaults to `timing.lease_ttl_ms = 1000` (allowed range 300–1000 ms). Challenges run every `min(TTL/5, 100 ms)`, or 100 ms by default. This fixed budget accommodates a 500 ms TCP stall when renewals resume in time; it cannot guarantee survival through unlimited loss. There is no grace period or adaptive extension: core and agent deadlines stay anchored to challenge issuance plus TTL. The control-return bound is TTL + 100 ms scheduling allowance (1100 ms by default); repeat guard (150 ms) and agent core-silence timeout (300 ms) are unchanged.
 
+**Keys → Shortcuts by computer** lets you choose a trusted destination and change the physical shortcuts for copy (Ctrl+C or Ctrl+Shift+C), paste (Ctrl+V or Ctrl+Shift+V) and redo (Ctrl+Y or Ctrl+Shift+Z) in either direction. Everything is unchanged by default. Choose only the shortcuts the destination apps expect. A rule applies on the next crossing to that computer. It does not remap local input or other computers, and a conflicting Bifrost hotkey always wins. Releasing Ctrl early or pressing another key ends the mapped chord before that new event.
+
 ### Input reliability in 0.4.0
 
 The newest absolute pointer position is kept outside the bounded input queue, rather than dropping it when that queue is full. A button, key or wheel event freezes the preceding position first; discrete events and lease boundaries keep their order. Pending motion is cleared at lease end and cannot carry into another lease.

@@ -1744,6 +1744,77 @@ fn settings_version_is_a_padded_bottom_row_in_both_languages_and_themes() {
 }
 
 #[test]
+fn editing_shortcuts_are_addressed_by_identity_and_reflect_only_confirmed_mappings() {
+    use ui_text::{text, Key};
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.reduce_motion = true;
+        vm.look.language = lang;
+        vm.modal = Some(Modal::Keys);
+        let mut s = status_with("LOCAL");
+        s.features
+            .retain(|v| *v != ipc::GuiFeature::EditingShortcuts as i32);
+        vm.apply(event(Msg::Status(s.clone())));
+        let mut h = Harness::new();
+        assert!(!shows(
+            &h.settle(&vm, false),
+            text(lang, Key::EditingChoose)
+        ));
+        s.features.push(ipc::GuiFeature::EditingShortcuts as i32);
+        vm.apply(event(Msg::Status(s.clone())));
+        let frame = h.settle(&vm, false);
+        assert!(shows(&frame, text(lang, Key::EditingChoose)));
+        // The same name is also on the background map under the scrim.
+        let pos = frame
+            .visible_texts
+            .iter()
+            .rev()
+            .find(|(t, _)| t == "linux-box")
+            .expect("visible destination in Keys")
+            .1
+            .center();
+        let actions = h.frame(&vm, false, SIZE, click_at(pos)).output.actions;
+        assert_eq!(
+            actions,
+            vec![Action::ChooseEditingPeer(Some(PEER_NODE.into()))]
+        );
+        vm.local(&actions[0]);
+        h.settle(&vm, false);
+        let at = text_position(&mut h, &vm, "Ctrl+V → Ctrl+Shift+V");
+        let actions = h.frame(&vm, false, SIZE, click_at(at)).output.actions;
+        assert_eq!(actions.len(), 1);
+        let Some((_, Msg::SetEditingShortcuts(set))) = actions[0].wire() else {
+            panic!("expected a local shortcut change")
+        };
+        assert_eq!(
+            set.peer_node_id,
+            config::node_id_from_hex(PEER_NODE).unwrap()
+        );
+        assert_eq!(
+            set.rules.unwrap().paste,
+            ipc::ShortcutDirection::AddShift as i32
+        );
+        assert!(vm.status.as_ref().unwrap().members[1]
+            .editing_shortcuts
+            .is_none());
+        s.members[1].editing_shortcuts = set.rules;
+        s.members[1].editing_conflict = true;
+        vm.apply(event(Msg::Status(s.clone())));
+        assert!(shows(
+            &h.settle(&vm, false),
+            text(lang, Key::EditingConflict)
+        ));
+        s.members[1].node_id = "cc".repeat(32);
+        vm.apply(event(Msg::Status(s)));
+        assert!(vm.settings.editing_peer.is_none());
+        assert!(!shows(
+            &h.settle(&vm, false),
+            text(lang, Key::EditingConflict)
+        ));
+    }
+}
+
+#[test]
 fn keyboard_preferences_are_local_and_sharing_never_enables_locks_by_default() {
     use ui_text::{text, Key};
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {

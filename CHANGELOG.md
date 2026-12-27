@@ -37,6 +37,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - The map waits for the control computer to be ready before accepting a move, so a first edit during startup no longer gets stranded as an offline change.
 - Quiet, private desktop alerts for incoming requests and recovery failures. Clicking an alert opens Bifrost without accepting anything.
 - Choose how the pointer crosses screen edges by active application on Windows and X11. App rules never relax a protected edge or game mode.
+- Opt in separately to copy, paste and redo shortcut changes for a chosen computer. Local input and emergency controls keep their bindings.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -72,6 +73,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - При запуске карта ждёт, пока станет известно, какой компьютер принимает изменения. Первая перестановка экранов больше не попадает из-за этого в очередь несохранённых правок.
 - Тихие системные уведомления о входящих запросах и сбоях восстановления. Нажатие открывает Bifrost, но ничего не подтверждает.
 - В Windows и X11 переходы можно настроить по активному приложению. Правило не ослабляет защиту краёв и игровой режим.
+- Для каждого компьютера можно отдельно настроить сочетания копирования, вставки и повтора действия. Местный ввод и аварийный возврат не меняются.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

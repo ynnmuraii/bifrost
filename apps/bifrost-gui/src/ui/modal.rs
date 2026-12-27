@@ -144,7 +144,12 @@ fn draw_contents(
     let clipboard_feedback = vm
         .outcome
         .as_ref()
-        .filter(|_| matches!(modal, Modal::Clip | Modal::Files | Modal::Profiles))
+        .filter(|_| {
+            matches!(
+                modal,
+                Modal::Clip | Modal::Files | Modal::Profiles | Modal::Keys
+            ) || (modal == Modal::Settings && vm.settings.game_guard_apps_open)
+        })
         .map(|outcome| {
             (
                 painter.layout(
@@ -876,6 +881,7 @@ fn keys_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
         });
     }
     keyboard_language(ui, pal, vm, actions);
+    super::shortcuts::show(ui, pal, vm, actions);
     let id = egui::Id::new("hotkey-editor");
     let mut editor = ui
         .ctx()

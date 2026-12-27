@@ -10,6 +10,7 @@ use crate::gui::Replies;
 pub(super) enum Edit {
     Rename(String),
     Pointer(NodeId, config::PointerProfile),
+    Shortcuts(NodeId, config::shortcuts::Rules),
     Edge(Box<config::edge::Rule>),
     AppEdge(String, Option<config::edge::Mode>),
     Activity(bool),
@@ -38,6 +39,14 @@ impl Edit {
                 &mut config.input.edge_rules,
                 config::edge::Policy::from_dwell(config.input.edge_dwell_ms),
             ),
+            Self::Shortcuts(node, rules) => {
+                let key = crate::command::node_id_hex(node);
+                if *rules == config::shortcuts::Rules::default() {
+                    config.input.editing_shortcuts.remove(&key);
+                } else {
+                    config.input.editing_shortcuts.insert(key, *rules);
+                }
+            }
             Self::Pointer(node, profile) => {
                 let key = crate::command::node_id_hex(node);
                 if *profile == config::PointerProfile::default() {
@@ -78,6 +87,7 @@ impl Session {
             let error = match &edit {
                 Edit::Rename(_) => "RENAME_WRITE",
                 Edit::Pointer(..)
+                | Edit::Shortcuts(..)
                 | Edit::Edge(_)
                 | Edit::AppEdge(..)
                 | Edit::Activity(_)
@@ -121,6 +131,7 @@ impl Session {
                 self.publish_workspace_info().await;
             }
             Some(Edit::Pointer(peer, profile)) => self.pointer.applied(peer, profile),
+            Some(Edit::Shortcuts(peer, rules)) => self.shortcuts.applied(peer, rules),
             Some(Edit::Edge(rule)) => self.edge_saved(*rule),
             Some(Edit::AppEdge(app, mode)) => self.app_edge_saved(app, mode),
             Some(Edit::Files(enabled)) => {

@@ -1205,6 +1205,41 @@ fn pointer_preferences_are_optional_for_older_windows_and_only_in_local_ipc() {
 }
 
 #[test]
+fn editing_shortcuts_are_absent_on_legacy_cores_and_local_to_the_sending_window() {
+    use prost::Message;
+    assert!(!ipc::Status::decode([0x20, 1].as_slice())
+        .unwrap()
+        .features
+        .contains(&(ipc::GuiFeature::EditingShortcuts as i32)));
+    let member = ipc::MemberStatus::decode([0x18, 1].as_slice()).unwrap();
+    assert!(member.editing_shortcuts.is_none() && !member.editing_conflict);
+    let rules = ipc::EditingShortcuts {
+        copy: 1,
+        paste: 2,
+        redo: 0,
+    };
+    let request = ipc::GuiFrame {
+        msg: Some(ipc::gui_frame::Msg::SetEditingShortcuts(
+            ipc::SetEditingShortcuts {
+                peer_node_id: vec![0x11; 32],
+                rules: Some(rules),
+            },
+        )),
+        ..Default::default()
+    };
+    assert_eq!(&request.encode_to_vec()[..2], &[0x9a, 6]);
+    round_trip(Channel::Ipc, request);
+    let report = ipc::MemberStatus {
+        editing_shortcuts: Some(rules),
+        editing_conflict: true,
+        ..Default::default()
+    };
+    assert_eq!(report.encode_to_vec()[0], 0x6a);
+    assert!(report.encode_to_vec().ends_with(&[0x70, 1]));
+    round_trip(Channel::Ipc, report);
+}
+
+#[test]
 fn application_edges_stay_local_and_an_old_status_has_no_implicit_rule() {
     use prost::Message;
     let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();

@@ -40,6 +40,7 @@ impl Session {
     }
     pub fn set_hotkeys_source(&mut self, hotkeys: config::HotkeyBindings) {
         self.hotkey_status = bindings(&hotkeys);
+        self.shortcuts.reserve(&hotkeys);
         self.hotkeys = hotkeys.clone();
         #[cfg(feature = "audio")]
         if let Some(audio) = &self.audio {
@@ -159,6 +160,7 @@ impl Session {
             .await;
             if matches!(saved, Ok(Ok(()))) {
                 self.hotkeys = pending.wanted;
+                self.shortcuts.reserve(&self.hotkeys);
                 self.edges.cancel();
                 #[cfg(feature = "audio")]
                 if let Some(audio) = &self.audio {

@@ -75,6 +75,7 @@ pub mod paths;
 pub mod relocate;
 pub mod save;
 pub mod schema;
+pub mod shortcuts;
 pub mod topology;
 
 pub use audio::{

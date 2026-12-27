@@ -714,6 +714,7 @@ impl Backend {
                     buttons: dry.synthetic.buttons.len() as u32,
                 };
                 dry.synthetic = Default::default();
+                dry.record_release(&released);
                 Ok(released)
             }
             #[cfg(windows)]
