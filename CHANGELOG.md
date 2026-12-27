@@ -13,6 +13,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Matching edge marks appear on supported screens during setup. **Find cursor** highlights the active pointer on Windows and X11 without moving it or taking focus. Use the tray or assign a shortcut in **Keys**.
 - High-polling mice can send buffered motion in short bursts. Clicks and both scroll axes keep their position in the event stream.
 - Adjust pointer speed, match physical travel and change scrolling for each computer. Try a change for 45 seconds before saving.
+- On X11 the pointer no longer sticks at the source monitor’s edge while controlling a larger desktop.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -24,6 +25,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Во время настройки на совместимых экранах появляются метки. «Найти курсор» подсвечивает активный указатель в Windows и X11 без перемещения и смены фокуса. Используйте трей или назначьте сочетание в «Клавишах».
 - Движение мыши с высокой частотой опроса передаётся короткими сериями. Положение кликов и порядок прокрутки по обеим осям сохраняются.
 - Для каждого компьютера можно подобрать скорость указателя, учесть размер экранов и изменить направление прокрутки по каждой оси. Перед сохранением есть 45 секунд на пробу.
+- В X11 при управлении большим экраном указатель больше не упирается в границу исходного рабочего стола.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

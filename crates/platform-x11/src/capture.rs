@@ -28,8 +28,8 @@
 //! screen centre once it drifts further than [`RECENTER_THRESHOLD_PX`] from it,
 //! counting the warps in [`X11Capture::recenter_count`]. The caller never sees the
 //! warp: the reported position is an *integrated* logical position accumulated
-//! from the raw deltas (clamped to the root geometry), so the remote cursor keeps
-//! moving even though the local one snapped back. Observe-only mode never warps —
+//! from the raw deltas, unconstrained by the size of the source desktop. Releasing
+//! the grab seeds observation from the actual root cursor. Observe-only never warps —
 //! moving the user's pointer around while merely observing would be hostile.
 //!
 //! The alternative considered was confining the pointer to a 1x1 `InputOnly`
@@ -635,7 +635,16 @@ impl X11Capture {
 
     /// Checks both native releases. Failed cleanup retains grab evidence for retry.
     pub fn ungrab(&mut self) -> Result<(), X11Error> {
-        self.drop_grabs().map(|_| ())
+        let was_grabbed = self.grab_active;
+        self.drop_grabs()?;
+        if was_grabbed {
+            // The virtual source may now be far outside the root; it cannot
+            // seed Observe or a single local step could immediately re-enter.
+            let position = self.pointer_position()?;
+            self.integrated = position;
+            self.local = position;
+        }
+        Ok(())
     }
 
     /// Waits for the next captured event.
@@ -904,13 +913,17 @@ impl X11Capture {
         if dx == 0.0 && dy == 0.0 {
             return None;
         }
-        self.integrated = clamp_position(
-            Position::new(self.integrated.x + dx, self.integrated.y + dy),
-            self.root_width,
-            self.root_height,
-        );
-        self.local = Position::new(self.local.x + dx, self.local.y + dy);
-        self.recenter_if_needed();
+        let next = Position::new(self.integrated.x + dx, self.integrated.y + dy);
+        if self.grab_active {
+            // Core takes differences in this coordinate system. Clipping to
+            // the source edge would erase every further step into the peer.
+            self.integrated = next;
+            self.local = Position::new(self.local.x + dx, self.local.y + dy);
+            self.recenter_if_needed();
+        } else {
+            self.integrated = clamp_position(next, self.root_width, self.root_height);
+            self.local = self.integrated;
+        }
         Some(CapturedEvent::Input(InputEvent::PointerAbsolute(
             self.integrated,
         )))
@@ -983,13 +996,8 @@ impl X11Capture {
         Some(event)
     }
 
-    /// Warps the cursor back to the screen centre when it drifted too far.
-    ///
-    /// Only while grabbed: observe-only must not move the user's pointer.
+    /// Called only while grabbed; observing must never move the user's pointer.
     fn recenter_if_needed(&mut self) {
-        if !self.grab_active {
-            return;
-        }
         let centre = screen_centre(self.root_width, self.root_height);
         if !needs_recenter(self.local, centre, RECENTER_THRESHOLD_PX) {
             return;
@@ -1246,6 +1254,55 @@ mod boundary_tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn grabbed_motion_crosses_the_entire_source_then_observe_resumes_at_the_server_cursor() {
+        let Some(_native) = isolated_native_test() else {
+            return;
+        };
+        let mut capture = X11Capture::new(CaptureKind::Observe).unwrap();
+        let delta = |dx, dy| xinput::RawMotionEvent {
+            valuator_mask: vec![3],
+            axisvalues: [dx, dy]
+                .map(|integral| xinput::Fp3232 { integral, frac: 0 })
+                .into(),
+            ..Default::default()
+        };
+        let (w, h) = capture.root_size();
+        let step = i32::from(w.max(h)) + 256;
+        let observed = capture.pointer_position().unwrap();
+        let motion = |capture: &mut X11Capture, dx, dy| {
+            let Some(CapturedEvent::Input(InputEvent::PointerAbsolute(point))) =
+                capture.capture_motion(&delta(dx, dy))
+            else {
+                panic!("expected pointer sample")
+            };
+            point
+        };
+        assert_eq!(
+            motion(&mut capture, step, -step),
+            Position::new(f64::from(w - 1), 0.0)
+        );
+        assert_eq!(capture.pointer_position().unwrap(), observed);
+        capture.grab().unwrap();
+        let start = capture.integrated_position();
+        let beyond = motion(&mut capture, step, -step);
+        assert!(beyond.x > f64::from(w) && beyond.y < 0.0);
+        assert!(capture.recenter_count() > 0);
+        let further = motion(&mut capture, 7, -4);
+        assert_eq!(further, Position::new(beyond.x + 7.0, beyond.y - 4.0));
+        assert_eq!(motion(&mut capture, -step - 7, step + 4), start);
+        let reverse = motion(&mut capture, -step, step);
+        assert!(reverse.x < 0.0 && reverse.y > f64::from(h));
+        capture.ungrab().unwrap();
+        let local = capture.pointer_position().unwrap();
+        assert_eq!(capture.integrated_position(), local);
+        assert_eq!(
+            motion(&mut capture, 1, 1),
+            Position::new(local.x + 1.0, local.y + 1.0)
+        );
+        assert_eq!(capture.pointer_position().unwrap(), local);
     }
 
     #[test]
