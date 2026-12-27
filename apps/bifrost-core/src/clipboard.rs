@@ -365,6 +365,15 @@ pub enum Inbound {
     },
 }
 
+/// What survives a closed listener: replay counters and reservations still
+/// owned by the agent, never offers, queued transfers or the last payload.
+pub(crate) struct Standby {
+    pub(crate) source: cb::Source,
+    received: BTreeMap<NodeId, ReceivedSession>,
+    reservations: Arc<std::sync::Mutex<BTreeMap<u64, (cb::ContentKind, u64)>>>,
+    next_verification: u64,
+}
+
 /// The core-side clipboard endpoint: the coordinator and the handle to its runtime.
 pub struct Clipboard {
     settings: Settings,
@@ -728,16 +737,23 @@ impl Clipboard {
 
     /// Closes the listener and joins every runtime task without changing the OS clipboard.
     ///
-    /// Offered and partially received payloads are discarded. The source is returned so the
-    /// session can preserve origin versions and echo suppression across opt-in restarts.
-    pub async fn stop(self) -> cb::Source {
+    /// Offered and partially received payloads are discarded. Restarting a listener
+    /// does not authorize replaying an old transfer from the same peer session.
+    pub(crate) async fn stop(self) -> Standby {
         self.runtime.stop().await;
-        self.source
+        Standby {
+            source: self.source,
+            received: self.received,
+            reservations: self.reservations,
+            next_verification: self.next_verification,
+        }
     }
 
-    /// Restores the session's source state after restarting the clipboard runtime.
-    pub fn restore_source(&mut self, source: cb::Source) {
-        self.source = source;
+    pub(crate) fn restore(&mut self, standby: Standby) {
+        self.source = standby.source;
+        self.received = standby.received;
+        self.reservations = standby.reservations;
+        self.next_verification = standby.next_verification;
     }
 
     /// Moves the listener without losing source versions, authenticated replay state or carry.

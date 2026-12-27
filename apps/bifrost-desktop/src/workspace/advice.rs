@@ -108,7 +108,9 @@ impl Workspace<'_> {
             };
             emit(&fill(lang, key, &[&self.peer_name(peer, lang)]), action);
         }
-        if local_off {
+        if let Some(note) = self.clipboard_pause_note(lang) {
+            emit(&note, Some(Remedy::Clipboard));
+        } else if local_off {
             if no_clip {
                 emit(text(lang, Key::AdviceClipMissing), None);
             } else {

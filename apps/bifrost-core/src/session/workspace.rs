@@ -126,10 +126,8 @@ impl Session {
         };
         let info = wire::WorkspaceInfo {
             display_name: protocol::sanitize_system_name(&self.display_name),
-            clipboard_enabled: self
-                .capabilities
-                .text_clipboard
-                .then_some(self.clipboard_settings.enabled),
+            clipboard_enabled: (self.capabilities.text_clipboard && self.clipboard_pause.is_none())
+                .then_some(self.clipboard.is_some()),
         };
         // A disappearing link is not a failed local save; the next link gets a fresh snapshot.
         let _ = link.send_workspace_info(info);

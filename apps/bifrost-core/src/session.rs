@@ -715,7 +715,8 @@ pub struct Session {
     portal_policy_generation: Option<u64>,
     clipboard_listen: std::net::SocketAddr,
     /// Preserve per-origin versions and echo history while the network runtime is off.
-    clipboard_source: Option<clipboard::Source>,
+    clipboard_standby: Option<crate::clipboard::Standby>,
+    clipboard_pause: Option<gui::ClipboardPause>,
     /// Live input-link bindings replayed when clipboard sharing is enabled.
     clipboard_links: BTreeMap<NodeId, ClipboardLink>,
     /// Session-only transferred texts; never persisted with configuration or diagnostics.
@@ -923,7 +924,8 @@ impl Session {
             clipboard_settings,
             portal_policy_generation: None,
             clipboard_listen,
-            clipboard_source: None,
+            clipboard_standby: None,
+            clipboard_pause: None,
             clipboard_links: BTreeMap::new(),
             clipboard_history: crate::clipboard_history::History::default(),
             clipboard_follow: clipboard_follow::State::default(),
@@ -1502,6 +1504,9 @@ impl Session {
             self.service_cues();
             self.service_pointer();
             self.service_edge().await;
+            if self.clipboard_pause.is_some() {
+                self.service_clipboard_pause(self.now_ms()).await;
+            }
             // A high-rate mouse must not rebuild the whole tray/map snapshot per sample.
             // Focus changes and all control turns bypass the presentation cadence.
             if !input_only
@@ -1615,6 +1620,9 @@ impl Session {
         }
         if let Some(hold) = &self.clipboard_follow.hold {
             deadline = deadline.min(hold.deadline);
+        }
+        if let Some(gui::ClipboardPause::Until(until)) = self.clipboard_pause {
+            deadline = deadline.min(until);
         }
         if let Some(due) = self.clipboard_follow.copy_deadline() {
             deadline = deadline.min(due);

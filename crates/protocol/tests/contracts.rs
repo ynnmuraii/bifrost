@@ -1141,8 +1141,24 @@ fn edge_rules_and_local_pressure_require_new_endpoints_and_leave_old_defaults_al
 fn desktop_control_ipc_keeps_legacy_shutdown_separate_and_pause_off_by_default() {
     use ipc::gui_frame::Msg;
     use prost::Message;
+    let paused = ipc::Status {
+        clipboard_pause_minutes: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(paused.encode_to_vec(), [0xa0, 3, 0]);
     let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
     assert_eq!(old.edge_pause_minutes, 0);
+    assert_eq!(old.clipboard_pause_minutes, None);
+    assert!(!old
+        .features
+        .contains(&(ipc::GuiFeature::PauseClipboard as i32)));
+    round_trip(
+        Channel::Ipc,
+        ipc::Status {
+            clipboard_pause_minutes: Some(0),
+            ..Default::default()
+        },
+    );
     assert!(!old.features.contains(&(ipc::GuiFeature::HistoryAck as i32)));
     assert!(!old
         .features
@@ -1150,6 +1166,10 @@ fn desktop_control_ipc_keeps_legacy_shutdown_separate_and_pause_off_by_default()
     for (tag, command) in [
         (0xb2, Msg::PauseEdges(ipc::PauseEdges { minutes: 15 })),
         (0xba, Msg::QuitDesktop(ipc::QuitDesktop {})),
+        (
+            0xc2,
+            Msg::PauseClipboard(ipc::PauseClipboard { minutes: 30 }),
+        ),
     ] {
         let frame = ipc::GuiFrame {
             msg: Some(command),

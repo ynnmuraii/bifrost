@@ -897,6 +897,10 @@ fn clip_body(
     let lang = vm.look.language;
     let pending = vm.settings.clipboard_pending;
     let on = pending.unwrap_or_else(|| vm.status.as_ref().is_some_and(|s| s.clipboard_enabled));
+    let paused = vm
+        .status
+        .as_ref()
+        .is_some_and(|s| s.clipboard_pause_minutes.is_some());
     // A backend that cannot deliver the clipboard is told so by the core: the toggle is then
     // not offered at all, because a switch that does nothing is worse than no switch.
     let missing = vm.capability_missing("TEXT_CLIPBOARD");
@@ -911,15 +915,32 @@ fn clip_body(
     let editable =
         vm.connection.is_connected() && pending.is_none() && !missing && !changing_portal;
     row(ui, pal, text(lang, Key::SharedClipboard), false, |ui| {
-        ui.add_enabled_ui(editable, |ui| {
-            if let Some(i) = widgets::seg(
+        if paused && pending.is_none() {
+            super::clipboard::pause(ui, pal, vm, actions);
+            if widgets::small_button(
                 ui,
                 pal,
-                &[text(lang, Key::On), text(lang, Key::Off)],
-                usize::from(!on),
-            ) {
-                actions.push(Action::SetClipboard(i == 0));
+                text(lang, Key::DisableClipboard),
+                vm.connection.is_connected() && !vm.silent,
+            )
+            .clicked()
+            {
+                actions.push(Action::SetClipboard(false));
             }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(editable, |ui| {
+                if let Some(i) = widgets::seg(
+                    ui,
+                    pal,
+                    &[text(lang, Key::On), text(lang, Key::Off)],
+                    usize::from(!on),
+                ) {
+                    actions.push(Action::SetClipboard(i == 0));
+                }
+            });
+            super::clipboard::pause(ui, pal, vm, actions);
         });
         let line = if pending.is_some() {
             text(lang, Key::Applying)
@@ -1012,6 +1033,8 @@ fn clip_body(
             });
             let blocking = if images_pending.is_some() {
                 Some(text(lang, Key::Applying))
+            } else if paused {
+                None
             } else if !on {
                 Some(text(lang, Key::TheSharedClipboardIsOff))
             } else if missing {

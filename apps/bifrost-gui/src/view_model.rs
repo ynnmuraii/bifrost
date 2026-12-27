@@ -253,6 +253,7 @@ pub enum Request {
     Pointer(ipc::PointerOperation),
     EdgeRule,
     PauseEdges,
+    PauseClipboard,
     QuitDesktop,
     /// `ClaimOwnership`.
     Claim,
@@ -327,6 +328,7 @@ impl Request {
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
             Request::PauseEdges => text(lang, Key::PauseCrossings),
+            Request::PauseClipboard => text(lang, Key::PauseClipboard),
             Request::QuitDesktop => text(lang, Key::QuitDesktop),
             Request::Claim => text(lang, Key::TakeControl),
             Request::ReturnInput => text(lang, Key::ReturnInput),
@@ -1238,15 +1240,17 @@ impl ViewModel {
 
     /// Online remote members are the core's trusted membership roster, not discovery results.
     pub fn clipboard_targets(&self) -> impl Iterator<Item = &ipc::MemberStatus> {
-        self.status.iter().flat_map(|status| {
-            bifrost_desktop::workspace::Workspace(status)
-                .peers()
-                .filter(move |member| {
+        self.workspace()
+            .into_iter()
+            .filter(|w| w.0.clipboard_enabled)
+            .flat_map(|workspace| {
+                let status = workspace.0;
+                workspace.peers().filter(move |member| {
                     !status.local_node_id.is_empty()
                         && member.online
                         && member.clipboard_enabled != Some(false)
                 })
-        })
+            })
     }
 
     /// Remember the destination independently of subsequent status pushes.
@@ -2104,6 +2108,11 @@ impl ViewModel {
         }
         if request == Request::SendClipboardHistory {
             let target = clipboard_target.as_deref().unwrap_or("");
+            let detail = if result.error_code.starts_with("CLIPBOARD_PAUSED:") {
+                text(lang, Key::ClipboardPauseRetry)
+            } else {
+                result.error_code.as_str()
+            };
             let line = fill_named(
                 lang,
                 if result.ok {
@@ -2111,7 +2120,7 @@ impl ViewModel {
                 } else {
                     Key::ClipboardSendFailed
                 },
-                &[("target", &target), ("detail", &result.error_code)],
+                &[("target", &target), ("detail", &detail)],
             );
             self.push_log(line.clone());
             self.set_outcome(if result.ok {
@@ -2148,6 +2157,7 @@ impl ViewModel {
             if !matches!(
                 request,
                 Request::PauseEdges
+                    | Request::PauseClipboard
                     | Request::QuitDesktop
                     | Request::SetClipboard
                     | Request::SetClipboardImages
@@ -2203,6 +2213,7 @@ impl ViewModel {
                 }
                 Request::SetClipboardPolicy
                 | Request::PauseEdges
+                | Request::PauseClipboard
                 | Request::SetClipboardImages
                 | Request::SetPortalClipboardText
                 | Request::SetAppearance
@@ -3073,6 +3084,7 @@ pub enum Action {
     RenameComputer(String),
     SetEdgeRule(ipc::SetEdgeRule),
     PauseEdges(u32),
+    PauseClipboard(u32),
     QuitDesktop,
     EditPointer {
         peer: String,
@@ -3327,6 +3339,10 @@ impl Action {
             ),
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
             Action::SetEdgeRule(edit) => (Request::EdgeRule, Msg::SetEdgeRule(edit.clone())),
+            Action::PauseClipboard(minutes) => (
+                Request::PauseClipboard,
+                Msg::PauseClipboard(ipc::PauseClipboard { minutes: *minutes }),
+            ),
             Action::PauseEdges(minutes) => (
                 Request::PauseEdges,
                 Msg::PauseEdges(ipc::PauseEdges { minutes: *minutes }),
@@ -4679,6 +4695,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::SetEdgeRule(_) => "SetEdgeRule",
         Msg::QuitDesktop(_) => "QuitDesktop",
         Msg::PauseEdges(_) => "PauseEdges",
+        Msg::PauseClipboard(_) => "PauseClipboard",
         Msg::SetClipboardImages(_) => "SetClipboardImages",
         Msg::SetPortalClipboardText(_) => "SetPortalClipboardText",
         Msg::SetClipboardPolicy(_) => "SetClipboardPolicy",
@@ -4742,6 +4759,7 @@ fn code_label(lang: Lang, code: &str) -> String {
         "UNKNOWN_PEER" => text(lang, Key::ThisComputerIsNotPaired).to_owned(),
         "TRUST_WRITE" => text(lang, Key::CouldNotWriteThePeerList).to_owned(),
         "CLIPBOARD_DISABLED" => text(lang, Key::TheClipboardDidNotTurnOn).to_owned(),
+        "CLIPBOARD_START" => text(lang, Key::ClipboardResumeFailed).into(),
         "CLIPBOARD_APPLY_FAILED" => text(lang, Key::ClipboardCopyFailed).into(),
         "CLIPBOARD_SUPERSEDED" => text(lang, Key::ClipboardCopySuperseded).into(),
         "CLIPBOARD_UNCONFIRMED" => text(lang, Key::ClipboardCopyTimeout).into(),
@@ -4801,7 +4819,9 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::CheckCrossing => request.label(lang).to_owned(),
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
-        Request::PauseEdges | Request::QuitDesktop => request.label(lang).to_owned(),
+        Request::PauseEdges | Request::PauseClipboard | Request::QuitDesktop => {
+            request.label(lang).to_owned()
+        }
         Request::Pointer(op) => text(
             lang,
             match op {

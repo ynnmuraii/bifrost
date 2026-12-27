@@ -64,6 +64,21 @@ impl<'a> Workspace<'a> {
 
     pub const PAUSE_CHOICES: [u32; 3] = [5, 15, 30];
 
+    pub fn can_pause_clipboard(self) -> bool {
+        (self.0.clipboard_enabled || self.0.clipboard_pause_minutes.is_some())
+            && self
+                .0
+                .features
+                .contains(&(protocol::ipc::GuiFeature::PauseClipboard as i32))
+    }
+
+    pub fn clipboard_pause_note(self, lang: Lang) -> Option<String> {
+        self.0.clipboard_pause_minutes.map(|minutes| match minutes {
+            0 => text(lang, Key::ClipboardResumeFailed).to_owned(),
+            _ => fill(lang, Key::ClipboardPaused, &[&minutes]),
+        })
+    }
+
     pub fn desktop_controls(self) -> bool {
         self.0
             .features

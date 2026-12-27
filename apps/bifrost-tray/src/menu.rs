@@ -15,6 +15,7 @@ pub(crate) enum Action {
     Switch(String),
     Claim,
     DisableClipboard,
+    PauseClipboard(u32),
     FindCursor,
     GameGuardToggle,
     PauseEdges(u32),
@@ -86,7 +87,21 @@ pub(crate) fn items(
         {
             items.push(item(Key::FindCursor, Some(Action::FindCursor)));
         }
-        if s.clipboard_enabled {
+        if workspace.can_pause_clipboard() {
+            if let Some(label) = workspace.clipboard_pause_note(lang) {
+                items.push(Item {
+                    label,
+                    action: None,
+                });
+                items.push(item(Key::ResumeClipboard, Some(Action::PauseClipboard(0))));
+            } else {
+                items.push(Item {
+                    label: fill(lang, Key::PauseClipboardFor, &[&15]),
+                    action: Some(Action::PauseClipboard(15)),
+                });
+            }
+        }
+        if s.clipboard_enabled || s.clipboard_pause_minutes.is_some() {
             items.push(item(Key::DisableClipboard, Some(Action::DisableClipboard)));
         }
         if s.edge_pause_minutes > 0 || !s.game_guard_reason.is_empty() {
@@ -154,6 +169,34 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn pausing_the_clipboard_is_never_an_alternate_opt_in() {
+        let mut s = status();
+        let menu = |s: &Status| {
+            items(Some(s), None, Lang::En)
+                .into_iter()
+                .filter_map(|i| match i.action {
+                    Some(Action::PauseClipboard(m)) => Some(m),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        s.clipboard_enabled = true;
+        assert!(menu(&s).is_empty());
+        s.features
+            .push(protocol::ipc::GuiFeature::PauseClipboard as i32);
+        assert_eq!(menu(&s), [15]);
+        s.clipboard_enabled = false;
+        assert!(menu(&s).is_empty());
+        for remaining in [15, 0] {
+            s.clipboard_pause_minutes = Some(remaining);
+            assert_eq!(menu(&s), [0]);
+            assert!(items(Some(&s), None, Lang::Ru)
+                .iter()
+                .any(|i| i.action == Some(Action::DisableClipboard)));
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - First launch guides you through discovery, code comparison, placement and a real round trip. You can skip the guide or repeat a crossing check from the map.
 - Navigate bridges and display properties by keyboard, preview placement before saving and adjust edge marks with a screen reader.
 - Copying a history item now reports success only after the system clipboard accepts the text. An unavailable or busy clipboard no longer produces a false confirmation.
+- Pause clipboard sharing from the window or tray. Use local history during the pause and resume without changing saved permissions.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -48,6 +49,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - При первом запуске Bifrost помогает найти второй компьютер, сверить код, расположить экраны и проверить переход туда и обратно. Настройку можно пропустить, а проверку повторить с карты.
 - Клавиатурой можно выбирать мосты и свойства экранов. Расположение видно до сохранения, а метки перехода можно двигать через экранный диктор.
 - Копирование из истории подтверждается только после записи текста в системный буфер. Если буфер занят или недоступен, ложного успеха больше нет.
+- Передачу через буфер можно приостановить из окна или трея. Местная история доступна и во время паузы, сохранённые разрешения не меняются.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

@@ -752,6 +752,56 @@ fn history_lists_both_directions_reassembles_unicode_mebibyte_and_clears() {
 }
 
 #[test]
+fn a_pause_closes_the_listener_and_resumes_only_new_copies_without_rewriting_consent() {
+    use protocol::ipc::{gui_frame::Msg, GetClipboardHistoryItem, PauseClipboard};
+    let _serial = common::serial();
+    let h = two_nodes_with_clipboard();
+    let command = |minutes| Msg::PauseClipboard(PauseClipboard { minutes });
+    let before = payload("before pause", 48);
+    h.a.copy_to_clipboard(&before);
+    h.b.wait_for_clipboard(&before, SETTLE).unwrap();
+    let entries = wait_history(&h.a, 2);
+    history_operation(&h.a, command(5));
+    assert!(std::net::TcpStream::connect(clipboard_address(&h.a)).is_err());
+    assert!(
+        config::Config::load(h.a.root.join("config/config.toml"))
+            .unwrap()
+            .clipboard
+            .enabled
+    );
+    h.a.copy_to_clipboard("local during pause");
+    h.a.wait_for_clipboard("local during pause", SETTLE)
+        .unwrap();
+    let refused = send_history(&h.a, entries[0].id, &h.b);
+    assert!(!refused.ok && refused.error_code.starts_with("CLIPBOARD_PAUSED"));
+    assert_eq!(history(&h.a), entries);
+    assert_eq!(h.b.clipboard_text().as_deref(), Some(before.as_str()));
+    history_operation(
+        &h.a,
+        Msg::GetClipboardHistoryItem(GetClipboardHistoryItem {
+            id: entries[0].id,
+            copy_to_local: true,
+        }),
+    );
+    assert_eq!(h.a.clipboard_text().as_deref(), Some(before.as_str()));
+    history_operation(&h.a, command(0));
+    let next = payload("after pause", 64);
+    h.a.copy_to_clipboard(&next);
+    h.b.wait_for_clipboard(&next, SETTLE).unwrap();
+    assert_eq!(history(&h.b).len(), 2);
+    h.b.copy_to_clipboard("return after pause");
+    h.a.wait_for_clipboard("return after pause", SETTLE)
+        .unwrap();
+    history_operation(&h.a, command(15));
+    toggle_clipboard(&h.a, false);
+    let answer = history_exchange(&h.a, command(0), |frame| {
+        matches!(frame.msg, Some(Msg::OpResult(_)))
+    });
+    assert!(matches!(&answer[0].msg,Some(Msg::OpResult(r))if !r.ok));
+    assert!(std::net::TcpStream::connect(clipboard_address(&h.a)).is_err());
+}
+
+#[test]
 fn a_local_history_write_reports_native_rejection_and_never_a_false_success() {
     use protocol::ipc::{gui_frame::Msg, GetClipboardHistoryItem};
     let _serial = common::serial();

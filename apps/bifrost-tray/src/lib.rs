@@ -224,8 +224,11 @@ async fn worker(
                             Some(Action::FindCursor) => state.borrow().status.as_ref()
                                 .filter(|s|s.features.contains(&(wire::GuiFeature::ScreenCue as i32)))
                                 .map(|_|Msg::FindCursor(wire::FindCursor{})),
+                            Some(Action::PauseClipboard(minutes))=>state.borrow().status.as_ref()
+                                .filter(|s|Workspace(s).can_pause_clipboard() && s.clipboard_pause_minutes.is_some()==(minutes==0))
+                                .map(|_|Msg::PauseClipboard(wire::PauseClipboard{minutes})),
                             Some(Action::DisableClipboard) => state.borrow().status.as_ref()
-                                .filter(|s| s.clipboard_enabled)
+                                .filter(|s| s.clipboard_enabled || s.clipboard_pause_minutes.is_some())
                                 .map(|_| Msg::SetClipboard(wire::SetClipboard { enabled: false })),
                             Some(Action::GameGuardToggle) => state.borrow().status.as_ref().map(|status| Msg::SetGameGuard(wire::SetGameGuard {
                                 mode: if status.game_guard_mode == "always" { "auto" } else { "always" }.to_owned(),

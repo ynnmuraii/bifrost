@@ -26,6 +26,19 @@ use tokio::sync::{mpsc, oneshot};
 use super::{ctl, pairing, Handled, LayoutSource, Session, LAYOUT_VERDICT_TIMEOUT};
 use crate::gui::Replies;
 
+#[derive(Clone, Copy)]
+pub(super) enum ClipboardPause {
+    Until(u64),
+    Retry,
+}
+
+#[derive(Clone, Copy)]
+enum Sharing {
+    Save(bool),
+    Pause(u32),
+    Resume,
+}
+
 impl Session {
     /// Applies a retained item locally without offering it to another computer.
     async fn copy_clipboard_history(
@@ -41,10 +54,11 @@ impl Session {
         let actions = match self.clipboard.as_mut() {
             Some(clipboard) => clipboard.history_to_agent(payload, sha256),
             None => {
-                let source = self
-                    .clipboard_source
-                    .get_or_insert_with(|| clipboard::Source::new(*self.node_id.as_bytes()));
-                crate::clipboard::history_to_agent(source, payload, sha256)
+                let standby = self
+                    .clipboard_standby
+                    .as_mut()
+                    .ok_or("CLIPBOARD_DISABLED")?;
+                crate::clipboard::history_to_agent(&mut standby.source, payload, sha256)
             }
         };
         for action in actions {
@@ -314,6 +328,7 @@ impl Session {
                 ipc::GuiFeature::DesktopControls as i32,
                 ipc::GuiFeature::CheckCrossing as i32,
                 ipc::GuiFeature::HistoryAck as i32,
+                ipc::GuiFeature::PauseClipboard as i32,
             ],
             role: if self.router.is_owner() {
                 "owner".to_owned()
@@ -415,6 +430,12 @@ impl Session {
             unpair_notice: self.unpair_notice.clone(),
             unpair_notice_id: self.unpair_notice_id,
             edge_pause_minutes: self.edges.remaining_minutes(self.now_ms()),
+            clipboard_pause_minutes: self.clipboard_pause.map(|pause| match pause {
+                ClipboardPause::Until(until) => {
+                    until.saturating_sub(self.now_ms()).div_ceil(60_000).max(1) as u32
+                }
+                ClipboardPause::Retry => 0,
+            }),
         }
     }
 
@@ -925,11 +946,20 @@ impl Session {
                 answer(&out, request_id, Msg::OpResult(ok())).await;
                 self.shutdown_agent().await;
             }
+            Msg::PauseClipboard(pause) if request_id != 0 => {
+                let change = if pause.minutes == 0 {
+                    Sharing::Resume
+                } else {
+                    Sharing::Pause(pause.minutes)
+                };
+                let result = Box::pin(self.set_clipboard(change)).await;
+                answer(&out, request_id, Msg::OpResult(result)).await;
+            }
             Msg::SetClipboard(set) => {
                 // Boxed for the same reason as the dispatcher itself: starting the runtime and
                 // applying its first actions is the largest future here, and inlining it makes
                 // the core's debug poll frame overflow its main-thread stack.
-                let result = Box::pin(self.set_clipboard(set.enabled)).await;
+                let result = Box::pin(self.set_clipboard(Sharing::Save(set.enabled))).await;
                 answer(&out, request_id, Msg::OpResult(result)).await;
             }
             Msg::SetClipboardImages(set) => {
@@ -1672,8 +1702,29 @@ impl Session {
         });
     }
 
-    /// The GUI command is explicit opt-in; persist it through the shared config writer.
-    async fn set_clipboard(&mut self, enabled: bool) -> ipc::OpResult {
+    pub(super) async fn service_clipboard_pause(&mut self, now: u64) {
+        if matches!(self.clipboard_pause,Some(ClipboardPause::Until(until)) if now>=until) {
+            let _ = Box::pin(self.set_clipboard(Sharing::Resume)).await;
+        }
+    }
+
+    /// A pause closes the actual data channel. Only Save changes the permission;
+    /// resuming cannot enable sharing that has since been explicitly disabled.
+    async fn set_clipboard(&mut self, change: Sharing) -> ipc::OpResult {
+        let enabled = match change {
+            Sharing::Save(enabled) => enabled,
+            Sharing::Pause(5 | 15 | 30)
+                if self.clipboard.is_some() && self.clipboard_settings.enabled =>
+            {
+                false
+            }
+            Sharing::Resume
+                if self.clipboard_pause.is_some() && self.clipboard_settings.enabled =>
+            {
+                true
+            }
+            _ => return bad_request(),
+        };
         let mut started = if enabled && self.clipboard.is_none() {
             let mut settings = self.clipboard_settings;
             settings.enabled = true;
@@ -1691,6 +1742,9 @@ impl Session {
                 Ok(runtime) => Some(runtime),
                 Err(error) => {
                     tracing::warn!(%error, "cannot start clipboard sharing");
+                    if matches!(change, Sharing::Resume) {
+                        self.clipboard_pause = Some(ClipboardPause::Retry);
+                    }
                     return ipc::OpResult {
                         ok: false,
                         error_code: "CLIPBOARD_START".to_owned(),
@@ -1700,24 +1754,28 @@ impl Session {
         } else {
             None
         };
-        let path = self.paths.config_file();
-        let saved = tokio::task::spawn_blocking(move || {
-            config::lock::update_locked(&path, |config| config.clipboard.enabled = enabled)
-        })
-        .await;
-        if !matches!(saved, Ok(Ok(()))) {
-            if let Some((clipboard, _)) = started.take() {
-                clipboard.stop().await;
+        if matches!(change, Sharing::Save(_)) {
+            let path = self.paths.config_file();
+            let saved = tokio::task::spawn_blocking(move || {
+                config::lock::update_locked(&path, |config| config.clipboard.enabled = enabled)
+            })
+            .await;
+            if !matches!(saved, Ok(Ok(()))) {
+                if let Some((clipboard, _)) = started.take() {
+                    clipboard.stop().await;
+                }
+                tracing::warn!(?saved, "cannot persist clipboard opt-in");
+                return ipc::OpResult {
+                    ok: false,
+                    error_code: "CONFIG_WRITE".into(),
+                };
             }
-            tracing::warn!(?saved, "cannot persist clipboard opt-in");
-            return ipc::OpResult {
-                ok: false,
-                error_code: "CONFIG_WRITE".to_owned(),
-            };
+            self.clipboard_settings.enabled = enabled;
+            self.clipboard_settings.policy.enabled = enabled;
         }
         if let Some((mut clipboard, events)) = started {
-            if let Some(source) = self.clipboard_source.take() {
-                clipboard.restore_source(source);
+            if let Some(standby) = self.clipboard_standby.take() {
+                clipboard.restore(standby);
             }
             let mut out = clipboard
                 .set_local_image_support(self.capabilities.image_clipboard)
@@ -1743,7 +1801,7 @@ impl Session {
             Box::pin(self.apply_clipboard(out)).await;
         } else if !enabled {
             if let Some(clipboard) = self.clipboard.take() {
-                self.clipboard_source = Some(clipboard.stop().await);
+                self.clipboard_standby = Some(clipboard.stop().await);
             }
             // Completed send events queued before shutdown still describe real transfers.
             while let Ok(event) = self.clipboard_events.try_recv() {
@@ -1755,8 +1813,12 @@ impl Session {
         if !enabled {
             self.clipboard_disabled().await;
         }
-        self.clipboard_settings.enabled = enabled;
-        self.clipboard_settings.policy.enabled = enabled;
+        self.clipboard_pause = match change {
+            Sharing::Pause(minutes) => Some(ClipboardPause::Until(
+                self.now_ms().saturating_add(u64::from(minutes) * 60_000),
+            )),
+            _ => None,
+        };
         self.publish_workspace_info().await;
         let result = self.update_portal_policy().await;
         if !result.ok {
@@ -2382,6 +2444,53 @@ mod portal_clipboard_tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_pause_is_not_consent_and_an_occupied_port_stays_paused_until_explicit_retry() {
+        let mut fixture = super::super::test_support::build("clipboard-pause").await;
+        let s = &mut fixture.session;
+        s.clipboard_listen = "127.0.0.1:0".parse().unwrap();
+        assert!(!Box::pin(s.set_clipboard(Sharing::Resume)).await.ok);
+        assert!(!Box::pin(s.set_clipboard(Sharing::Pause(5))).await.ok);
+        assert!(Box::pin(s.set_clipboard(Sharing::Save(true))).await.ok);
+        assert!(!Box::pin(s.set_clipboard(Sharing::Pause(6))).await.ok);
+        assert!(s.clipboard.is_some());
+        let before = std::fs::read(s.paths.config_file()).unwrap();
+        for minutes in [5, 15, 30] {
+            assert!(Box::pin(s.set_clipboard(Sharing::Pause(minutes))).await.ok);
+            let status = s.gui_status().await;
+            assert_eq!(status.clipboard_pause_minutes, Some(minutes));
+            assert!(!status.clipboard_enabled);
+            let Some(ClipboardPause::Until(deadline)) = s.clipboard_pause else {
+                panic!("missing deadline")
+            };
+            assert!(deadline <= s.now_ms() + u64::from(minutes) * 60_000);
+            s.service_clipboard_pause(deadline - 1).await;
+            assert!(s.clipboard.is_none());
+            s.service_clipboard_pause(deadline).await;
+            assert!(s.gui_status().await.clipboard_enabled);
+        }
+        assert!(Box::pin(s.set_clipboard(Sharing::Pause(5))).await.ok);
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        s.clipboard_listen = busy.local_addr().unwrap();
+        s.service_clipboard_pause(u64::MAX).await;
+        assert_eq!(s.gui_status().await.clipboard_pause_minutes, Some(0));
+        assert!(s.clipboard.is_none());
+        drop(busy);
+        s.service_clipboard_pause(u64::MAX).await;
+        assert!(
+            s.clipboard.is_none(),
+            "a failed resume needs a deliberate retry"
+        );
+        assert!(Box::pin(s.set_clipboard(Sharing::Resume)).await.ok);
+        assert!(s.clipboard_pause.is_none());
+        assert_eq!(std::fs::read(s.paths.config_file()).unwrap(), before);
+        assert!(Box::pin(s.set_clipboard(Sharing::Pause(15))).await.ok);
+        assert!(Box::pin(s.set_clipboard(Sharing::Save(false))).await.ok);
+        assert!(!Box::pin(s.set_clipboard(Sharing::Resume)).await.ok);
+        assert!(s.clipboard.is_none() && s.clipboard_pause.is_none());
+        fixture.close().await;
+    }
+
+    #[tokio::test]
     async fn only_an_active_portal_reader_can_enable_unclassified_copies() {
         let mut fixture = super::super::test_support::build("clipboard-consent").await;
         let session = &mut fixture.session;
@@ -2410,7 +2519,11 @@ mod portal_clipboard_tests {
         let mut fixture = super::super::test_support::build("clipboard-stale").await;
         let session = &mut fixture.session;
         session.clipboard_listen = "127.0.0.1:0".parse().unwrap();
-        assert!(Box::pin(session.set_clipboard(true)).await.ok);
+        assert!(
+            Box::pin(session.set_clipboard(Sharing::Save(true)))
+                .await
+                .ok
+        );
         session.portal_policy_generation = Some(3);
         let item = crate::clipboard_routing::Item {
             origin: session.node_id,

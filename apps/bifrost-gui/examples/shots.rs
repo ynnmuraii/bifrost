@@ -453,6 +453,11 @@ fn main() -> std::process::ExitCode {
                 let axis = if vertical { "stacked" } else { "side" };
                 states.push((format!("{prefix}-align-{axis}-{tag}"), align));
             }
+            let mut stopped = mockup(theme, Some(Modal::Clip), lang);
+            let status = stopped.status.as_mut().unwrap();
+            status.clipboard_enabled = false;
+            status.clipboard_pause_minutes = Some(15);
+            states.push((format!("{prefix}-clip-pause-{tag}"), stopped));
             let mut paused = mockup(theme, Some(Modal::Settings), lang);
             paused.status.as_mut().unwrap().edge_pause_minutes = 14;
             states.push((format!("{prefix}-paused-{tag}"), paused));
@@ -1981,6 +1986,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::EdgeRules as i32,
             ipc::GuiFeature::DesktopControls as i32,
             ipc::GuiFeature::CheckCrossing as i32,
+            ipc::GuiFeature::PauseClipboard as i32,
         ],
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,

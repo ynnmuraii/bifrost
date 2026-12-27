@@ -3394,6 +3394,42 @@ fn double_clicking_the_local_caption_selects_the_name_and_enter_submits_only_the
 }
 
 #[test]
+fn paused_clipboard_can_resume_without_opting_in_or_sending_to_a_stale_target() {
+    use ui_text::{text, Key, Lang};
+    for (lang, remaining) in [(Lang::En, Some(15)), (Lang::Ru, Some(0))] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        vm.local(&Action::ToggleModal(Modal::Clip));
+        let mut status = status_with("LOCAL");
+        status.clipboard_enabled = false;
+        status.clipboard_pause_minutes = remaining;
+        vm.apply(event(Msg::Status(status.clone())));
+        assert_eq!(vm.clipboard_targets().count(), 0);
+        let mut h = Harness::new();
+        let frame = h.settle(&vm, false);
+        expect(
+            &frame,
+            &[
+                text(lang, Key::ResumeClipboard),
+                text(lang, Key::DisableClipboard),
+            ],
+        );
+        assert!(!shows(&frame, text(lang, Key::TheSharedClipboardIsOff)));
+        let resume = text_position(&mut h, &vm, text(lang, Key::ResumeClipboard));
+        let clicked = h.frame(&vm, false, SIZE, click_at(resume));
+        assert_eq!(clicked.output.actions, [Action::PauseClipboard(0)]);
+        status.clipboard_pause_minutes = None;
+        status.features.clear();
+        vm.apply(event(Msg::Status(status)));
+        assert!(!shows(
+            &h.settle(&vm, false),
+            text(lang, Key::ResumeClipboard)
+        ));
+    }
+}
+
+#[test]
 fn clipboard_advice_needs_a_live_peer_report_not_an_old_core_default() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         let mut vm = connected();

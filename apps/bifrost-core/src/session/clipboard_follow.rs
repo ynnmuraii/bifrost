@@ -302,7 +302,7 @@ impl Session {
             return;
         };
         match message.action.as_str() {
-            "carry" if valid_carry(peer, item) => {
+            "carry" if self.clipboard_pause.is_none() && valid_carry(peer, item) => {
                 self.clipboard_follow.routing.copy(item);
                 self.clipboard_follow.deliveries.clear();
                 self.clipboard_follow.requested.clear();
@@ -769,6 +769,13 @@ impl Session {
         }
     }
     pub(super) async fn send_clipboard_history(&mut self, id: u64, peer: NodeId) -> Handled {
+        if self.clipboard_pause.is_some() {
+            return ctl::Response::Error {
+                code: "CLIPBOARD_PAUSED".into(),
+                detail: String::new(),
+            }
+            .into();
+        }
         if !can_send(
             self.trust.is_trusted(&peer),
             self.clipboard_links.contains_key(&peer) && self.manager.handle(&peer).await.is_some(),
