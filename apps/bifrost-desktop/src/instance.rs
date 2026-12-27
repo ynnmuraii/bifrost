@@ -43,6 +43,12 @@ pub fn acquire(role: Role) -> io::Result<InstanceOutcome> {
     // anyway, and the self-updater stops the old process before the restart.
     acquire_named(role, "bifrost", true)
 }
+/// Serialize simultaneous login and explicit tray launches. This guard must
+/// not take the window's show endpoint, or a manual launch could disappear.
+pub fn acquire_launcher() -> io::Result<InstanceOutcome> {
+    acquire_named(Role::Gui, "bifrost-launcher", false)
+}
+
 fn acquire_named(role: Role, namespace: &str, signal: bool) -> io::Result<InstanceOutcome> {
     match platform::acquire(role, namespace)? {
         Some(platform) => Ok(InstanceOutcome::Started(InstanceGuard {
@@ -133,7 +139,9 @@ pub fn start_tray_from(
     if tray_is_ready() {
         return Ok(());
     }
-    spawn_role_from(exe, Role::Tray, args)?;
+    if !tray_is_running() {
+        spawn_role_from(exe, Role::Tray, args)?;
+    }
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         if tray_is_ready() {

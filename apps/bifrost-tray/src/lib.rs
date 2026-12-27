@@ -19,7 +19,7 @@ use ui_text::Lang;
 fn language_of(file: Option<&std::path::Path>) -> Lang {
     file.and_then(|file| std::fs::read_to_string(file).ok())
         .and_then(|text| ui_text::language_in(&text))
-        .unwrap_or_default()
+        .unwrap_or_else(Lang::from_system)
 }
 
 #[derive(Clone, Default)]
@@ -309,6 +309,19 @@ fn navigation(action: &Action) -> Option<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_tray_uses_the_system_language_and_then_honours_a_saved_choice() {
+        let system = Lang::from_system();
+        assert_eq!(language_of(None), system);
+        let file =
+            std::env::temp_dir().join(format!("bifrost-tray-language-{}.toml", std::process::id()));
+        let selected = system.toggled();
+        std::fs::write(&file, format!("language = {:?}", selected.code())).unwrap();
+        let actual = language_of(Some(&file));
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(actual, selected);
+    }
 
     #[test]
     fn audio_navigation_uses_only_fixed_destinations() {

@@ -81,10 +81,30 @@ fn system_language() -> Option<String> {
 /// The language tag of this system, when it names one.
 #[cfg(not(windows))]
 fn system_language() -> Option<String> {
+    system_tag(|name| std::env::var(name).ok())
+}
+
+#[cfg(not(windows))]
+fn system_tag(mut env: impl FnMut(&str) -> Option<String>) -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok())
-        .filter(|value| !value.is_empty())
+        .into_iter()
+        .find_map(|name| env(name).filter(|value| !value.trim().is_empty()))
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn blank_locale_overrides_do_not_hide_the_users_message_language() {
+    let tag = system_tag(|name| {
+        Some(
+            match name {
+                "LC_ALL" => "",
+                "LC_MESSAGES" => "ru_RU.UTF-8",
+                _ => "en_US.UTF-8",
+            }
+            .into(),
+        )
+    });
+    assert_eq!(tag.as_deref(), Some("ru_RU.UTF-8"));
 }
 
 /// One string of the window.

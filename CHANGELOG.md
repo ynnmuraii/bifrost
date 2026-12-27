@@ -17,6 +17,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Each bridge can wait, require an outward push or a released shortcut, ignore glancing motion or block automatic switching. Protect corners, window controls and the taskbar side separately.
 - Returning by command or emergency release no longer sends the pointer straight back to the other computer. Move away from the edge before crossing again.
 - Pause automatic crossings for 5, 15 or 30 minutes in the tray or Settings. **Quit Bifrost** stops the local service and closes the window and tray together.
+- Start straight in the tray at login or with `bifrost gui --tray`. If the tray cannot show an icon, the window opens instead. The tray uses the system language until you pick another one.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -32,6 +33,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - На каждом мосту можно настроить задержку, сопротивление, переход по сочетанию, фильтр касательного движения или запрет автоматического перехода. Отдельно защищаются углы, кнопки окна и сторона панели задач.
 - После явного или аварийного возврата указатель не уходит на соседний экран повторно. Чтобы снова перейти, сначала отведите его от края.
 - В трее и настройках появилась пауза переходов на 5, 15 или 30 минут. «Выйти из Bifrost» останавливает местную службу и закрывает окно и трей.
+- При входе и по команде `bifrost gui --tray` Bifrost запускается сразу в трей. Если значок недоступен, откроется окно. До выбора языка трей использует системный язык.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

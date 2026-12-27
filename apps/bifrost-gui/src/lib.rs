@@ -44,6 +44,7 @@ mod core_exit;
 pub mod gui_settings;
 pub mod headless_update;
 pub mod map;
+mod quiet;
 pub mod ui;
 pub mod updater;
 pub mod updater_runtime;
@@ -66,10 +67,18 @@ pub const TITLE: &str = "Bifrost";
 /// Everything the window needs before its first frame — the directories, the endpoint,
 /// `config.toml`, the client thread — is resolved by [`app::GuiApp::new`].
 pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
-    let (updated, login) = startup_flags(&mut args);
-    // The window's decisions go to a file (`init_logging`): on Windows this role has no
-    // console at all, and "why did the window do that?" is a question about its window.
-    init_logging(&view_model::CliArgs::parse(args.iter().cloned()));
+    let (updated, background) = startup_flags(&mut args);
+    let paths = view_model::CliArgs::parse(&args);
+    init_logging(&paths);
+    let tray_args: Vec<std::ffi::OsString> = paths.flags().into_iter().map(Into::into).collect();
+    let login = if background {
+        match quiet::start(&paths, &tray_args) {
+            quiet::Outcome::Background => return std::process::ExitCode::SUCCESS,
+            quiet::Outcome::Window { start_core } => start_core,
+        }
+    } else {
+        false
+    };
     let instance = match bifrost_desktop::acquire(bifrost_desktop::Role::Gui) {
         Ok(bifrost_desktop::InstanceOutcome::Started(instance)) => instance,
         Ok(bifrost_desktop::InstanceOutcome::Existing) => {
@@ -88,8 +97,7 @@ pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
     // The tray is started with the window, not after it closes: by the time the user closes the
     // window the icon is normally there, and the close handler (`app::close_decision`) can
     // refuse to leave the user with neither.
-    let tray_args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
-    {
+    if !bifrost_desktop::tray_is_ready() {
         let tray_args = tray_args.clone();
         let _ = std::thread::Builder::new()
             .name("bifrost-tray-start".into())
@@ -221,14 +229,41 @@ mod tests {
 }
 
 fn startup_flags(args: &mut Vec<String>) -> (bool, bool) {
-    let updated = args.iter().any(|arg| arg == "--updated");
-    let login = args.iter().any(|arg| arg == "--login");
-    args.retain(|arg| arg != "--updated" && arg != "--login");
-    (updated, login)
+    let mut updated = false;
+    let mut background = false;
+    let mut value = false;
+    args.retain(|arg| {
+        if std::mem::take(&mut value) {
+            return true;
+        }
+        match arg.as_str() {
+            "--updated" => updated = true,
+            "--login" | "--tray" => background = true,
+            other => {
+                value = config::PATH_FLAGS.contains(&other);
+                return true;
+            }
+        }
+        false
+    });
+    (updated, background && !updated)
 }
 
 #[cfg(test)]
 mod startup_tests {
+    #[test]
+    fn quiet_flags_never_eat_a_path_or_hide_an_update_restart() {
+        let mut path = vec!["--root".into(), "--tray".into()];
+        assert_eq!(super::startup_flags(&mut path), (false, false));
+        assert_eq!(path, ["--root", "--tray"]);
+        let mut args = vec!["--tray".into(), "--root=office".into()];
+        assert_eq!(super::startup_flags(&mut args), (false, true));
+        assert_eq!(args, ["--root=office"]);
+        args.extend(["--login".into(), "--updated".into()]);
+        assert_eq!(super::startup_flags(&mut args), (true, false));
+        assert_eq!(args, ["--root=office"]);
+    }
+
     #[test]
     fn login_is_explicit_and_not_forwarded_to_restarts() {
         let mut manual = vec!["--root".into(), "scratch folder".into()];
