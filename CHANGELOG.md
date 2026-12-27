@@ -45,6 +45,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Reconnecting computers compare the saved layout and its actual author together. A delayed or failed save cannot be advertised as the new layout.
 - Start a workday check in Diagnostics. It counts completed outward crossings while you mark accidental ones and stuck keys. The tray can mark an accidental crossing even when the main window is closed.
 - Network delay now shows submillisecond values. Use frame counts from a camera recording in Diagnostics to estimate the time to the first visible pointer movement separately.
+- Address changes on the selected network adapter no longer depend on LAN discovery. Looking for the adapter and saving its address no longer block input.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -88,6 +89,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - При восстановлении связи компьютеры сравнивают номер сохранённой схемы вместе с её автором. Незавершённое или неудачное сохранение не объявляется новой схемой.
 - В «Диагностике» можно начать отсчёт за рабочий день. Bifrost считает переходы через край, а вы отмечаете случайные переходы и залипания клавиш. Случайный переход можно отметить и из трея.
 - Задержка сети точнее отображается при значениях меньше миллисекунды. Время до первого видимого движения указателя можно отдельно оценить в «Диагностике» по числу кадров видеозаписи.
+- Bifrost подхватывает новый адрес выбранного адаптера, даже если поиск компьютеров выключен. Проверка адаптеров и сохранение адреса больше не задерживают ввод.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

@@ -87,6 +87,7 @@ struct Links {
 #[derive(Clone, Default)]
 struct ControlContext {
     hotkeys: config::HotkeyBindings,
+    listener: Option<SocketAddr>,
     locked: bool,
     gui_seen: BTreeMap<[u8; 16], Instant>,
 }
@@ -282,6 +283,12 @@ impl Coordinator {
             let _ = safety_task.await;
         }));
         coordinator
+    }
+    /// Only new streams use the replacement bind address. An existing worker
+    /// remains tied to its authenticated parent and its original consent.
+    pub(super) fn listener_changed(&self, address: SocketAddr) {
+        self.control
+            .send_modify(|context| context.listener = Some(address));
     }
     pub(super) fn hotkeys(&self, hotkeys: &config::HotkeyBindings) {
         self.control.send_if_modified(|context| {
@@ -669,6 +676,9 @@ impl Actor {
     fn sync_control(&mut self) {
         let (hotkeys, locked) = {
             let context = self.control_rx.borrow_and_update();
+            if let Some(address) = context.listener {
+                self.listen = address;
+            }
             (
                 (context.hotkeys != self.hotkeys).then(|| context.hotkeys.clone()),
                 context.locked,
@@ -3632,6 +3642,29 @@ fn control_session(message: &fsm::Control) -> Option<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn listener_change_updates_future_audio_bind_without_starting_or_granting_sharing() {
+        let fixture = super::super::test_support::build_live("audio-adapter").await;
+        let s = &fixture.session;
+        let (control, mut actor) = Coordinator::prepare(
+            config::AudioConfig::default(),
+            s.node_id,
+            Arc::clone(&s.manager),
+            s.paths.clone(),
+            "192.168.1.5:47901".parse().unwrap(),
+            true,
+            s.gui_events.clone(),
+        );
+        let address = "192.168.1.6:47901".parse().unwrap();
+        control.listener_changed(address);
+        actor.sync_control();
+        assert_eq!(actor.listen, address);
+        assert!(!actor.config.enabled && !actor.config.microphone.control_enabled);
+        assert!(actor.worker.is_none() && actor.records.is_empty());
+        drop((actor, control));
+        fixture.close().await;
+    }
 
     #[test]
     fn focus_multiplier_preserves_user_gain_and_bounds() {
