@@ -61,7 +61,7 @@ winit = "0.30.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Already shipped by the portal adapter. Settings signals do not require a grant.
-ashpd = { version = "0.13", features = ["settings"] }
+ashpd = { version = "0.13", features = ["settings", "file_chooser", "raw_handle", "wayland"] }
 futures-util = {version="0.3",default-features=false}
 
 # `CREATE_NO_WINDOW`, so the service this window starts has no console to flash: the value is

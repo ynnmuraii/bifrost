@@ -27,6 +27,7 @@ pub(crate) mod clipboard;
 mod diagnostics;
 mod dock;
 mod field;
+mod files;
 mod map_view;
 mod modal;
 mod phantom;
@@ -151,6 +152,7 @@ pub struct UiState {
     map_shown: Vec<Pos2>,
     map_cache: crate::view_model::layout::MapCache,
     pub history: clipboard::HistoryPanel,
+    pub(crate) drop_position: Option<Pos2>,
 }
 
 impl UiState {
@@ -178,6 +180,7 @@ impl UiState {
             map_shown: Vec::new(),
             map_cache: crate::view_model::layout::MapCache::default(),
             history: Default::default(),
+            drop_position: None,
         }
     }
 
@@ -519,6 +522,7 @@ fn section_icon(section: Modal) -> Icon {
         Modal::Pairs => Icon::Pairs,
         Modal::Keys => Icon::Keys,
         Modal::Clip => Icon::Clip,
+        Modal::Files => Icon::Files,
         Modal::Diag => Icon::Diag,
         Modal::Settings => Icon::Settings,
         Modal::Audio => Icon::Headphones,
@@ -551,7 +555,17 @@ fn rail_draw(
         row(
             index,
             section_icon(section),
-            section.title(lang),
+            if section == Modal::Files
+                && vm
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.file_transfer.as_ref())
+                    .is_some_and(|t| t.phase() == protocol::ipc::FilePhase::Incoming)
+            {
+                text(lang, Key::FileWaitingHere)
+            } else {
+                section.title(lang)
+            },
             vm.modal == Some(section),
             Action::ToggleModal(section),
         );

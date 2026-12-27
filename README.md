@@ -325,6 +325,18 @@ Linux artwork opens relative to held directory descriptors without following sym
 
 </details>
 <details>
+<summary>Sending a file</summary>
+
+Turn on **Files** on both computers. This is separate from pairing, clipboard and audio permissions. Select a computer and choose one regular file, or drop it on that computer’s screen on the map in Windows or X11. Check the recipient, then click **Send file**. On Wayland use the chooser or enter a full path. A drop only prepares the offer.
+
+The receiver sees the sender, name and size before accepting. A request expires after a minute. Either side can cancel before saving. Closing the window does not stop an accepted transfer. **Open folder** shows `received` under the Bifrost state directory. Existing files are never replaced or opened automatically. If confirmation is lost, check that folder before sending again.
+
+- One file at a time, up to 512 MiB. Move old files out of the inbox to stay within 128 entries and 1 GiB. Choose a portable UTF-8 name; links and shortcuts are not supported.
+- A separate pinned TLS connection uses a temporary TCP port on the receiving computer after acceptance. No firewall rules are added. Unpairing, losing the parent connection or disabling files stops unfinished transfers.
+- As with any KVM control, a click in the window is not proof of physical presence. Pair only computers you trust to control this desktop.
+
+</details>
+<details>
 <summary>Input reliability, diagnostics and game mode</summary>
 
 Open **Diagnostics** to see why a crossing or clipboard transfer may not work. The window uses the current session to suggest an action, such as changing an unavailable emergency shortcut. For two computers with no link, **Set up crossing** places the other computer on the side you choose. This saves the map; it does not change pairing or input permissions.

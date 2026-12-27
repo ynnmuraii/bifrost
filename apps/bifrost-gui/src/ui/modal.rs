@@ -144,7 +144,7 @@ fn draw_contents(
     let clipboard_feedback = vm
         .outcome
         .as_ref()
-        .filter(|_| modal == Modal::Clip)
+        .filter(|_| matches!(modal, Modal::Clip | Modal::Files))
         .map(|outcome| {
             (
                 painter.layout(
@@ -250,6 +250,7 @@ fn draw_contents(
                 Modal::Pairs => pairs_body(ui, pal, vm, actions),
                 Modal::Keys => keys_body(ui, pal, vm, actions),
                 Modal::Clip => clip_body(ui, pal, vm, st, &mut relabel, actions),
+                Modal::Files => super::files::body(ui, pal, vm, actions),
                 Modal::Diag => super::diagnostics::body(ui, pal, vm, actions),
                 Modal::Settings => settings_body(ui, pal, vm, actions),
                 Modal::Appearance => super::appearance::body(ui, pal, vm, actions),
@@ -332,6 +333,29 @@ fn header(
     let tx = head.left() + 64.0;
     let right = head.max.x - 76.;
     let mut title_width = (right - tx).max(1.);
+    if modal == Modal::Files && vm.status.as_ref().is_some_and(|s| s.files_enabled) {
+        let mut controls = ui.new_child(
+            UiBuilder::new()
+                .id_salt("disable-files")
+                .max_rect(Rect::from_min_max(
+                    Pos2::new(right - 220., head.center().y - 16.),
+                    Pos2::new(right, head.bottom()),
+                ))
+                .layout(Layout::top_down(Align::Max)),
+        );
+        if widgets::notice_button(
+            &mut controls,
+            pal,
+            text(lang, Key::DisableFiles),
+            Kind::Plain,
+            !vm.silent && !vm.file_pending(),
+        )
+        .clicked()
+        {
+            actions.push(Action::File(crate::view_model::files::Edit::Enable(false)));
+        }
+        title_width = (controls.min_rect().left() - 16. - tx).max(1.);
+    }
     if modal == Modal::Settings && vm.gui_has(protocol::ipc::GuiFeature::DesktopControls) {
         use bifrost_desktop::workspace::Workspace;
         let status = vm

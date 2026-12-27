@@ -536,6 +536,35 @@ fn main() -> std::process::ExitCode {
                 ),
             };
             states.push((format!("{prefix}-offline-failed-{tag}"), failed));
+            for (name, phase) in [
+                ("review", None),
+                ("incoming", Some(ipc::FilePhase::Incoming)),
+                ("transfer", Some(ipc::FilePhase::Receiving)),
+                ("saved", Some(ipc::FilePhase::Saved)),
+            ] {
+                let mut vm = mockup(theme, Some(Modal::Files), lang);
+                let s = vm.status.as_mut().unwrap();
+                s.files_enabled = true;
+                s.file_transfer = phase.map(|p| ipc::FileTransfer {
+                    handle: vec![4; 16],
+                    name: "Project notes (3).pdf".into(),
+                    peer_node_id: LAPTOP.clone(),
+                    size: 6220000,
+                    processed: 2900000,
+                    incoming: true,
+                    phase: p as i32,
+                    ..Default::default()
+                });
+                if phase.is_none() {
+                    vm.settings.files.peer = Some(LAPTOP.clone());
+                    vm.settings.files.path = std::env::temp_dir()
+                        .join("Project notes (3).pdf")
+                        .to_str()
+                        .unwrap()
+                        .into();
+                }
+                states.push((format!("{prefix}-files-{name}-{tag}"), vm));
+            }
             for modal in Modal::ALL {
                 states.push((
                     format!("{prefix}-modal-{}-{tag}", modal_name(modal)),
@@ -1420,6 +1449,7 @@ fn modal_name(modal: Modal) -> &'static str {
         Modal::Pairs => "pairs",
         Modal::Keys => "keys",
         Modal::Clip => "clip",
+        Modal::Files => "files",
         Modal::Diag => "diag",
         Modal::Settings => "settings",
         Modal::Appearance => "appearance",
@@ -1991,6 +2021,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::HistorySearch as i32,
             ipc::GuiFeature::ActivityOwnership as i32,
             ipc::GuiFeature::Keyboard as i32,
+            ipc::GuiFeature::Files as i32,
         ],
         keyboard: Some(ipc::KeyboardPreference {
             mode: "independent".into(),

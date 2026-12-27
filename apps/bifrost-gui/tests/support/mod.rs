@@ -80,6 +80,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
             ipc::GuiFeature::HistorySearch as i32,
             ipc::GuiFeature::ActivityOwnership as i32,
             ipc::GuiFeature::Keyboard as i32,
+            ipc::GuiFeature::Files as i32,
         ],
         keyboard: Some(ipc::KeyboardPreference {
             mode: "independent".into(),

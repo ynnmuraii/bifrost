@@ -69,6 +69,7 @@ pub struct GuiApp {
     /// «the window was asked to close» line above it was not this program's close handler.
     reported_minimized: Option<bool>,
     updater: crate::updater_runtime::Runtime,
+    file_picker: crate::file_picker::Picker,
 }
 
 impl GuiApp {
@@ -112,6 +113,7 @@ impl GuiApp {
         GuiApp {
             bridge,
             ui: UiState::new(Instant::now()),
+            file_picker: Default::default(),
             look_file,
             saved_look,
             window,
@@ -180,7 +182,23 @@ impl eframe::App for GuiApp {
         [0.0; 4]
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        use crate::view_model::files::Edit;
+        if let Some(result) = self.file_picker.poll() {
+            self.bridge.view_mut().file_picker_returned(result);
+        }
+        self.ui.drop_position = if ui.input(|i| !i.raw.dropped_files.is_empty()) {
+            frame.winit_window().and_then(|w| {
+                let origin = w.inner_position().ok()?;
+                let [x, y] = bifrost_desktop::cursor_position()?;
+                Some(
+                    egui::pos2((x - origin.x) as f32, (y - origin.y) as f32)
+                        / ui.ctx().pixels_per_point(),
+                )
+            })
+        } else {
+            None
+        };
         let now = Instant::now();
         self.remember_window(ui.ctx(), now);
         let arrived = self.pump(ui.ctx());
@@ -291,10 +309,22 @@ impl eframe::App for GuiApp {
 
         let acted = audio_acted || !output.actions.is_empty();
         for action in output.actions {
-            if let view_model::Action::Update(update) = action {
-                self.updater.action(update, &mut self.bridge, ui.ctx());
-            } else {
-                self.bridge.dispatch(action, now);
+            match action {
+                view_model::Action::Update(update) => {
+                    self.updater.action(update, &mut self.bridge, ui.ctx())
+                }
+                view_model::Action::File(Edit::Choose) => {
+                    self.bridge.dispatch(action, now);
+                    let title =
+                        ui_text::text(self.bridge.view().look.language, ui_text::Key::ChooseFile);
+                    if let Err(key) = self.file_picker.start(frame, ui.ctx(), title) {
+                        self.bridge.view_mut().file_picker_returned(Err(key));
+                    }
+                }
+                view_model::Action::File(Edit::OpenFolder) => {
+                    crate::file_picker::open_folder(self.bridge.view_mut())
+                }
+                _ => self.bridge.dispatch(action, now),
             }
         }
         self.save_look();

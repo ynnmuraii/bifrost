@@ -39,6 +39,7 @@ use ui_text::{fill, fill_named, text, Key, Lang};
 
 pub mod alignment;
 pub mod diagnostics;
+pub mod files;
 pub mod hotkeys;
 pub mod layout;
 pub mod setup;
@@ -98,14 +99,16 @@ pub enum Modal {
     Appearance,
     /// Audio configuration and privacy, independent of input ownership.
     Audio,
+    Files,
 }
 
 impl Modal {
     /// Service sections in rail order; Appearance uses its dedicated open flag.
-    pub const ALL: [Modal; 6] = [
+    pub const ALL: [Modal; 7] = [
         Modal::Pairs,
         Modal::Keys,
         Modal::Clip,
+        Modal::Files,
         Modal::Diag,
         Modal::Settings,
         Modal::Audio,
@@ -117,6 +120,7 @@ impl Modal {
             Modal::Pairs => text(lang, Key::Pairs),
             Modal::Keys => text(lang, Key::Keys),
             Modal::Clip => text(lang, Key::Clipboard),
+            Modal::Files => text(lang, Key::Files),
             Modal::Diag => text(lang, Key::Diagnostics),
             Modal::Settings => text(lang, Key::Settings),
             Modal::Appearance => text(lang, Key::Appearance2),
@@ -130,6 +134,7 @@ impl Modal {
             Modal::Pairs => text(lang, Key::WhoThisComputerTrusts),
             Modal::Keys => text(lang, Key::TheInputServiceSHotkeys),
             Modal::Clip => text(lang, Key::CopyHerePasteThere),
+            Modal::Files => text(lang, Key::FileSubtitle),
             Modal::Diag => text(lang, Key::AReportForTroubleshooting),
             Modal::Settings => text(lang, Key::AddressAndService),
             Modal::Appearance => text(lang, Key::ThemeAndBackground),
@@ -254,6 +259,7 @@ pub enum Request {
     EdgeRule,
     ActivityOwnership,
     Keyboard,
+    Files,
     PauseEdges,
     PauseClipboard,
     QuitDesktop,
@@ -332,6 +338,7 @@ impl Request {
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
             Request::ActivityOwnership => text(lang, Key::ActivitySource),
             Request::Keyboard => text(lang, Key::InputLanguage),
+            Request::Files => text(lang, Key::Files),
             Request::PauseEdges => text(lang, Key::PauseCrossings),
             Request::PauseClipboard => text(lang, Key::PauseClipboard),
             Request::QuitDesktop => text(lang, Key::QuitDesktop),
@@ -792,6 +799,7 @@ pub struct Settings {
     pub system_reduced_motion: bool,
     /// Only the selected computer can consume this unsaved draft.
     pub pointer: Option<(String, config::PointerProfile)>,
+    pub files: files::Draft,
     /// What a clipboard toggle asked for, until `Status` shows it or the core refuses.
     pub clipboard_pending: Option<bool>,
     /// What the images toggle asked for, until `Status` shows it or the core refuses.
@@ -1152,11 +1160,14 @@ impl ViewModel {
         let lang = self.look.language;
         self.push_log(format!("Связь со службой потеряна: {}", short_error(&why)));
         self.connection = Connection::Disconnected { why };
+        self.settings.files = files::Draft::default();
         if let Some(status) = &mut self.status {
             status.focus.clear();
             status.active_peer.clear();
             status.active_peer_node_id.clear();
             status.active_layout.clear();
+            status.file_transfer = None;
+            status.files_enabled = false;
             status.edge_pause_minutes = 0;
         }
         self.inflight.clear();
@@ -1819,6 +1830,7 @@ impl ViewModel {
 
     /// `Status` is a response and an event, and both are the same fold.
     fn apply_status(&mut self, status: ipc::Status) {
+        self.fold_transfer(&status);
         for member in &status.members {
             self.app_versions.insert(
                 member.node_id.clone(),
@@ -2200,7 +2212,8 @@ impl ViewModel {
             // A toggle shows its own state; a sentence under it says nothing new.
             if !matches!(
                 request,
-                Request::Keyboard
+                Request::Files
+                    | Request::Keyboard
                     | Request::ActivityOwnership
                     | Request::PauseEdges
                     | Request::PauseClipboard
@@ -2258,6 +2271,7 @@ impl ViewModel {
                         .push((id, Msg::GetClipboardHistory(ipc::GetClipboardHistory {})));
                 }
                 Request::SetClipboardPolicy
+                | Request::Files
                 | Request::Keyboard
                 | Request::ActivityOwnership
                 | Request::PauseEdges
@@ -2829,10 +2843,15 @@ impl ViewModel {
     /// typing, where they dragged a rectangle.
     pub fn local(&mut self, action: &Action) {
         match action {
+            Action::File(edit) => self.edit_files(edit),
             Action::Audio(action) => self.audio_action(action, Instant::now()),
             Action::OpenAudioPlayer => self.audio_player.open = true,
             Action::ToggleModal(Modal::Appearance) => self.local(&Action::ToggleAppearance),
             Action::ToggleModal(modal) => {
+                if self.modal == Some(Modal::Files) || *modal == Modal::Files {
+                    self.settings.files = files::Draft::default();
+                    self.outcome = None;
+                }
                 self.modal = if self.modal == Some(*modal) {
                     None
                 } else {
@@ -2937,6 +2956,9 @@ impl ViewModel {
             Action::DropPaddle => self.drop_paddle(),
             Action::CancelDrag => self.restore_placement(),
             Action::CloseModal => {
+                if self.modal == Some(Modal::Files) {
+                    self.settings.files = files::Draft::default();
+                }
                 self.modal = None;
                 self.appearance_open = false;
                 self.settings.revoke = None;
@@ -3123,6 +3145,7 @@ pub enum Action {
     SetEdgeRule(ipc::SetEdgeRule),
     SetActivityOwnership(bool),
     SetKeyboard(ipc::KeyboardPreference),
+    File(files::Edit),
     PauseEdges(u32),
     PauseClipboard(u32),
     QuitDesktop,
@@ -3379,6 +3402,7 @@ impl Action {
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
             Action::SetEdgeRule(edit) => (Request::EdgeRule, Msg::SetEdgeRule(edit.clone())),
             Action::SetKeyboard(pref) => (Request::Keyboard, Msg::SetKeyboard(pref.clone())),
+            Action::File(edit) => return edit.wire(),
             Action::SetActivityOwnership(enabled) => (
                 Request::ActivityOwnership,
                 Msg::SetActivityOwnership(ipc::SetActivityOwnership { enabled: *enabled }),
@@ -4880,7 +4904,8 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::CheckCrossing => request.label(lang).to_owned(),
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
-        Request::Keyboard
+        Request::Files
+        | Request::Keyboard
         | Request::ActivityOwnership
         | Request::PauseEdges
         | Request::PauseClipboard
@@ -4928,6 +4953,7 @@ fn failure_text(lang: Lang, request: Request, code: &str) -> String {
         {
             text(lang, Key::ThisSystemCannotCarryTheClipboard).into()
         }
+        Request::Files => text(lang, files::issue(code)).to_owned(),
         Request::Keyboard if code == "KEYBOARD_UNAVAILABLE" => {
             text(lang, Key::LanguageUnavailable).to_owned()
         }

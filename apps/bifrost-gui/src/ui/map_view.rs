@@ -175,6 +175,35 @@ pub fn draw(
         xf.p(f64::from(x), f64::from(y))
     }));
 
+    // Resolve against what is drawn this frame (including pan, zoom and
+    // motion), never against an old hover, phantom or display name.
+    if vm.modal.is_none()
+        && !vm.appearance_open
+        && vm.gui_has(protocol::ipc::GuiFeature::Files)
+        && ui.input(|i| !i.raw.dropped_files.is_empty())
+    {
+        let position = st.drop_position.or(pointer).filter(|p| rect.contains(*p));
+        let target = position.and_then(|p| {
+            let mut hits = model.nodes.iter().zip(&shown).filter(|(node, origin)| {
+                node.mons
+                    .iter()
+                    .any(|m| monitor_rect(**origin, m.rect, s).contains(p))
+            });
+            let (node, _) = hits.next()?;
+            if hits.next().is_some()
+                || !vm
+                    .workspace()?
+                    .peers()
+                    .any(|peer| peer.node_id == node.node_id)
+            {
+                return None;
+            }
+            Some(node.node_id.clone())
+        });
+        let edit = ui.input(|i| super::files::drop_review(target, &i.raw.dropped_files));
+        actions.push(Action::File(edit));
+    }
+
     // Handles and bridge menus arbitrate before raw paddles and card drags.
     let resize_hovered = display_resize_interaction(ui, vm, st, model, &shown, xf, rect, actions);
     let bridge_hovered = bridge_interaction(ui, vm, st, model, &shown, xf, rect, actions);

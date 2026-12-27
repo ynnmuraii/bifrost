@@ -201,6 +201,20 @@ fn display_details(
         actions.push(Action::FindCursor);
     }
     if !local {
+        if vm.gui_has(protocol::ipc::GuiFeature::Files)
+            && widgets::small_button(
+                ui,
+                pal,
+                text(lang, Key::SendFile),
+                !vm.silent && vm.connection.is_connected(),
+            )
+            .clicked()
+        {
+            actions.push(Action::File(crate::view_model::files::Edit::Review {
+                target: Some(node.node_id.clone()),
+                file: None,
+            }));
+        }
         super::pointer::show(ui, pal, vm, &node.node_id, actions);
     }
     for value in [&node.os, &node.app_version] {

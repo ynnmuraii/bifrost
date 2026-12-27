@@ -30,6 +30,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Open Quick clipboard from the tray or a shortcut without opening the main window. On Windows and X11 it opens near the pointer. Wayland chooses the position.
 - Opt in under Keys to take control with the keyboard, mouse or touchpad on a connected Windows or X11 computer. Switching stays manual by default.
 - Keep independent keyboard layouts, show RU or EN when they differ, or try to match the language on both computers. Matching Caps Lock and Num Lock is a separate X11 option. Keys no longer sends you to a settings file.
+- Send a file to a trusted computer after both sides enable Files. Review the recipient, accept or decline, track progress and cancel. Windows and X11 also accept drops onto the map. Received files never overwrite an existing file.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -58,6 +59,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - «Быстрый буфер» открывает историю из трея или сочетанием клавиш без главного окна. В Windows и X11 панель появляется у указателя, в Wayland позицию выбирает система.
 - В Windows и X11 можно передавать управление компьютеру, за клавиатурой, мышью или тачпадом которого вы работаете. Режим включается отдельно в «Клавишах».
 - В «Клавишах» можно оставить независимые раскладки, показывать различия RU/EN или согласовывать язык при переходе. В X11 отдельно включается согласование Caps Lock и Num Lock. Открывать файл настроек не нужно.
+- «Файлы» включаются отдельно на обоих компьютерах. Перед отправкой проверьте получателя, при приёме — имя и размер. Есть прогресс и отмена. В Windows и X11 файл можно перетащить на карту. Существующие файлы не заменяются.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

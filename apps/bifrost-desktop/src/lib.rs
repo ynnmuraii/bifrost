@@ -12,6 +12,49 @@ pub use instance::{
 pub use process::named_pipe_is_released;
 pub use process::process_has_exited;
 
+/// Blocking native chooser. Keep the parent alive while the worker is in the dialog.
+#[cfg(windows)]
+pub fn choose_file(
+    parent: std::num::NonZeroIsize,
+    title: &str,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut buffer = vec![0u16; 32768];
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let mut open = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: parent.get() as _,
+        lpstrTitle: title.as_ptr(),
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_DONTADDTORECENT
+            | OFN_NODEREFERENCELINKS
+            | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    // SAFETY: title and writable buffer outlive the modal call. The handle
+    // identifies a window; neither this function nor the dialog owns it.
+    if unsafe { GetOpenFileNameW(&mut open) } == 0 {
+        // SAFETY: reads the result of the dialog on this same thread.
+        let error = unsafe { CommDlgExtendedError() };
+        return if error == 0 {
+            Ok(None)
+        } else {
+            Err(std::io::Error::from_raw_os_error(error as i32))
+        };
+    }
+    let end = buffer
+        .iter()
+        .position(|u| *u == 0)
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    Ok(Some(OsString::from_wide(&buffer[..end]).into()))
+}
+
 /// Physical desktop position for a user-invoked quick window. A compositor
 /// without a global coordinate API is responsible for window placement.
 #[cfg(windows)]

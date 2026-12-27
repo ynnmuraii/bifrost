@@ -1143,6 +1143,152 @@ fn setup_from_a_bridge_has_working_marks_keyboard_cancel_and_an_actual_try_reque
 }
 
 #[test]
+fn dropping_on_a_monitor_only_stages_the_path_and_sends_to_the_reviewed_authenticated_peer() {
+    use bifrost_gui::view_model::files::Edit;
+    use ui_text::{text, Key};
+    let mut vm = connected();
+    vm.look.reduce_motion = true;
+    vm.look.zoom_percent = 110;
+    vm.look.pan_x = -25;
+    let s = vm.status.as_mut().unwrap();
+    s.files_enabled = true;
+    s.members[1].files_enabled = true;
+    let mut h = Harness::new();
+    h.settle(&vm, false);
+    let node = |id: &str| {
+        h.ctx
+            .read_response(egui::Id::new(("mon", &id.to_owned(), 0_usize)))
+            .unwrap()
+            .rect
+            .center()
+    };
+    let (here, there) = (node(SELF_NODE), node(PEER_NODE));
+    #[derive(Debug)]
+    struct DropPath(std::path::PathBuf);
+    impl egui::DroppedFile for DropPath {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            panic!("a drop must not read file content ahead of explicit send")
+        }
+    }
+    let path = std::env::temp_dir().join("Отчёт 1.pdf");
+    let drop_at = |h: &mut Harness, vm: &ViewModel, p: egui::Pos2, count| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            events: vec![egui::Event::PointerMoved(p)],
+            dropped_files: vec![
+                std::sync::Arc::new(DropPath(path.clone()))
+                    as egui::DroppedFileHandle;
+                count
+            ],
+            ..Default::default()
+        };
+        let mut actions = vec![];
+        let result = h.ctx.run_ui(input, |ui| {
+            actions = ui::draw(
+                ui,
+                vm,
+                &mut h.state,
+                Env {
+                    now: h.now,
+                    animate: false,
+                },
+            )
+            .actions;
+        });
+        result.drop_without_applying_deltas();
+        assert!(actions.iter().all(|a| a.wire().is_none()));
+        actions
+            .into_iter()
+            .find(|a| matches!(a, Action::File(_)))
+            .unwrap()
+    };
+    assert!(matches!(
+        drop_at(&mut h, &vm, here, 1),
+        Action::File(Edit::Review { target: None, .. })
+    ));
+    assert_eq!(
+        drop_at(&mut h, &vm, there, 2),
+        Action::File(Edit::InvalidDrop)
+    );
+    let stage = drop_at(&mut h, &vm, there, 1);
+    vm.local(&stage);
+    assert_eq!(vm.settings.files.peer.as_deref(), Some(PEER_NODE));
+    assert_eq!(vm.modal, Some(Modal::Files));
+    h.settle(&vm, false);
+    let send = text_position(&mut h, &vm, text(vm.look.language, Key::SendFile));
+    let out = h.frame(&vm, false, SIZE, click_at(send));
+    assert!(out.output.actions.iter().any(|a|matches!(a.wire(),Some((_,Msg::SendFile(f))) if f.path==path.to_str().unwrap() && f.peer_node_id==config::node_id_from_hex(PEER_NODE).unwrap())));
+    vm.on_disconnected("closed".into());
+    assert!(vm.settings.files.path.is_empty() && vm.settings.files.peer.is_none());
+    assert!(!shows(
+        &h.settle(&vm, false),
+        text(vm.look.language, Key::SendFile)
+    ));
+}
+
+#[test]
+fn incoming_file_is_never_accepted_by_the_status_notification_or_escape() {
+    use ui_text::{text, Key};
+    for (lang, theme) in [
+        (ui_text::Lang::En, Theme::Light),
+        (ui_text::Lang::Ru, Theme::Dark),
+    ] {
+        let mut vm = connected();
+        vm.look.theme = theme;
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        let mut s = status_with("LOCAL");
+        s.files_enabled = true;
+        s.file_transfer = Some(ipc::FileTransfer {
+            handle: vec![9; 16],
+            name: "report.bin".into(),
+            peer_node_id: PEER_NODE.into(),
+            incoming: true,
+            phase: ipc::FilePhase::Incoming as i32,
+            size: 45000,
+            ..Default::default()
+        });
+        vm.apply(event(Msg::Status(s.clone())));
+        assert_eq!(vm.modal, Some(Modal::Files));
+        assert!(vm
+            .take_outgoing()
+            .iter()
+            .all(|(_, m)| !matches!(m, Msg::FileDecision(_))));
+        let mut h = Harness::new();
+        let frame = h.settle(&vm, false);
+        expect(
+            &frame,
+            &[
+                "linux-box",
+                "report.bin",
+                text(lang, Key::FileAccept),
+                text(lang, Key::FileDecline),
+            ],
+        );
+        let esc = h.frame(&vm, false, SIZE, vec![key(egui::Key::Escape)]);
+        assert!(esc.output.actions.iter().all(|a| a.wire().is_none()));
+        for a in esc.output.actions {
+            vm.local(&a);
+        }
+        vm.apply(event(Msg::Status(s)));
+        assert_eq!(vm.modal, None);
+        vm.local(&Action::ToggleModal(Modal::Files));
+        h.settle(&vm, false);
+        for (button, choice) in [
+            (Key::FileDecline, ipc::FileChoice::Decline),
+            (Key::FileAccept, ipc::FileChoice::Accept),
+        ] {
+            let at = text_position(&mut h, &vm, text(lang, button));
+            let actions = h.frame(&vm, false, SIZE, click_at(at)).output.actions;
+            assert!(actions.iter().any(|a|matches!(a.wire(),Some((_,Msg::FileDecision(d))) if d.handle==vec![9;16] && d.choice()==choice)));
+        }
+    }
+}
+
+#[test]
 fn a_monitor_opens_its_details_without_covering_the_map_even_in_the_smallest_window() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         let mut vm = connected();
