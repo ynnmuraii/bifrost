@@ -73,6 +73,19 @@ impl<'a> Workspace<'a> {
         })
     }
 
+    pub fn link_review(self) -> Option<&'a protocol::ipc::LinkReview> {
+        self.0.link_review.as_ref().filter(|r| {
+            r.entry_id != 0
+                && r.peer_node_id.len() == 32
+                && self.0.clipboard_enabled
+                && self.0.clipboard_pause_minutes.is_none()
+                && self
+                    .0
+                    .features
+                    .contains(&(protocol::ipc::GuiFeature::LinkReview as i32))
+        })
+    }
+
     pub fn input_stopped(self) -> bool {
         self.0.agent_restart_circuit_open
     }

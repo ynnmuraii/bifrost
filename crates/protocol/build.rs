@@ -24,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".bifrost.ipc.v1.MediaInfo",
             ".bifrost.v1.MediaInfo",
             ".bifrost.ipc.v1.AudioArtwork",
+            ".bifrost.ipc.v1.ClipboardHistoryItem",
+            ".bifrost.ipc.v1.ClipboardHistoryEntry",
             ".bifrost.v1.MediaArtworkChunk",
         ])
         .compile_fds(fds)?;

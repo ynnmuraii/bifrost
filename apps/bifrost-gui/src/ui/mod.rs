@@ -39,6 +39,7 @@ mod shortcuts;
 mod theme;
 mod theme_wave;
 mod update;
+mod web_links;
 mod widgets;
 
 use std::time::{Duration, Instant};
@@ -561,6 +562,10 @@ fn rail_draw(
             section_icon(section),
             if section == Modal::Files && vm.workspace().and_then(|w| w.incoming_file()).is_some() {
                 text(lang, Key::FileWaitingHere)
+            } else if section == Modal::Clip
+                && vm.workspace().and_then(|w| w.link_review()).is_some()
+            {
+                text(lang, Key::ClipboardWithLink)
             } else {
                 section.title(lang)
             },

@@ -80,6 +80,14 @@ impl HistoryPanel {
             );
             return close;
         };
+        if !matches!(vm.link_flow, crate::view_model::web_links::Flow::Idle) {
+            self.send_menu = None;
+            egui::ScrollArea::vertical()
+                .id_salt("link-quick-review")
+                .show(page, |ui| super::web_links::review(ui, pal, vm, actions));
+            return close;
+        }
+        super::web_links::invitation(page, pal, vm, actions);
         let pending = |kind| vm.inflight.iter().any(|r| r.request == kind);
         let busy = if pending(Request::CopyClipboardHistory) {
             Some(Key::ClipboardCopyProgress)
@@ -473,6 +481,7 @@ impl HistoryPanel {
                 self.send_menu = None;
             }
         });
+        super::web_links::targets(ui, pal, vm, entry, actions);
     }
 }
 

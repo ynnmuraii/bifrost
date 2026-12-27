@@ -1205,6 +1205,102 @@ fn pointer_preferences_are_optional_for_older_windows_and_only_in_local_ipc() {
 }
 
 #[test]
+fn link_review_is_opt_in_direct_bounded_and_absent_from_legacy_offers_and_debug() {
+    use ipc::gui_frame::Msg;
+    use prost::Message;
+    let mut offer = wire::ClipboardOffer {
+        origin_node_id: vec![7; 32],
+        offer_id: vec![8; 16],
+        origin_version: 1,
+        mime: "text/plain;charset=utf-8".into(),
+        size_bytes: 2048,
+        sender_epoch: vec![9; 16],
+        ..Default::default()
+    };
+    let old = offer.encode_to_vec();
+    assert!(
+        !wire::ClipboardOffer::decode(old.as_slice())
+            .unwrap()
+            .review_link
+    );
+    offer.review_link = true;
+    assert_eq!(offer.encode_to_vec(), [old, vec![0x50, 1]].concat());
+    assert!(validate::clipboard_offer(&offer).is_ok());
+    for invalid in [
+        wire::ClipboardOffer {
+            relayed: true,
+            ..offer.clone()
+        },
+        wire::ClipboardOffer {
+            size_bytes: 2049,
+            ..offer.clone()
+        },
+        wire::ClipboardOffer {
+            secret_marked: true,
+            ..offer.clone()
+        },
+        wire::ClipboardOffer {
+            sender_epoch: vec![],
+            ..offer.clone()
+        },
+        wire::ClipboardOffer {
+            mime: "image/png".into(),
+            ..offer.clone()
+        },
+    ] {
+        assert_eq!(
+            validate::clipboard_offer(&invalid),
+            Err(validate::Violation::InvalidLinkReview)
+        );
+    }
+    let legacy = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
+    assert!(
+        legacy.link_review.is_none()
+            && !legacy
+                .features
+                .contains(&(ipc::GuiFeature::LinkReview as i32))
+    );
+    for (tag, msg) in [
+        (
+            0xa2,
+            Msg::SendLink(ipc::SendClipboardHistoryItem {
+                id: 1,
+                peer_node_id: vec![9; 32],
+            }),
+        ),
+        (
+            0xaa,
+            Msg::ResolveLink(ipc::LinkReview {
+                entry_id: 2,
+                peer_node_id: vec![4; 32],
+            }),
+        ),
+    ] {
+        let frame = ipc::GuiFrame {
+            msg: Some(msg),
+            ..Default::default()
+        };
+        assert_eq!(&frame.encode_to_vec()[..2], &[tag, 6]);
+        round_trip(Channel::Ipc, frame);
+    }
+    let secret = "https://example.org/private";
+    for msg in [
+        Msg::ClipboardHistoryItem(ipc::ClipboardHistoryItem {
+            text: secret.into(),
+            ..Default::default()
+        }),
+        Msg::ClipboardHistory(ipc::ClipboardHistory {
+            items: vec![ipc::ClipboardHistoryEntry {
+                preview: secret.into(),
+                ..Default::default()
+            }],
+        }),
+    ] {
+        assert!(!format!("{msg:?}").contains(secret));
+    }
+}
+
+#[test]
 fn editing_shortcuts_are_absent_on_legacy_cores_and_local_to_the_sending_window() {
     use prost::Message;
     assert!(!ipc::Status::decode([0x20, 1].as_slice())
@@ -1942,6 +2038,7 @@ fn image_schema_is_append_only_and_old_ipc_defaults_are_unambiguous() {
         secret_marked: true,
         sender_epoch: vec![4],
         relayed: true,
+        review_link: false,
     };
     assert_eq!(
         offer.encode_to_vec(),

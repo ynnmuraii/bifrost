@@ -1078,6 +1078,116 @@ fn follow_crosses_three_nodes_without_touching_transit_and_returns_a_remote_copy
 }
 
 #[test]
+fn link_review_needs_an_explicit_direct_send_a_live_receipt_and_a_local_decision() {
+    use protocol::ipc::{self as gui, gui_frame::Msg};
+    let _serial = common::serial();
+    let cluster = follow_cluster("clipboard-link-review");
+    let [a, b, c] = [cluster.node(0), cluster.node(1), cluster.node(2)];
+    let status = |n: &common::Node| {
+        let Some(Msg::Status(s)) = history_exchange(n, Msg::GetStatus(gui::GetStatus {}), |_| true)
+            .pop()
+            .unwrap()
+            .msg
+        else {
+            panic!("status unavailable")
+        };
+        s
+    };
+    let op = |n: &common::Node, m| {
+        let Some(Msg::OpResult(r)) = history_exchange(n, m, |_| true).pop().unwrap().msg else {
+            panic!("missing decision")
+        };
+        r
+    };
+    let target = config::node_id_from_hex(&b.id).unwrap().to_vec();
+    let offer = |id| {
+        Msg::SendLink(gui::SendClipboardHistoryItem {
+            id,
+            peer_node_id: target.clone(),
+        })
+    };
+    a.wait_for("review-capable clipboard", Duration::from_secs(8), |_| {
+        status(a)
+            .members
+            .iter()
+            .any(|m| m.node_id == b.id && m.link_review)
+    })
+    .unwrap();
+    a.copy_to_clipboard("file:///local/notes");
+    let invalid = wait_history(a, 1)[0].id;
+    assert_eq!(op(a, offer(invalid)).error_code, "LINK_INVALID");
+    assert!(history(b).is_empty());
+    let text = "https://example.org/documents/overview?review=test-bifrost-only";
+    a.copy_to_clipboard(text);
+    let item = wait_history(a, 2)[0].id;
+    assert!(send_history(a, item, b).ok);
+    b.wait_for_clipboard(text, SETTLE).unwrap();
+    assert!(
+        status(b).link_review.is_none(),
+        "ordinary send cannot request a browser"
+    );
+    let sent = op(a, offer(item));
+    assert!(sent.ok, "{}", sent.error_code);
+    let prompt = status(b)
+        .link_review
+        .expect("direct review offered after native application");
+    assert_eq!(
+        prompt.peer_node_id,
+        config::node_id_from_hex(&a.id).unwrap()
+    );
+    assert!(history_text(b, prompt.entry_id) == text);
+    assert!(status(c).link_review.is_none() && history(c).is_empty());
+    let mut stale = prompt.clone();
+    stale.entry_id += 1;
+    assert!(!op(b, Msg::ResolveLink(stale)).ok);
+    let mut wrong = prompt.clone();
+    wrong.peer_node_id = config::node_id_from_hex(&c.id).unwrap().to_vec();
+    assert!(!op(b, Msg::ResolveLink(wrong)).ok);
+    cluster.switch_to(0, 1).unwrap();
+    // An accepted switch request is not a committed receiver lease.
+    b.wait_for(
+        "receiver has active remote input",
+        Duration::from_secs(8),
+        |s| s.focus == "Remote",
+    )
+    .unwrap();
+    assert!(
+        !op(b, Msg::ResolveLink(prompt.clone())).ok,
+        "routed input cannot approve opening"
+    );
+    cluster.switch_to_local(0).unwrap();
+    b.wait_for("receiver is local again", Duration::from_secs(8), |s| {
+        s.is_idle()
+    })
+    .unwrap();
+    assert!(op(b, Msg::ResolveLink(prompt.clone())).ok);
+    assert!(!op(b, Msg::ResolveLink(prompt)).ok, "one decision only");
+    assert!(op(a, offer(item)).ok);
+    let receipt = status(b).link_review.unwrap();
+    history_operation(b, Msg::ClearClipboardHistory(gui::ClearClipboardHistory {}));
+    assert!(!op(b, Msg::ResolveLink(receipt)).ok);
+    assert!(op(a, offer(item)).ok);
+    let receipt = status(b).link_review.unwrap();
+    toggle_clipboard(b, false);
+    assert!(status(b).link_review.is_none());
+    assert!(!op(b, Msg::ResolveLink(receipt)).ok);
+    a.wait_for("peer revoked clipboard", Duration::from_secs(8), |_| {
+        status(a)
+            .members
+            .iter()
+            .any(|m| m.node_id == b.id && !m.link_review)
+    })
+    .unwrap();
+    assert_eq!(op(a, offer(item)).error_code, "LINK_UNAVAILABLE");
+    for node in [a, b, c] {
+        assert!(
+            !node.log().contains("test-bifrost-only"),
+            "link text entered a log"
+        );
+    }
+}
+
+#[test]
 fn explicit_gui_send_stops_current_carry_but_an_old_row_preserves_it() {
     let _serial = common::serial();
     let cluster = follow_cluster("clipboard-follow-explicit");

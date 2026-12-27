@@ -1025,6 +1025,18 @@ fn clip_body(
     actions: &mut Vec<Action>,
 ) {
     let lang = vm.look.language;
+    if !matches!(vm.link_flow, crate::view_model::web_links::Flow::Idle) {
+        st.history.send_menu = None;
+        row(ui, pal, text(lang, Key::LinkReview), true, |ui| {
+            super::web_links::review(ui, pal, vm, actions)
+        });
+        return;
+    }
+    if vm.workspace().and_then(|w| w.link_review()).is_some() {
+        row(ui, pal, text(lang, Key::IncomingWebLink), false, |ui| {
+            super::web_links::invitation(ui, pal, vm, actions)
+        });
+    }
     let pending = vm.settings.clipboard_pending;
     let on = pending.unwrap_or_else(|| vm.status.as_ref().is_some_and(|s| s.clipboard_enabled));
     let paused = vm

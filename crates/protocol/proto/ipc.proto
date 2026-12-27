@@ -411,6 +411,8 @@ message GuiFrame {
     FileSelection file_selection = 97;
     AppEdge set_app_edge = 98;
     SetEditingShortcuts set_editing_shortcuts = 99;
+    SendClipboardHistoryItem send_link = 100; // same ordinary text delivery and native ACK, not a launch receipt
+    LinkReview resolve_link = 101; // consume the matching local prompt, never launch anything in core
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -466,6 +468,7 @@ enum GuiFeature {
   GUI_FEATURE_FILE_CLIPBOARD = 14;
   GUI_FEATURE_APP_EDGES = 15;
   GUI_FEATURE_EDITING_SHORTCUTS = 16;
+  GUI_FEATURE_LINK_REVIEW = 17;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -681,6 +684,7 @@ message Status {
   FileTransfer file_transfer = 59;
   bool file_clipboard = 60;
   repeated AppEdge app_edges = 61; // 0..16; no rule on older cores
+  LinkReview link_review = 62; // a local, expiring receipt. No URI in status.
 }
 message PendingUnpairNotice {
   string node_id = 1;
@@ -712,6 +716,7 @@ message MemberStatus {
   bool files_enabled = 12; // peer has opted in on this connection only
   EditingShortcuts editing_shortcuts = 13; // absent: no mappings
   bool editing_conflict = 14; // a local Bifrost shortcut takes precedence
+  bool link_review = 15; // clipboard and review available at both ends
 }
 
 // Source-local observations only; never sent over the network.
@@ -851,6 +856,7 @@ message GetClipboardHistoryItem { uint64 id = 1; bool copy_to_local = 2; }
 message ClearClipboardHistory {}
 // Sends directly to an online trusted remote member; returns OpResult, never queues.
 message SendClipboardHistoryItem { uint64 id = 1; bytes peer_node_id = 2; }
+message LinkReview { uint64 entry_id = 1; bytes peer_node_id = 2; }
 enum ClipboardHistoryDirection {
   CLIPBOARD_HISTORY_DIRECTION_UNSPECIFIED = 0;
   CLIPBOARD_HISTORY_DIRECTION_SENT = 1;

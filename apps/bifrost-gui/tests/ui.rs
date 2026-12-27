@@ -3184,6 +3184,98 @@ fn a_backend_that_cannot_deliver_the_clipboard_offers_no_switch() {
 }
 
 #[test]
+fn link_review_previews_the_entire_address_before_sending_or_opening_and_never_uses_an_old_confirmation(
+) {
+    use bifrost_gui::view_model::web_links::Edit;
+    use ui_text::{text, Key};
+    for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        vm.modal = Some(Modal::Clip);
+        let mut s = status_with("LOCAL");
+        s.members[1].link_review = true;
+        s.members[1].clipboard_enabled = Some(true);
+        let receipt = ipc::LinkReview {
+            entry_id: 6,
+            peer_node_id: config::node_id_from_hex(PEER_NODE).unwrap().to_vec(),
+        };
+        s.link_review = Some(receipt.clone());
+        vm.apply(event(Msg::Status(s.clone())));
+        let mut h = Harness::new();
+        let _ = h.settle(&vm, false);
+        let review = text_position(&mut h, &vm, text(lang, Key::LinkReview));
+        let result = h.frame(&vm, false, SIZE, click_at(review));
+        assert_eq!(
+            result.output.actions,
+            [Action::WebLink(Edit::ReviewReceived)]
+        );
+        vm.local(&result.output.actions[0]);
+        let (id, Msg::GetClipboardHistoryItem(get)) = vm.take_outgoing().pop().unwrap() else {
+            panic!("preview requests exact history item")
+        };
+        assert_eq!(get.id, 6);
+        assert!(!get.copy_to_local);
+        let link = format!("https://example.org/{}final-name", "a".repeat(130));
+        vm.apply(support::answer(
+            id,
+            Msg::ClipboardHistoryItem(ipc::ClipboardHistoryItem {
+                id: 6,
+                text: link.clone(),
+                chunk_index: 0,
+                chunk_count: 1,
+            }),
+        ));
+        let frame = h.settle(&vm, false);
+        assert!(shows(&frame, &link));
+        assert!(vm.take_outgoing().is_empty());
+        let button = text_position(&mut h, &vm, text(lang, Key::LinkOpenHere));
+        let confirm = h.frame(&vm, false, SIZE, click_at(button)).output.actions;
+        assert_eq!(confirm, [Action::WebLink(Edit::Confirm)]);
+        s.link_review.as_mut().unwrap().entry_id = 7;
+        vm.apply(event(Msg::Status(s.clone())));
+        vm.local(&confirm[0]);
+        assert!(vm.take_outgoing().is_empty());
+        s.link_review = None;
+        vm.apply(event(Msg::Status(s.clone())));
+        vm.apply(event(Msg::ClipboardHistory(ipc::ClipboardHistory {
+            items: vec![ipc::ClipboardHistoryEntry {
+                id: 12,
+                size_bytes: link.len() as u64,
+                preview: link[..120].to_owned(),
+                ..Default::default()
+            }],
+        })));
+        vm.local(&Action::WebLink(Edit::Inspect {
+            entry: 12,
+            peer: PEER_NODE.into(),
+        }));
+        let (id, Msg::GetClipboardHistoryItem(_)) = vm.take_outgoing().pop().unwrap() else {
+            panic!("must request sender preview")
+        };
+        vm.apply(support::answer(
+            id,
+            Msg::ClipboardHistoryItem(ipc::ClipboardHistoryItem {
+                id: 12,
+                text: link.clone(),
+                chunk_index: 0,
+                chunk_count: 1,
+            }),
+        ));
+        let frame = h.settle(&vm, false);
+        assert!(shows(&frame, &link));
+        assert!(shows(&frame, text(lang, Key::LinkAsk)));
+        assert!(vm.take_outgoing().is_empty());
+        vm.local(&Action::WebLink(Edit::Confirm));
+        let (_, Msg::SendLink(sent)) = vm.take_outgoing().pop().unwrap() else {
+            panic!("must send only the approved entry")
+        };
+        assert_eq!(sent.id, 12);
+        assert_eq!(sent.peer_node_id, receipt.peer_node_id);
+    }
+}
+
+#[test]
 fn clipboard_search_uses_fresh_matching_ids_not_preview_text_and_enter_copies_only_the_selected_item(
 ) {
     use bifrost_gui::view_model::Request;

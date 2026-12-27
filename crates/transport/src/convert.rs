@@ -59,6 +59,7 @@ pub(crate) const IMPLEMENTED_CAPABILITIES: &[i32] = &[
     wire::Capability::ScreenCue as i32,
     wire::Capability::KeyboardHint as i32,
     wire::Capability::FileTransfer as i32,
+    wire::Capability::LinkReview as i32,
 ];
 
 /// A message that cannot be expressed on the wire.
@@ -1161,6 +1162,8 @@ pub struct PeerInfo {
     pub remote_update: bool,
     /// Whether the peer supports addressed routing and backend clipboard application acks.
     pub clipboard_apply_ack: bool,
+    /// An implementation capability, independent of clipboard consent.
+    pub link_review: bool,
     /// Process epoch authenticated by Hello; absent on legacy peers.
     pub clipboard_epoch: Option<[u8; 16]>,
     /// `Hello.can_own`.
@@ -1221,6 +1224,9 @@ impl PeerInfo {
             remote_update: hello
                 .capabilities
                 .contains(&(wire::Capability::RemoteUpdate as i32)),
+            link_review: hello
+                .capabilities
+                .contains(&(wire::Capability::LinkReview as i32)),
             clipboard_apply_ack: hello
                 .capabilities
                 .contains(&(wire::Capability::ClipboardApplyAck as i32)),
@@ -1345,6 +1351,7 @@ pub fn capabilities_from_wire(bits: &[i32]) -> fr::Capabilities {
             | WireCapability::ScreenCue
             | WireCapability::KeyboardHint
             | WireCapability::FileTransfer
+            | WireCapability::LinkReview
             | WireCapability::ClipboardSession => {}
         }
     }

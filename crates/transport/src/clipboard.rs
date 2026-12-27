@@ -89,6 +89,8 @@ pub enum ClipboardMessage {
         sender_epoch: Vec<u8>,
         /// Explicitly attributes a carried payload to a different origin.
         relayed: bool,
+        /// Requests a separate local confirmation. It is not approval to open.
+        review_link: bool,
     },
     /// `ClipboardRequest`: the sink asking for the payload.
     Request {
@@ -164,6 +166,7 @@ impl ClipboardMessage {
                 secret_marked,
                 sender_epoch,
                 relayed,
+                review_link,
             } => Payload::ClipboardOffer(wire::ClipboardOffer {
                 offer_id: offer_id.to_vec(),
                 origin_node_id: origin_node_id.to_vec(),
@@ -173,6 +176,7 @@ impl ClipboardMessage {
                 secret_marked: *secret_marked,
                 sender_epoch: sender_epoch.clone(),
                 relayed: *relayed,
+                review_link: *review_link,
             }),
             ClipboardMessage::Request { offer_id } => {
                 Payload::ClipboardRequest(wire::ClipboardRequest {
@@ -257,8 +261,23 @@ impl ClipboardMessage {
                 origin_node_id,
                 mime,
                 size_bytes,
+                secret_marked,
+                relayed,
+                sender_epoch,
+                review_link,
                 ..
             } => {
+                if *review_link
+                    && !protocol::validate::review_offer_allowed(
+                        mime,
+                        *size_bytes,
+                        *secret_marked,
+                        *relayed,
+                        sender_epoch,
+                    )
+                {
+                    return Err(ClipboardViolation::InvalidLinkReview);
+                }
                 arr16(offer_id)?;
                 arr32(origin_node_id)?;
                 let kind = clipboard::ContentKind::from_mime(mime)
@@ -321,6 +340,8 @@ pub enum ClipboardViolation {
     /// `ClipboardOffer.mime` is not an exact supported wire MIME.
     #[error("clipboard mime is unsupported")]
     BadMime,
+    #[error("invalid link review offer")]
+    InvalidLinkReview,
     /// `ClipboardComplete.sha256` is not exactly 32 bytes.
     #[error("clipboard sha256 is not 32 bytes")]
     BadHash,
@@ -340,6 +361,7 @@ impl From<ClipboardViolation> for ConvertError {
             ClipboardViolation::BadCount => "clipboard chunk count/index is out of range",
             ClipboardViolation::BadId => "a clipboard identifier has the wrong length",
             ClipboardViolation::BadMime => "clipboard mime is unsupported",
+            ClipboardViolation::InvalidLinkReview => "invalid link review offer",
             ClipboardViolation::BadHash => "clipboard sha256 is not 32 bytes",
             ClipboardViolation::NotClipboard => "the envelope is not a clipboard message",
             ClipboardViolation::Empty => "the envelope has no payload",
@@ -382,6 +404,7 @@ fn classify(envelope: &wire::Envelope) -> Result<ClipboardMessage, DecodeError> 
             secret_marked: offer.secret_marked,
             sender_epoch: offer.sender_epoch.clone(),
             relayed: offer.relayed,
+            review_link: offer.review_link,
         }),
         Some(Payload::ClipboardRequest(request)) => Ok(ClipboardMessage::Request {
             offer_id: arr16(&request.offer_id).map_err(violation)?,

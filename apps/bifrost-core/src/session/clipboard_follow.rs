@@ -468,6 +468,7 @@ impl Session {
             .applying
             .remove(&(ack.origin_version, hash))
         {
+            self.reviews.applied(peer, wire_version, hash, ack.ok);
             self.send_apply_ack(peer, wire_version, hash, ack.ok, ack.detail.clone())
                 .await;
         }
@@ -715,6 +716,7 @@ impl Session {
         }
     }
     pub(super) async fn clipboard_peer_down(&mut self, peer: NodeId, detail: &str) {
+        self.reviews.revoke(peer);
         self.fail_clipboard_sends(peer, detail);
         self.clipboard_follow
             .applying
@@ -768,7 +770,12 @@ impl Session {
             self.release_clipboard_hold().await;
         }
     }
-    pub(super) async fn send_clipboard_history(&mut self, id: u64, peer: NodeId) -> Handled {
+    pub(super) async fn send_clipboard_history(
+        &mut self,
+        id: u64,
+        peer: NodeId,
+        review_link: bool,
+    ) -> Handled {
         if self.clipboard_pause.is_some() {
             return ctl::Response::Error {
                 code: "CLIPBOARD_PAUSED".into(),
@@ -785,8 +792,33 @@ impl Session {
         let Some((payload, sha256)) = self.clipboard_history.prepared(id) else {
             return response("history item not found".into()).into();
         };
+        if review_link {
+            if !self.can_offer_link(peer) {
+                return ctl::Response::Error {
+                    code: "LINK_UNAVAILABLE".into(),
+                    detail: String::new(),
+                }
+                .into();
+            }
+            if self
+                .clipboard_history
+                .text(id)
+                .and_then(bifrost_desktop::web_link::WebLink::parse)
+                .is_none()
+            {
+                return ctl::Response::Error {
+                    code: "LINK_INVALID".into(),
+                    detail: String::new(),
+                }
+                .into();
+            }
+        }
         let out = match self.clipboard.as_mut() {
-            Some(endpoint) => endpoint.send_prepared_to(peer, payload, sha256).await,
+            Some(endpoint) => {
+                endpoint
+                    .send_prepared_to(peer, payload, sha256, review_link)
+                    .await
+            }
             None => Err("clipboard is disabled".into()),
         };
         let out = match out {
@@ -889,6 +921,7 @@ impl Session {
         self.clipboard_follow.hold = None;
     }
     pub(super) async fn fail_clipboard_applies(&mut self) {
+        self.reviews.clear();
         self.clipboard_follow
             .finish_local_copy("CLIPBOARD_UNCONFIRMED");
         for ((_, hash), (peer, version, _)) in std::mem::take(&mut self.clipboard_follow.applying) {
@@ -903,6 +936,7 @@ impl Session {
         }
     }
     pub(super) async fn clipboard_disabled(&mut self) {
+        self.reviews.clear();
         self.release_clipboard_hold().await;
         self.clipboard_cleared().await;
         let peers: Vec<_> = self

@@ -78,6 +78,8 @@ pub const AUDIO_DIRECTION_RECEIVE: u32 = 2;
 
 /// Text payload hard cap, never widened by image support.
 pub const MAX_CLIPBOARD_PAYLOAD_BYTES: u64 = 1_048_576;
+/// Explicit web-link review, both UTF-8 input and canonical address.
+pub const MAX_WEB_LINK_BYTES: usize = 2048;
 /// Length of a local-only, literal history search in Unicode scalar values.
 pub const MAX_CLIPBOARD_SEARCH_CHARS: usize = 128;
 pub const MAX_CLIPBOARD_IMAGE_PAYLOAD_BYTES: u64 = 33_554_432;

@@ -293,6 +293,7 @@ impl Session {
                     pointer_profile: Some(self.pointer.saved(record.node_id).into()),
                     editing_shortcuts: self.shortcuts.saved(record.node_id),
                     editing_conflict: self.shortcuts.conflict(record.node_id),
+                    link_review: connected && self.can_offer_link(record.node_id),
                     pointer_trial_s: self.pointer.remaining(record.node_id, self.now_ms()),
                     files_enabled: connected && self.files.available(&record.node_id),
                     is_owner: owner == Some(record.node_id),
@@ -339,11 +340,13 @@ impl Session {
                 ipc::GuiFeature::FileClipboard as i32,
                 ipc::GuiFeature::AppEdges as i32,
                 ipc::GuiFeature::EditingShortcuts as i32,
+                ipc::GuiFeature::LinkReview as i32,
             ],
             files_enabled: self.files.enabled,
             file_transfer: self.files.report(),
             file_clipboard: self.files.clipboard_supported,
             app_edges: self.edges.applications(),
+            link_review: self.review_prompt(),
             keyboard: Some(self.keyboard.preference()),
             keyboard_available: self.keyboard.available,
             keyboard_locks_available: self.keyboard.locks_available,
@@ -812,6 +815,7 @@ impl Session {
             out,
         } = request;
         let source = LayoutSource::local("gui", connection_id);
+        let ask_to_open = matches!(message, Msg::SendLink(_));
         match message {
             Msg::UpdateAll(update) => {
                 let result = self.start_update_all(update.target_version).await;
@@ -1059,11 +1063,24 @@ impl Session {
                 let result = self.set_clipboard_policy(&set.policy, set.settle_ms).await;
                 answer(&out, request_id, Msg::OpResult(result)).await;
             }
-            Msg::SendClipboardHistoryItem(send) => {
-                let Some(peer) = node_id_of(&send.peer_node_id) else {
+            Msg::ResolveLink(receipt) => {
+                let verdict = if request_id != 0 && self.consume_review(&receipt) {
+                    ok()
+                } else {
+                    ipc::OpResult {
+                        ok: false,
+                        error_code: "LINK_EXPIRED".into(),
+                    }
+                };
+                answer(&out, request_id, Msg::OpResult(verdict)).await;
+            }
+            Msg::SendClipboardHistoryItem(send) | Msg::SendLink(send) => {
+                let Some(peer) = node_id_of(&send.peer_node_id).filter(|_| request_id != 0) else {
                     return answer(&out, request_id, Msg::OpResult(bad_request())).await;
                 };
-                let handled = self.send_clipboard_history(send.id, peer).await;
+                let handled = self
+                    .send_clipboard_history(send.id, peer, ask_to_open)
+                    .await;
                 match handled {
                     Handled::Reply(response) => {
                         answer(
@@ -1102,6 +1119,7 @@ impl Session {
             }
             Msg::ClearClipboardHistory(_) => {
                 self.clipboard_history.clear();
+                self.reviews.clear();
                 self.publish(Msg::ClipboardHistory(self.clipboard_history.entries()));
                 answer(&out, request_id, Msg::OpResult(ok())).await;
             }
@@ -2050,6 +2068,7 @@ impl Session {
 
     /// Both removal paths share the same trust and stale-layout tombstones.
     async fn forget_peer(&mut self, node: NodeId) -> ipc::OpResult {
+        self.reviews.capability(node, false);
         self.files.lost_permission(node);
         #[cfg(feature = "audio")]
         if let Some(audio) = &self.audio {

@@ -47,6 +47,7 @@ mod files;
 mod gui;
 pub(crate) mod hotkeys;
 mod keyboard;
+mod link_review;
 mod pair_requests;
 /// The pairing window and its ceremonies (ALPN `pair/1` on the link listener).
 mod pairing;
@@ -727,6 +728,7 @@ pub struct Session {
     clipboard_links: BTreeMap<NodeId, ClipboardLink>,
     /// Session-only transferred texts; never persisted with configuration or diagnostics.
     clipboard_history: crate::clipboard_history::History,
+    reviews: link_review::Reviews,
     clipboard_follow: clipboard_follow::State,
     /// The GUI's endpoint and the fan-out of pushed events.
     gui: crate::gui::Server,
@@ -939,6 +941,7 @@ impl Session {
             clipboard_pause: None,
             clipboard_links: BTreeMap::new(),
             clipboard_history: crate::clipboard_history::History::default(),
+            reviews: link_review::Reviews::default(),
             clipboard_follow: clipboard_follow::State::default(),
             gui: gui_server,
             gui_requests,
@@ -1522,6 +1525,9 @@ impl Session {
             if self.files.busy() {
                 self.service_files().await;
             }
+            if self.reviews.deadline().is_some() {
+                self.reviews.expire(self.now_ms());
+            }
             if self.files.clipboard_pending() {
                 self.files.expire_clipboard(self.now_ms());
             }
@@ -1645,6 +1651,9 @@ impl Session {
         }
         if let Some(gui::ClipboardPause::Until(until)) = self.clipboard_pause {
             deadline = deadline.min(until);
+        }
+        if let Some(due) = self.reviews.deadline() {
+            deadline = deadline.min(due);
         }
         if let Some(due) = self.clipboard_follow.copy_deadline() {
             deadline = deadline.min(due);
@@ -3082,6 +3091,8 @@ impl Session {
                     return;
                 }
                 self.link_generations.insert(peer, generation);
+                self.reviews.revoke(peer);
+                self.reviews.capability(peer, hello.link_review);
                 if let Some(link) = self.manager.handle(&peer).await.filter(|h| {
                     h.auxiliary_secret()
                         .is_some_and(|s| s.binding().generation == generation)
@@ -3263,6 +3274,9 @@ impl Session {
                         self.receive_cue(peer, connection_id, cue).await;
                     }
                     transport::convert::Inbound::WorkspaceInfo(info) => {
+                        if info.clipboard_enabled != Some(true) {
+                            self.reviews.revoke(peer);
+                        }
                         self.peer_workspace.insert(peer, info);
                     }
                     transport::convert::Inbound::UpdateRequest(request) => {
@@ -3314,6 +3328,17 @@ impl Session {
                         self.on_layout(peer, message).await;
                     }
                     transport::convert::Inbound::CapabilitiesChanged(capabilities) => {
+                        self.reviews.capability(
+                            peer,
+                            [
+                                protocol::wire::Capability::LinkReview,
+                                protocol::wire::Capability::ClipboardApplyAck,
+                                protocol::wire::Capability::TextClipboard,
+                                protocol::wire::Capability::ClipboardSession,
+                            ]
+                            .iter()
+                            .all(|cap| capabilities.contains(&(*cap as i32))),
+                        );
                         if !capabilities
                             .contains(&(protocol::wire::Capability::FileTransfer as i32))
                         {
@@ -3440,6 +3465,7 @@ impl Session {
                 }
                 self.link_generations.remove(&peer);
                 self.files.link_down(peer);
+                self.reviews.capability(peer, false);
                 if let Some(info) = self.peer_workspace.get_mut(&peer) {
                     info.clipboard_enabled = None;
                 }
@@ -3662,6 +3688,7 @@ impl Session {
                     text,
                     sha256,
                     secret,
+                    review_version: None,
                 }]
             }
             (_, crate::clipboard::Inbound::Sent { history: None, .. }) => Vec::new(),
@@ -3810,6 +3837,7 @@ impl Session {
                     text,
                     sha256,
                     secret,
+                    review_version,
                 } => {
                     if !secret {
                         let name = if peer == self.node_id {
@@ -3820,8 +3848,12 @@ impl Session {
                                 .map(|record| record.display_name.clone())
                                 .unwrap_or_else(|| peer.to_string())
                         };
-                        self.clipboard_history
+                        let entry = self
+                            .clipboard_history
                             .record_prepared(direction, name, text, sha256, false);
+                        if let Some((version, id)) = review_version.zip(entry) {
+                            self.remember_link(peer, version, sha256, id);
+                        }
                         self.publish(protocol::ipc::gui_frame::Msg::ClipboardHistory(
                             self.clipboard_history.entries(),
                         ));
@@ -5129,7 +5161,7 @@ impl Session {
             }
             ctl::Request::ClipboardSend { id, peer } => {
                 match crate::command::resolve_peer(&self.trust, &peer) {
-                    Ok(peer) => self.send_clipboard_history(id, peer).await,
+                    Ok(peer) => self.send_clipboard_history(id, peer, false).await,
                     Err(detail) => ctl::Response::Error {
                         code: "UNKNOWN_PEER".into(),
                         detail,

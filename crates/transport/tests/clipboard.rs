@@ -324,6 +324,7 @@ async fn transfer_round_trip(kind: clipboard::ContentKind, size: usize, version:
                 secret_marked: true,
                 sender_epoch: Vec::new(),
                 relayed: false,
+                review_link: false,
             })
             .await
             .expect("offer");
@@ -418,6 +419,47 @@ async fn transfer_round_trip(kind: clipboard::ContentKind, size: usize, version:
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn direct_link_review_survives_clipboard_encoding_but_never_a_relay_or_secret_marker() {
+    let mut message = ClipboardMessage::Offer {
+        offer_id: [1; 16],
+        origin_node_id: [2; 32],
+        origin_version: 4,
+        mime: clipboard::MIME.into(),
+        size_bytes: 40,
+        secret_marked: false,
+        sender_epoch: vec![4; 16],
+        relayed: false,
+        review_link: true,
+    };
+    let envelope = message.to_envelope(1, &[8; 16]).unwrap();
+    assert_eq!(ClipboardMessage::from_envelope(&envelope).unwrap(), message);
+    for test in 0..4 {
+        if let ClipboardMessage::Offer {
+            secret_marked,
+            relayed,
+            mime,
+            size_bytes,
+            ..
+        } = &mut message
+        {
+            *secret_marked = test == 0;
+            *relayed = test == 1;
+            *mime = if test == 2 {
+                clipboard::IMAGE_MIME
+            } else {
+                clipboard::MIME
+            }
+            .into();
+            *size_bytes = if test == 3 { 2049 } else { 40 };
+        }
+        assert_eq!(
+            message.validate(),
+            Err(ClipboardViolation::InvalidLinkReview)
+        );
+    }
+}
+
 /// 2. Every protocol limit is refused, and `Outgoing::new` honours the configured cap.
 #[test]
 fn every_limit_is_refused() {
@@ -433,6 +475,7 @@ fn every_limit_is_refused() {
         secret_marked: false,
         sender_epoch: Vec::new(),
         relayed: false,
+        review_link: false,
     };
     assert_eq!(too_large.validate(), Err(ClipboardViolation::TooLarge));
 
@@ -467,6 +510,7 @@ fn every_limit_is_refused() {
         secret_marked: false,
         sender_epoch: Vec::new(),
         relayed: false,
+        review_link: false,
     };
     assert_eq!(bad_mime.validate(), Err(ClipboardViolation::BadMime));
 
@@ -696,6 +740,7 @@ async fn the_first_frame_must_be_a_bind() {
         secret_marked: false,
         sender_epoch: Vec::new(),
         relayed: false,
+        review_link: false,
     };
     let envelope = offer.to_envelope(1, &bad_parent).expect("envelope");
     let frame = encode_message(Channel::Clipboard, &envelope).expect("frame");

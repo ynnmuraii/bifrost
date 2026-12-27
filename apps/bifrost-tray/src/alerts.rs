@@ -11,6 +11,8 @@ pub(super) struct Alerts {
     last_pairing: Option<Instant>,
     file: Option<[u8; 16]>,
     last_file: Option<Instant>,
+    link: Option<u64>,
+    last_link: Option<Instant>,
     input_stopped: bool,
     resume_failed: bool,
     next: u64,
@@ -53,6 +55,7 @@ impl Alerts {
         let file = workspace
             .incoming_file()
             .and_then(|f| f.handle.as_slice().try_into().ok());
+        let link = workspace.link_review().map(|r| r.entry_id);
         let input = workspace.input_stopped();
         let resume = workspace.clipboard_resume_failed();
         let next = if input && !self.input_stopped {
@@ -62,6 +65,11 @@ impl Alerts {
             && due(&mut self.last_file, now, Duration::from_secs(10))
         {
             Some(Key::AlertFile)
+        } else if link.is_some()
+            && self.link != link
+            && due(&mut self.last_link, now, Duration::from_secs(30))
+        {
+            Some(Key::AlertLink)
         } else if resume && !self.resume_failed {
             Some(Key::ClipboardResumeFailed)
         } else {
@@ -71,6 +79,7 @@ impl Alerts {
             *current = Some(self.new_alert(key));
         } else if current.is_some_and(|a| match a.text {
             Key::AlertFile => file != self.file,
+            Key::AlertLink => link != self.link,
             Key::AlertInput => !input,
             Key::ClipboardResumeFailed => !resume,
             _ => false,
@@ -78,6 +87,7 @@ impl Alerts {
             *current = None;
         }
         self.file = file;
+        self.link = link;
         self.resume_failed = resume;
         self.input_stopped = input;
     }

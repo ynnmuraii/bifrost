@@ -205,6 +205,13 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Broadcast,
+    Direct,
+    LinkReview,
+}
+
 /// What the coordinator wants the session to do, in order.
 #[derive(Debug)]
 pub enum Out {
@@ -282,6 +289,8 @@ pub enum Out {
         sha256: [u8; 32],
         /// Secret text must be discarded by history.
         secret: bool,
+        /// Only a verified, direct request can be matched to a native receipt.
+        review_version: Option<u64>,
     },
     /// Tell the peer why a transfer is off (`ClipboardCancel` with the documented code).
     Cancel {
@@ -457,6 +466,7 @@ struct Incoming {
     /// Who is sending it: only that peer may complete it, and it ends with that peer's link.
     peer: NodeId,
     offer: cb::Offer,
+    review_link: bool,
     worker: Option<IncomingRoute>,
     job: u64,
     parent: Option<[u8; 16]>,
@@ -855,7 +865,13 @@ impl Clipboard {
             if let Some((offer, hash)) = self.carried.as_ref() {
                 if offer.mime == cb::IMAGE_MIME {
                     return self
-                        .offer_to(peer, offer.clone(), Arc::clone(&self.payload), *hash, false)
+                        .offer_to(
+                            peer,
+                            offer.clone(),
+                            Arc::clone(&self.payload),
+                            *hash,
+                            Delivery::Broadcast,
+                        )
                         .await
                         .unwrap_or_default();
                 }
@@ -1182,6 +1198,7 @@ impl Clipboard {
                 text,
                 sha256,
                 secret: false,
+                review_version: None,
             });
         }
         self.payload = payload;
@@ -1257,7 +1274,7 @@ impl Clipboard {
         let kind = cb::ContentKind::from_mime(&carried.mime).map_err(|e| e.code().to_owned())?;
         self.require_peer(peer, kind)?;
         let offer = self.mint_delivery_offer(self.payload.len(), kind)?;
-        self.offer_to(peer, offer, self.payload.clone(), sha256, true)
+        self.offer_to(peer, offer, self.payload.clone(), sha256, Delivery::Direct)
             .await
     }
 
@@ -1267,10 +1284,22 @@ impl Clipboard {
         peer: NodeId,
         payload: Arc<Vec<u8>>,
         hash: [u8; 32],
+        review_link: bool,
     ) -> Result<Vec<Out>, String> {
         self.require_peer(peer, cb::ContentKind::Text)?;
         let offer = self.mint_delivery_offer(payload.len(), cb::ContentKind::Text)?;
-        self.offer_to(peer, offer, payload, hash, true).await
+        self.offer_to(
+            peer,
+            offer,
+            payload,
+            hash,
+            if review_link {
+                Delivery::LinkReview
+            } else {
+                Delivery::Direct
+            },
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -1284,7 +1313,7 @@ impl Clipboard {
         })
         .await
         .expect("test preparation");
-        self.send_prepared_to(peer, payload, hash).await
+        self.send_prepared_to(peer, payload, hash, false).await
     }
 
     fn mint_delivery_offer(
@@ -1336,8 +1365,9 @@ impl Clipboard {
         offer: cb::Offer,
         payload: Arc<Vec<u8>>,
         sha256: [u8; 32],
-        immediate: bool,
+        delivery: Delivery,
     ) -> Result<Vec<Out>, String> {
+        let immediate = delivery != Delivery::Broadcast;
         let kind = cb::ContentKind::from_mime(&offer.mime).map_err(|e| e.code().to_owned())?;
         let version = self.require_peer(peer, kind)?;
         if kind == cb::ContentKind::Png
@@ -1367,6 +1397,7 @@ impl Clipboard {
                 .map(|_| transport::clipboard::process_epoch().to_vec())
                 .unwrap_or_default(),
             relayed,
+            review_link: delivery == Delivery::LinkReview,
         };
         let mut out =
             Vec::with_capacity(usize::from(immediate) + usize::from(state.channel.is_none()));
@@ -1503,7 +1534,13 @@ impl Clipboard {
                 .is_ok()
             {
                 if let Ok(events) = self
-                    .offer_to(peer, offer.clone(), self.payload.clone(), hash, false)
+                    .offer_to(
+                        peer,
+                        offer.clone(),
+                        self.payload.clone(),
+                        hash,
+                        Delivery::Broadcast,
+                    )
                     .await
                 {
                     out.extend(events);
@@ -1721,6 +1758,7 @@ impl Clipboard {
                 text,
                 sha256,
                 secret: false,
+                review_version: incoming.review_link.then_some(incoming.offer.version),
             });
         }
         out
@@ -1916,6 +1954,7 @@ impl Clipboard {
             secret_marked: secret,
             sender_epoch,
             relayed,
+            review_link,
         } = message
         else {
             unreachable!("only Offer is dispatched to on_offer");
@@ -2122,6 +2161,7 @@ impl Clipboard {
             Incoming {
                 peer,
                 offer,
+                review_link,
                 worker: Some(worker),
                 job,
                 parent: self.peers.get(&peer).and_then(|state| state.parent),
@@ -2281,9 +2321,15 @@ impl Clipboard {
         let Some((offer, hash)) = self.carried.as_ref() else {
             return Vec::new();
         };
-        self.offer_to(peer, offer.clone(), self.payload.clone(), *hash, false)
-            .await
-            .unwrap_or_default()
+        self.offer_to(
+            peer,
+            offer.clone(),
+            self.payload.clone(),
+            *hash,
+            Delivery::Broadcast,
+        )
+        .await
+        .unwrap_or_default()
     }
 
     /// A member's input link went down: its clipboard channel goes with it.
@@ -4047,7 +4093,13 @@ mod tests {
         sender.peers.get_mut(&receiver_id).unwrap().epoch = None;
         let (offer, hash) = sender.carried.clone().unwrap();
         assert!(sender
-            .offer_to(receiver_id, offer, Arc::new(Vec::new()), hash, false)
+            .offer_to(
+                receiver_id,
+                offer,
+                Arc::new(Vec::new()),
+                hash,
+                Delivery::Broadcast
+            )
             .await
             .is_err());
         sender.runtime.stop().await;
@@ -4118,6 +4170,7 @@ mod tests {
             secret_marked: false,
             sender_epoch: epoch.to_vec(),
             relayed,
+            review_link: false,
         }
     }
 
@@ -4428,6 +4481,7 @@ mod tests {
                     secret_marked: false,
                     sender_epoch: Vec::new(),
                     relayed: false,
+                    review_link: false,
                 },
             )
             .await;
@@ -4516,6 +4570,7 @@ mod tests {
                             secret_marked: false,
                             sender_epoch: Vec::new(),
                             relayed: false,
+                            review_link: false,
                         },
                     )
                     .await;
@@ -5080,7 +5135,13 @@ mod tests {
             assert!(endpoint.deliver_carried(peer, hash).await.is_err());
             assert!(endpoint.send_text_to(peer, "history").await.is_err());
             assert!(endpoint
-                .offer_to(peer, offer.clone(), endpoint.payload.clone(), hash, true)
+                .offer_to(
+                    peer,
+                    offer.clone(),
+                    endpoint.payload.clone(),
+                    hash,
+                    Delivery::Direct
+                )
                 .await
                 .is_err());
             assert!(endpoint.deliveries.is_empty(), "no delivery may be emitted");
@@ -5462,6 +5523,7 @@ mod tests {
                         secret_marked: secret,
                         sender_epoch: Vec::new(),
                         relayed: false,
+                        review_link: false,
                     },
                 )
                 .await;
@@ -5540,6 +5602,7 @@ mod tests {
             secret_marked: false,
             sender_epoch: Vec::new(),
             relayed: false,
+            review_link: false,
         };
         endpoint.offered.insert(
             peer,
@@ -5676,6 +5739,7 @@ mod tests {
                         secret_marked: false,
                         sender_epoch: Vec::new(),
                         relayed: false,
+                        review_link: false,
                     }
                 )
                 .await
@@ -6142,6 +6206,7 @@ mod tests {
                     secret_marked: false,
                     sender_epoch: Vec::new(),
                     relayed: false,
+                    review_link: false,
                 },
             )
             .await;
@@ -6258,6 +6323,7 @@ mod tests {
                     secret_marked: false,
                     sender_epoch: Vec::new(),
                     relayed: false,
+                    review_link: false,
                 },
             )
             .await;
@@ -6594,6 +6660,7 @@ mod tests {
             secret_marked: false,
             sender_epoch: Vec::new(),
             relayed: false,
+            review_link: false,
         }
     }
 

@@ -299,6 +299,7 @@ pub fn capability_bits(capabilities: Capabilities) -> Vec<i32> {
     }
     if capabilities.text_clipboard {
         bits.push(wire::Capability::TextClipboard as i32);
+        bits.push(wire::Capability::LinkReview as i32);
     }
     if capabilities.image_clipboard {
         bits.push(wire::Capability::ClipboardImage as i32);

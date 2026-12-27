@@ -2,6 +2,7 @@
 pub mod assets;
 mod instance;
 mod process;
+pub mod web_link;
 pub mod workspace;
 pub use instance::{
     acquire, acquire_clipboard, acquire_launcher, show_clipboard, signal_existing_gui, spawn_role,

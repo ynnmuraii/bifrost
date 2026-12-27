@@ -44,6 +44,7 @@ pub mod hotkeys;
 pub mod layout;
 pub mod profiles;
 pub mod setup;
+pub mod web_links;
 
 /// How long a request may stay unanswered before the window says «Служба не отвечает».
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -308,6 +309,9 @@ pub enum Request {
     /// Read the in-memory clipboard history.
     GetClipboardHistory,
     SearchHistory,
+    InspectLink,
+    SendLink,
+    ResolveLink,
     /// Copy a history item through the core's local clipboard adapter.
     CopyClipboardHistory,
     /// Send a history item to one online member.
@@ -377,6 +381,8 @@ impl Request {
             Request::SetGameGuard => text(lang, Key::GameMode),
             Request::GetClipboardHistory => text(lang, Key::TheClipboardHistory),
             Request::SearchHistory => text(lang, Key::FindClipboard),
+            Request::InspectLink | Request::ResolveLink => text(lang, Key::LinkReview),
+            Request::SendLink => text(lang, Key::LinkOpenOn),
             Request::CopyClipboardHistory => text(lang, Key::CopyFromTheHistory),
             Request::SendClipboardHistory => text(lang, Key::SendClipboardTo),
             Request::SetClipboardPolicy => text(lang, Key::ClipboardRouting),
@@ -1029,6 +1035,7 @@ pub struct ViewModel {
     pub clipboard_history: Vec<ipc::ClipboardHistoryEntry>,
     /// IDs only. Query text is owned by the open panel, not by the model or settings.
     pub(crate) history_matches: Option<Vec<u64>>,
+    pub(crate) link_flow: web_links::Flow,
     pub(crate) clipboard_copy_confirmed: bool,
     /// The last finished operation, shown as a toast until [`TOAST_FOR`] runs out.
     pub outcome: Option<Outcome>,
@@ -1122,6 +1129,7 @@ impl ViewModel {
             app_versions: Default::default(),
             clipboard_history: Vec::new(),
             history_matches: None,
+            link_flow: Default::default(),
             clipboard_copy_confirmed: false,
             outcome: None,
             appearance_open: false,
@@ -1196,6 +1204,7 @@ impl ViewModel {
         // History belongs to the lost core session, not to the last known status.
         self.clipboard_history.clear();
         self.history_matches = None;
+        self.link_flow = Default::default();
         self.silent = false;
         // The banner described what the *core we just lost* did («Готово: …»). Leaving it up
         // under a header that now says «Служба не запущена» is the window contradicting
@@ -1261,7 +1270,7 @@ impl ViewModel {
                     // Pairing can wait 120 seconds for a human on the other computer.
                     Request::PairWith | Request::PairingAnswer => Duration::from_secs(122),
                     // An addressed send waits for the core's 30-second apply verdict.
-                    Request::SendClipboardHistory => Duration::from_secs(32),
+                    Request::SendClipboardHistory | Request::SendLink => Duration::from_secs(32),
                     Request::CopyClipboardHistory => Duration::from_secs(5),
                     Request::RenameComputer
                     | Request::Profile
@@ -1329,6 +1338,13 @@ impl ViewModel {
             .find(|entry| entry.id == id)
             .and_then(|entry| entry.pairing_attempt);
         let request = self.take_inflight(id);
+        if matches!(
+            request,
+            Some(Request::InspectLink | Request::ResolveLink | Request::SendLink)
+        ) {
+            self.link_reply(id, ipc::OpResult::default());
+            return;
+        }
         if request == Some(Request::Profile) {
             self.profile_reply(id, Msg::OpResult(ipc::OpResult::default()));
             return;
@@ -1480,6 +1496,7 @@ impl ViewModel {
     pub fn tick(&mut self, now: Instant) {
         self.tick_audio(now);
         self.check_profile_deadline(now);
+        self.check_link_deadline(now);
         if let Some(setup::Page::Check { id, until, .. }) =
             self.pairing.guide.as_ref().map(|g| g.page)
         {
@@ -1793,9 +1810,10 @@ impl ViewModel {
                 self.clipboard_history = history.items;
                 self.clipboard_history
                     .sort_by_key(|entry| std::cmp::Reverse(entry.id));
+                self.reconcile_link();
             }
-            // Copy requests are applied by the core; this GUI never needs full text.
-            Msg::ClipboardHistoryItem(_) => {}
+            // Unsolicited text and multi-chunk rows cannot be opened.
+            Msg::ClipboardHistoryItem(item) => self.link_text(frame.request_id, item),
             Msg::OpResult(result) => self.apply_op_result(frame.request_id, result),
             Msg::HotkeysResult(result) => {
                 self.hotkeys_error = (!result.detail.is_empty()).then_some(result.detail);
@@ -1942,6 +1960,7 @@ impl ViewModel {
         // A status announces a revision, not its links. Advance the CAS base only when its
         // TopologyDoc arrives; otherwise a queued drop could race ahead on stale geometry.
         self.status = Some(status);
+        self.reconcile_link();
         if self.settings.first_run && self.pairing.guide.is_none() {
             self.first_pair();
             self.settings.first_run = false;
@@ -2171,6 +2190,13 @@ impl ViewModel {
             ));
             return;
         };
+        if matches!(
+            request,
+            Request::InspectLink | Request::ResolveLink | Request::SendLink
+        ) {
+            self.link_reply(request_id, result);
+            return;
+        }
         if request == Request::Profile {
             self.profile_reply(request_id, Msg::OpResult(result));
             return;
@@ -2898,6 +2924,9 @@ impl ViewModel {
             Action::OpenAudioPlayer => self.audio_player.open = true,
             Action::ToggleModal(Modal::Appearance) => self.local(&Action::ToggleAppearance),
             Action::ToggleModal(modal) => {
+                if self.modal == Some(Modal::Clip) {
+                    self.cancel_link();
+                }
                 if self.modal == Some(Modal::Profiles) || *modal == Modal::Profiles {
                     self.profiles.close();
                     self.outcome = None;
@@ -2951,6 +2980,7 @@ impl ViewModel {
                 self.pairing.expanded = true;
             }
             Action::SearchHistory(_) => self.history_matches = None,
+            Action::WebLink(edit) => self.edit_link(edit),
             Action::CopyClipboardHistory(_) => self.clipboard_copy_confirmed = false,
             Action::SetClipboard(enabled) => self.settings.clipboard_pending = Some(*enabled),
             Action::SetClipboardImages(enabled) => {
@@ -3011,6 +3041,9 @@ impl ViewModel {
             Action::DropPaddle => self.drop_paddle(),
             Action::CancelDrag => self.restore_placement(),
             Action::CloseModal => {
+                if self.modal == Some(Modal::Clip) {
+                    self.cancel_link();
+                }
                 if self.modal == Some(Modal::Profiles) {
                     self.profiles.close();
                 }
@@ -3273,6 +3306,7 @@ pub enum Action {
     /// Refresh metadata without fetching clipboard contents.
     RefreshClipboardHistory,
     SearchHistory(HistoryQuery),
+    WebLink(web_links::Edit),
     /// Copy a stored item to this computer's clipboard through the core.
     CopyClipboardHistory(u64),
     /// Send a stored item to one remote member; never retrieves its text.
@@ -4002,6 +4036,7 @@ impl Bridge {
                                 Msg::Status(_)
                                     | Msg::ClipboardHistory(_)
                                     | Msg::ClipboardMatches(_)
+                                    | Msg::ClipboardHistoryItem(_)
                                     | Msg::OpResult(_)
                                     | Msg::QuitDesktop(_)
                             )
@@ -4011,10 +4046,26 @@ impl Bridge {
                     }
                     self.view.apply(*frame);
                     self.send_outgoing();
+                    if let web_links::Flow::Approved(id, _) = self.view.link_flow {
+                        if let web_links::Flow::Approved(_, link) = std::mem::replace(
+                            &mut self.view.link_flow,
+                            web_links::Flow::Opening(id),
+                        ) {
+                            if !self
+                                .client
+                                .commands
+                                .as_ref()
+                                .is_some_and(|c| c.try_send(Command::OpenLink(id, link)).is_ok())
+                            {
+                                self.view.link_opened(id, false);
+                            }
+                        }
+                    }
                 }
                 GuiEvent::NotSent { id } => self.view.on_not_sent(id),
                 GuiEvent::CoreStarted { started } => self.view.on_core_started(started),
                 GuiEvent::Diagnostics(scan) => self.view.settings.scan = scan,
+                GuiEvent::LinkOpened(id, ok) => self.view.link_opened(id, ok),
             }
         }
         if let Some(pid) = self.view.take_timed_out_shutdown_pid(Instant::now()) {
@@ -4031,6 +4082,7 @@ impl Bridge {
 #[derive(Debug)]
 pub enum GuiEvent {
     Diagnostics(diagnostics::Scan),
+    LinkOpened(u64, bool),
     /// The link is up; the greeting frames follow.
     Connected {
         /// The endpoint, for the log.
@@ -4067,6 +4119,7 @@ pub enum GuiEvent {
 #[derive(Debug)]
 enum Command {
     Diagnose(Lang),
+    OpenLink(u64, bifrost_desktop::web_link::WebLink),
     /// Put one request on the wire.
     Send {
         /// The `request_id` the window recorded.
@@ -4302,6 +4355,7 @@ async fn worker(
                     None => return,
                     Some(Command::ConnectAgain) => break,
                     Some(Command::Diagnose(lang)) => diagnostics::start(&launch,lang,&events),
+                    Some(Command::OpenLink(id,_))=>{let _=events.send(GuiEvent::LinkOpened(id,false)).await;}
                     Some(Command::StartCore(unit)) => {
                         let started = launch_core_in_unit(&launch, unit.as_deref());
                         let _ = events.send(GuiEvent::CoreStarted { started }).await;
@@ -4371,6 +4425,7 @@ where
                 }
             }
             Step::Command(Some(Command::ConnectAgain)) => return None,
+            Step::Command(Some(Command::OpenLink(id, link))) => web_links::open(id, link, events),
             Step::Command(Some(Command::Diagnose(lang))) => {
                 diagnostics::start(launch, lang, events)
             }
@@ -4394,6 +4449,9 @@ where
 async fn answer_offline(command: Command, launch: &Launch, events: &Events) {
     match command {
         Command::Diagnose(lang) => diagnostics::start(launch, lang, events),
+        Command::OpenLink(id, _) => {
+            let _ = events.send(GuiEvent::LinkOpened(id, false)).await;
+        }
         Command::Send { id, .. } => {
             let _ = events.send(GuiEvent::NotSent { id }).await;
         }
@@ -4869,6 +4927,8 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::ClearClipboardHistory(_) => "ClearClipboardHistory",
         Msg::ClipboardHistory(_) => "ClipboardHistory",
         Msg::ClipboardHistoryItem(_) => "ClipboardHistoryItem",
+        Msg::SendLink(_) => "SendLink",
+        Msg::ResolveLink(_) => "ResolveLink",
         Msg::SetAppearance(_) => "SetAppearance",
         Msg::SetHotkey(_) => "SetHotkey",
         Msg::HotkeysResult(_) => "HotkeysResult",
@@ -4987,7 +5047,11 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::AppEdge => text(lang, Key::AppEdgeSaved).into(),
         Request::EditingShortcuts => text(lang, Key::EditingSaved).into(),
         Request::CopyFile => text(lang, Key::FileCopyConfirmed).into(),
-        Request::ReadFile | Request::Profile => request.label(lang).to_owned(),
+        Request::ReadFile
+        | Request::Profile
+        | Request::InspectLink
+        | Request::SendLink
+        | Request::ResolveLink => request.label(lang).to_owned(),
         Request::Files
         | Request::Keyboard
         | Request::ActivityOwnership

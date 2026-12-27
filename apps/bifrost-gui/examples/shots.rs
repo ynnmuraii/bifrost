@@ -339,6 +339,43 @@ fn main() -> std::process::ExitCode {
             }
         } else {
             states.push((format!("{prefix}-main-{tag}"), mockup(theme, None, lang)));
+            for incoming in [true, false] {
+                use view_model::web_links::Edit;
+                let mut links = mockup(theme, Some(Modal::Clip), lang);
+                let _ = links.take_outgoing();
+                let mut status = links.status.take().unwrap();
+                status.focus = "LOCAL".into();
+                status.members[1].clipboard_enabled = Some(true);
+                if incoming {
+                    status.link_review = Some(ipc::LinkReview {
+                        entry_id: 1,
+                        peer_node_id: view_model::node_id_bytes(&LAPTOP),
+                    });
+                }
+                links.apply(event(Msg::Status(status)));
+                links.local(&Action::WebLink(if incoming {
+                    Edit::ReviewReceived
+                } else {
+                    Edit::Inspect {
+                        entry: 1,
+                        peer: LAPTOP.clone(),
+                    }
+                }));
+                let (request_id, _) = links.take_outgoing().pop().expect("link review");
+                links.apply(ipc::GuiFrame {
+                    request_id,
+                    msg: Some(Msg::ClipboardHistoryItem(ipc::ClipboardHistoryItem {
+                        id: 1,
+                        text: "https://example.org/workspace/meeting/notes?view=desktop#devices"
+                            .into(),
+                        chunk_count: 1,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+                let direction = if incoming { "receive" } else { "send" };
+                states.push((format!("{prefix}-link-{direction}-{tag}"), links));
+            }
             let mut shortcuts = mockup(theme, Some(Modal::Keys), lang);
             shortcuts.settings.editing_peer = Some(LAPTOP.clone());
             if let Some(s) = &mut shortcuts.status {
@@ -2105,6 +2142,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         pointer_profile: Some(config::PointerProfile::default().into()),
         editing_shortcuts: None,
         editing_conflict: false,
+        link_review: online,
         pointer_trial_s: 0,
         files_enabled: online,
         node_id: id.to_owned(),
@@ -2144,6 +2182,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::FileClipboard as i32,
             ipc::GuiFeature::AppEdges as i32,
             ipc::GuiFeature::EditingShortcuts as i32,
+            ipc::GuiFeature::LinkReview as i32,
         ],
         file_clipboard: true,
         keyboard: Some(ipc::KeyboardPreference {
@@ -2350,6 +2389,7 @@ fn with_vertical_peer(view: &ViewModel) -> Option<ViewModel> {
             pointer_profile: None,
             editing_shortcuts: None,
             editing_conflict: false,
+            link_review: false,
             pointer_trial_s: 0,
             files_enabled: false,
             node_id: peer,

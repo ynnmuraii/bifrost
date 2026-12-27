@@ -329,6 +329,7 @@ mod tests {
                 ui_text::Key::AlertInput,
                 ui_text::Key::AlertPairing,
                 ui_text::Key::AlertFile,
+                ui_text::Key::AlertLink,
                 ui_text::Key::ClipboardResumeFailed,
             ] {
                 let message = ui_text::text(lang, key);

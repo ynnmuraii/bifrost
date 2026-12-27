@@ -50,6 +50,8 @@ pub enum Violation {
     ClipboardPayloadTooLarge { got: u64 },
     /// Only the two exact, supported MIME strings are valid.
     ClipboardMime,
+    /// Review requests can only accompany small direct, unmarked text.
+    InvalidLinkReview,
     /// `ClipboardData.data` exceeds 16 KiB.
     ClipboardChunkTooLarge { got: usize },
     /// `ClipboardData.chunk_count` is outside 1..=2048 (stateless ceiling).
@@ -76,6 +78,7 @@ impl Violation {
             | Violation::InvalidRequiredCapability { .. }
             | Violation::InputBatchSize { .. }
             | Violation::ClipboardMime
+            | Violation::InvalidLinkReview
             | Violation::ClipboardChunkCount { .. }
             | Violation::ClipboardChunkIndex { .. } => wire::ErrorCode::InvalidFrame,
         }
@@ -176,6 +179,17 @@ pub fn input_batch(batch: &wire::InputBatch) -> Result<(), Violation> {
 
 /// Check exact MIME and its hard payload cap before allocating.
 pub fn clipboard_offer(offer: &wire::ClipboardOffer) -> Result<(), Violation> {
+    if offer.review_link
+        && !review_offer_allowed(
+            &offer.mime,
+            offer.size_bytes,
+            offer.secret_marked,
+            offer.relayed,
+            &offer.sender_epoch,
+        )
+    {
+        return Err(Violation::InvalidLinkReview);
+    }
     let max = match offer.mime.as_str() {
         "text/plain;charset=utf-8" => MAX_CLIPBOARD_PAYLOAD_BYTES,
         "image/png" => MAX_CLIPBOARD_IMAGE_PAYLOAD_BYTES,
@@ -187,6 +201,22 @@ pub fn clipboard_offer(offer: &wire::ClipboardOffer) -> Result<(), Violation> {
         });
     }
     Ok(())
+}
+
+/// Metadata checks precede any reservation. The endpoint separately binds
+/// the sender epoch and authenticates the origin on its pinned connection.
+pub fn review_offer_allowed(
+    mime: &str,
+    size: u64,
+    secret: bool,
+    relayed: bool,
+    epoch: &[u8],
+) -> bool {
+    mime == "text/plain;charset=utf-8"
+        && (1..=crate::MAX_WEB_LINK_BYTES as u64).contains(&size)
+        && !secret
+        && !relayed
+        && epoch.len() == 16
 }
 
 /// Check stateless `ClipboardData` count (1..=2048), index and chunk size.

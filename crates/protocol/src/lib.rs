@@ -78,6 +78,23 @@ pub use bifrost::ipc::v1 as ipc;
 /// The wire messages (`bifrost.v1`).
 pub use bifrost::v1 as wire;
 
+impl std::fmt::Debug for ipc::ClipboardHistoryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardHistoryEntry")
+            .field("id", &self.id)
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for ipc::ClipboardHistoryItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardHistoryItem")
+            .field("id", &self.id)
+            .field("chunk_index", &self.chunk_index)
+            .finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Debug for ipc::MediaInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MediaInfo")
