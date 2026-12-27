@@ -183,6 +183,57 @@ fn kind(message: &gui_frame::Msg) -> &'static str {
     }
 }
 
+#[test]
+fn a_saved_adapter_missing_at_login_keeps_local_control_but_refuses_network_operations() {
+    use protocol::ipc::{self, gui_frame::Msg};
+    let _guard = common::serial();
+    let (h, ()) = Harness::start_with(false, false, |a, _| {
+        config::lock::update_locked(&a.join("config/config.toml"), |cfg| {
+            cfg.network.listen_address = "192.168.1.5".into();
+            cfg.network.listen_adapter = Some("fixture:missing-lan".into());
+            cfg.discovery.enabled = false;
+        })
+        .unwrap();
+    });
+    h.a.wait_for("local core before DHCP", DEADLINE, |s| {
+        s.agent == "ready" && s.is_idle()
+    })
+    .unwrap();
+    let mut view = Window::open(&gui_endpoint_of(&h.a.root));
+    let status = view.status();
+    assert!(!status.connected && !status.discovery_enabled);
+    assert_eq!(
+        status.members.len(),
+        1,
+        "trust survives the missing interface"
+    );
+    let listener = status.local_listener.unwrap();
+    assert!(listener.waiting_for_adapter && listener.address.is_empty());
+    for message in [
+        Msg::StartPairing(ipc::StartPairing { window_s: 30 }),
+        Msg::PairWith(ipc::PairWith {
+            address: "127.0.0.1:9".into(),
+        }),
+        Msg::RequestPairing(ipc::RequestPairing {
+            address: "127.0.0.1:9".into(),
+            node_id: h.b.id.clone(),
+            ..Default::default()
+        }),
+    ] {
+        assert!(
+            matches!(view.request(message), Msg::OpResult(r) if !r.ok && r.error_code=="ADAPTER_WAITING")
+        );
+    }
+    let network = config::Config::load(h.a.root.join("config/config.toml"))
+        .unwrap()
+        .network;
+    assert_eq!(network.listen_address, "192.168.1.5");
+    assert_eq!(
+        network.listen_adapter.as_deref(),
+        Some("fixture:missing-lan")
+    );
+}
+
 /// `GetStatus`, `GetTopology` and a pushed `Status` over the documented endpoint.
 #[test]
 fn the_gui_endpoint_answers_and_pushes_the_status() {
@@ -198,6 +249,11 @@ fn the_gui_endpoint_answers_and_pushes_the_status() {
     );
     assert!(status.is_owner);
     assert_eq!(status.focus, "LOCAL", "nothing is remote yet");
+    let bound = status.local_listener.as_ref().unwrap();
+    let saved = config::Config::load(harness.a.root.join("config/config.toml")).unwrap();
+    assert_eq!(bound.address, "127.0.0.1");
+    assert_eq!(bound.port, u32::from(saved.network.port_input));
+    assert!(!bound.waiting_for_adapter);
     assert_eq!(status.members.len(), 1, "one peer is linked: {status:?}");
     assert!(status.members[0].online);
     // `Status.members[].display_name` comes from the trust record, and that record's name is

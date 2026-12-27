@@ -710,6 +710,13 @@ message Status {
   repeated AppEdge app_edges = 61; // 0..16; no rule on older cores
   LinkReview link_review = 62; // a local, expiring receipt. No URI in status.
   WorkdayReport workday = 63; // absent before Start and after Clear
+  LocalListener local_listener = 64; // local only; absent on legacy cores
+}
+message LocalListener {
+  string address = 1; // bound IP; empty when unavailable
+  uint32 port = 2;
+  bool waiting_for_adapter = 3;
+  bool follows_profile = 4; // false for a temporary --listen override
 }
 message PendingUnpairNotice {
   string node_id = 1;

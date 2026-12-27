@@ -128,6 +128,18 @@ pub(super) fn show(
                     if !vm.pairing.dialing {
                         dock::request(ui, pal, vm, actions);
                     }
+                } else if let Some(reason) = vm.workspace().and_then(|w| w.network_issue()) {
+                    title(ui, Key::NetworkWaiting);
+                    widgets::wrapped(ui, text(lang, reason), 14., fam::sans(), pal.ink2);
+                    act(
+                        ui,
+                        pal,
+                        text(lang, Key::Settings),
+                        Kind::Plain,
+                        true,
+                        actions,
+                        || Action::ToggleModal(Modal::Settings),
+                    );
                 } else if guide.page == Page::Manual || vm.pairing.window.is_some() {
                     title(ui, Key::ConnectByAddress2);
                     if vm.pairing.window.is_none() {

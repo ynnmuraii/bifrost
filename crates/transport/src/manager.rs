@@ -258,7 +258,10 @@ pub struct LinkManager {
     trusted_peers: Arc<StdRwLock<BTreeSet<NodeId>>>,
     /// Cached Hello; capability updates also reach established links.
     local_hello: Arc<RwLock<wire::Hello>>,
-    listen: SocketAddr,
+    /// None when the selected adapter was absent at login. Start listening
+    /// and dialing together, only after the first successful rebind.
+    listen: Option<SocketAddr>,
+    bound: StdRwLock<Option<SocketAddr>>,
     peers: Vec<SocketAddr>,
     max_members: u8,
     pairing: PairingGate,
@@ -403,7 +406,8 @@ impl LinkManager {
                 identity,
                 trusted_peers,
                 local_hello,
-                listen,
+                listen: Some(listen),
+                bound: StdRwLock::new(None),
                 peers,
                 max_members,
                 pairing,
@@ -417,6 +421,27 @@ impl LinkManager {
             },
             events_rx,
         ))
+    }
+
+    /// What an actual bind obtained, not the desired address in the profile.
+    pub fn bound_address(&self) -> Option<SocketAddr> {
+        *self
+            .bound
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn report_listener(&self, address: Option<SocketAddr>) {
+        *self
+            .bound
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = address;
+    }
+
+    /// Before starting the manager, defer all configured dials and inbound
+    /// connections until the caller supplies the approved interface address.
+    pub fn wait_for_adapter(&mut self) {
+        self.listen = None;
     }
 
     /// Loads bounded persisted notify-only pins before the listener starts.
@@ -595,7 +620,7 @@ impl LinkManager {
             },
         );
         inner.discovered_routes.insert(expected, candidate);
-        let dialer = self.spawn_peer_dialer(expected, candidate);
+        let dialer = self.spawn_dialer(Some(expected), candidate);
         if let Some(previous) = inner.peer_dialers.insert(expected, dialer) {
             previous.abort();
         }
@@ -623,24 +648,28 @@ impl LinkManager {
         inner.discovery_decision(&pins, peer, address)
     }
 
-    fn spawn_peer_dialer(&self, peer: NodeId, address: SocketAddr) -> tokio::task::JoinHandle<()> {
-        let messages = self.messages_tx.clone();
-        let identity = Arc::clone(&self.identity);
-        let trusted_peers = Arc::clone(&self.trusted_peers);
-        let local_hello = Arc::clone(&self.local_hello);
-        let settings = self.settings;
-        tokio::spawn(async move {
-            dial_loop(
-                address,
-                Some(peer),
-                identity,
-                trusted_peers,
-                local_hello,
-                messages,
-                settings,
-            )
-            .await;
-        })
+    fn spawn_dialer(
+        &self,
+        peer: Option<NodeId>,
+        address: SocketAddr,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(dial_loop(
+            address,
+            peer,
+            Arc::clone(&self.identity),
+            Arc::clone(&self.trusted_peers),
+            Arc::clone(&self.local_hello),
+            self.messages_tx.clone(),
+            self.settings,
+        ))
+    }
+
+    async fn start_configured_dialers(&self) {
+        self.inner.lock().await.dialers = self
+            .peers
+            .iter()
+            .map(|&address| self.spawn_dialer(None, address))
+            .collect();
     }
 
     /// Removes a peer from the live verifier and stops its dynamic dialer.
@@ -842,37 +871,32 @@ impl LinkManager {
             TrustPolicy::Pairing,
             &[limits::ALPN_PAIR, limits::ALPN_PAIR_REQUEST],
         )?);
-        let mut listener = bind_listener(self.listen).await?;
+        let mut listener = match self.listen {
+            Some(address) => Some(bind_listener(address).await?),
+            None => None,
+        };
         let local = self.identity.node_id();
         let settings = self.settings;
         let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES));
         let mut accept_backoff = AcceptBackoff::default();
 
-        // One dialer per configured peer.
-        let mut dialers = Vec::with_capacity(self.peers.len());
-        for address in self.peers.clone() {
-            let messages = self.messages_tx.clone();
-            let identity = Arc::clone(&self.identity);
-            let trusted_peers = Arc::clone(&self.trusted_peers);
-            let local_hello = Arc::clone(&self.local_hello);
-            dialers.push(tokio::spawn(async move {
-                dial_loop(
-                    address,
-                    None,
-                    identity,
-                    trusted_peers,
-                    local_hello,
-                    messages,
-                    settings,
-                )
-                .await;
-            }));
+        // The supervisor may cancel this future before another bind attempt.
+        struct Bound<'a>(&'a LinkManager);
+        impl Drop for Bound<'_> {
+            fn drop(&mut self) {
+                self.0.report_listener(None);
+            }
         }
-        self.inner.lock().await.dialers = dialers;
-
+        let _bound = Bound(self);
+        if let Some(listener) = &listener {
+            self.report_listener(Some(listener.local_addr()?));
+            self.start_configured_dialers().await;
+        }
         loop {
             tokio::select! {
-                (tcp, address) = accept_with_backoff(|| listener.accept(), &mut accept_backoff) => {
+                (tcp, address) = accept_with_backoff(
+                    || listener.as_ref().expect("guarded listener").accept(), &mut accept_backoff,
+                ), if listener.is_some() => {
                     let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
                         continue;
                     };
@@ -919,26 +943,38 @@ impl LinkManager {
         }
     }
 
-    async fn on_message(&self, message: ManagerMessage, local: NodeId, listener: &mut TcpListener) {
+    async fn on_message(
+        &self,
+        message: ManagerMessage,
+        local: NodeId,
+        listener: &mut Option<TcpListener>,
+    ) {
         match message {
             ManagerMessage::PeerRejected { peer } => {
                 let _ = self.events_tx.send(LinkEvent::PeerRejected { peer }).await;
             }
             ManagerMessage::RebindListener { address, reply } => {
                 let result = async {
-                    if listener.local_addr()? == address {
+                    if listener
+                        .as_ref()
+                        .is_some_and(|active| active.local_addr().ok() == Some(address))
+                    {
                         return Ok(address);
                     }
                     let replacement = bind_listener(address).await?;
                     let bound = replacement.local_addr()?;
-                    *listener = replacement;
+                    let starting = listener.replace(replacement).is_none();
+                    self.report_listener(Some(bound));
+                    if starting {
+                        self.start_configured_dialers().await;
+                    }
                     Ok(bound)
                 }
                 .await;
                 let _ = reply.send(result);
             }
             ManagerMessage::AddPeer { peer, address } => {
-                let dialer = self.spawn_peer_dialer(peer, address);
+                let dialer = self.spawn_dialer(Some(peer), address);
                 if let Some(previous) = self.inner.lock().await.peer_dialers.insert(peer, dialer) {
                     previous.abort();
                 }
@@ -1903,34 +1939,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deferred_listener_dials_only_after_the_first_successful_bind() {
+        let (root, local, peer, _other) = discovery_fixture("wait-for-adapter");
+        let dial_target = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mut manager = discovery_manager(local, &[peer.node_id()]);
+        manager.peers.push(dial_target.local_addr().unwrap());
+        manager.wait_for_adapter();
+        let manager = Arc::new(manager);
+        let service = Arc::clone(&manager);
+        let task = tokio::spawn(async move { service.run().await });
+        // Force a completed manager turn with a failed rebind, not a startup delay.
+        let busy = dial_target.local_addr().unwrap();
+        assert!(manager.rebind_listener(busy).await.is_err());
+        assert!(manager.inner.lock().await.dialers.is_empty());
+        assert!(manager.bound_address().is_none());
+        let local = manager
+            .rebind_listener("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(manager.bound_address(), Some(local));
+        let client = TcpStream::connect(local).await.unwrap();
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(3), dial_target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = manager.inner.lock().await.dialers[0].id();
+        manager
+            .rebind_listener("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(manager.inner.lock().await.dialers[0].id(), id);
+        drop((socket, client));
+        task.abort();
+        let _ = task.await;
+        assert!(manager.bound_address().is_none());
+        manager.kill_all().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn listener_rebind_preserves_links_and_keeps_old_listener_on_failure() {
         let (root, local, peer, _other) = discovery_fixture("rebind");
         let local_id = local.node_id();
         let peer_id = peer.node_id();
         let manager = discovery_manager(local, &[peer_id]);
         insert_live(&mut *manager.inner.lock().await, peer_id);
-        let mut listener = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let original = listener.local_addr().unwrap();
+        let mut listener = Some(bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap());
+        let original = listener.as_ref().unwrap().local_addr().unwrap();
         let occupied = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let blocked_address = occupied.local_addr().unwrap();
         for target in [blocked_address, "127.0.0.1:0".parse().unwrap()] {
-            let before = listener.local_addr().unwrap();
+            let before = listener.as_ref().unwrap().local_addr().unwrap();
             let (result, ()) = tokio::join!(manager.rebind_listener(target), async {
                 let message = manager.messages_rx.lock().await.recv().await.unwrap();
                 manager.on_message(message, local_id, &mut listener).await;
             },);
             if target == blocked_address {
                 assert!(matches!(result, Err(TransportError::Io(_))));
-                assert_eq!(listener.local_addr().unwrap(), before);
+                assert_eq!(listener.as_ref().unwrap().local_addr().unwrap(), before);
             } else {
                 let bound = result.unwrap();
                 assert_ne!(bound, original);
-                assert_eq!(listener.local_addr().unwrap(), bound);
+                assert_eq!(listener.as_ref().unwrap().local_addr().unwrap(), bound);
                 let released = bind_listener(original)
                     .await
                     .expect("old listening socket released");
                 drop(released);
             }
+            let listener = listener.as_ref().unwrap();
             let client = TcpStream::connect(listener.local_addr().unwrap())
                 .await
                 .unwrap();
@@ -1981,7 +2057,7 @@ mod tests {
         let mut manager = discovery_manager(local, &[peer]);
         let (events, mut receiver) = mpsc::channel(8);
         manager.events_tx = events;
-        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut listener = None;
         for (key, admitted, visible) in [
             ([5; 16], false, false),
             ([7; 16], true, false),
@@ -2046,7 +2122,7 @@ mod tests {
                 },
             );
         }
-        let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut listener = None;
         manager
             .on_message(
                 ManagerMessage::Report(LinkReport::Down {
@@ -2149,7 +2225,7 @@ mod tests {
             .await
             .unwrap();
         remote.flush().await.unwrap();
-        let mut manager_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut manager_listener = None;
         let report = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let message = manager.messages_rx.lock().await.recv().await.unwrap();

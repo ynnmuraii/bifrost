@@ -181,12 +181,12 @@ fn display_details(
         widgets::wrapped(ui, &node.name, 17.0, fam::sans_semibold(), pal.ink);
     }
     widgets::wrapped(ui, &mon.res, 13.0, fam::mono(), pal.ink);
-    if local && crate::ui::dock::remotely_usable_address(&vm.config.listen_address) {
-        let address = &vm.config.listen_address;
+    let (address, port) = vm.listener();
+    if local && port != 0 && crate::ui::dock::remotely_usable_address(address) {
         let socket = if address.contains(':') {
-            format!("[{address}]:{}", vm.config.port_input)
+            format!("[{address}]:{port}")
         } else {
-            format!("{address}:{}", vm.config.port_input)
+            format!("{address}:{port}")
         };
         ui.add(
             egui::Label::new(egui::RichText::new(socket).monospace().color(pal.ink))

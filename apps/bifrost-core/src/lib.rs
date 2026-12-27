@@ -589,16 +589,29 @@ async fn run_async(
         })
         .parse()
         .map_err(|error| format!("listen address: {error}"))?;
+    let mut waiting_for_adapter = false;
     // A DHCP lease can change while Bifrost is off. Only the config-driven listener is
     // healed: an explicit `--listen` is an operator decision, not a stale stored value.
     if options.listen.is_some() {
         // A temporary override must never follow or persist the profile's adapter.
         config.network.listen_address = listen.ip().to_string();
         config.network.listen_adapter = None;
-    } else if listen.is_ipv4() && !listen.ip().is_loopback() && !listen.ip().is_unspecified() {
-        let candidates = config::first_run::lan_interfaces();
-        if let Some(healed) = heal_stored_listen(paths, &mut config, &candidates)? {
-            listen = SocketAddr::new(healed.into(), config.network.port_input);
+    } else if let std::net::IpAddr::V4(stored) = listen.ip() {
+        if !stored.is_loopback() && !stored.is_unspecified() {
+            let candidates = config::first_run::lan_interfaces();
+            let pin = config.network.listen_adapter.as_deref();
+            if pin.is_some()
+                && config::heal_listen_address(stored, pin, &candidates)
+                    == config::ListenHeal::Unavailable
+            {
+                // Login can precede DHCP. Keep the approved selection on disk;
+                // loopback is temporary and never a substitute LAN or VPN.
+                waiting_for_adapter = true;
+                listen.set_ip(Ipv4Addr::LOCALHOST.into());
+                tracing::info!("waiting for the selected LAN adapter");
+            } else if let Some(healed) = heal_stored_listen(paths, &mut config, &candidates)? {
+                listen.set_ip(healed.into());
+            }
         }
     }
     let mut peers = dial_targets(&config, &trust).map_err(failure_message)?;
@@ -670,8 +683,11 @@ async fn run_async(
             max_ms: config.network.reconnect_backoff_ms[1],
         },
     };
-    let (manager, link_events) =
+    let (mut manager, link_events) =
         LinkManager::new(manager_config).map_err(|error| format!("link manager: {error}"))?;
+    if waiting_for_adapter {
+        manager.wait_for_adapter();
+    }
     manager
         .load_pending_unpairs(&paths.state_dir().join("pending-unpairs.toml"))
         .await

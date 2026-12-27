@@ -1198,6 +1198,7 @@ impl ViewModel {
             status.files_enabled = false;
             status.edge_pause_minutes = 0;
             status.workday = None;
+            status.local_listener = None;
         }
         self.inflight.clear();
         self.profiles.disconnected();
@@ -1948,6 +1949,15 @@ impl ViewModel {
                     .any(|inflight| inflight.request == Request::SetClipboardImages))
         {
             self.settings.clipboard_images_pending = None;
+        }
+        if let Some(listener) = status.local_listener.as_ref().filter(|l| {
+            l.follows_profile
+                && !l.waiting_for_adapter
+                && is_lan_address(&l.address)
+                && self.settings.lan.applied.is_none()
+                && self.config.listen_address != l.address
+        }) {
+            self.config.listen_address.clone_from(&listener.address);
         }
         self.config.discovery_enabled = status.discovery_enabled;
         self.config.accept_pairing_requests = status.accept_pairing_requests;
@@ -3116,6 +3126,19 @@ impl ViewModel {
             Action::RestartCore => {}
             Action::DismissFirstRun => self.settings.first_run = false,
             _ => {}
+        }
+    }
+
+    /// A live override or DHCP lease is authoritative for display and sharing.
+    /// A legacy core lacks this field; only then use the stored destination.
+    pub(crate) fn listener(&self) -> (&str, u16) {
+        if self.silent || (self.status.is_some() && !self.connection.is_connected()) {
+            return ("", 0);
+        }
+        match self.status.as_ref().and_then(|s| s.local_listener.as_ref()) {
+            Some(l) if l.waiting_for_adapter => ("", 0),
+            Some(l) => (&l.address, u16::try_from(l.port).unwrap_or_default()),
+            None => (&self.config.listen_address, self.config.port_input),
         }
     }
 
@@ -4972,6 +4995,7 @@ fn code_label(lang: Lang, code: &str) -> String {
     match code {
         "GUI_QUEUE_FULL" => text(lang, Key::GuiQueueFull).to_owned(),
         "WORKDAY_CHANGED" => text(lang, Key::WorkdayStale).into(),
+        "ADAPTER_WAITING" => text(lang, Key::SelectedNetworkWaiting).into(),
         "" => text(lang, Key::NoCode).to_owned(),
         "EMERGENCY_HOTKEY" => text(lang, Key::NoEmergencyKey).to_owned(),
         "RECEIVER_TAKEOVER" => text(lang, Key::TheSessionCannotBeEndedWithPhysicalInput).to_owned(),

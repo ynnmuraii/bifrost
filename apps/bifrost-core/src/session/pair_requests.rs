@@ -377,6 +377,9 @@ impl Session {
     }
 
     pub(super) fn start_pair_request(&mut self, request: ipc::RequestPairing) -> ipc::OpResult {
+        if self.discovery.waiting {
+            return result(false, "ADAPTER_WAITING");
+        }
         if self.pair_requests.outgoing_task.is_some() {
             return result(false, "PAIRING_REQUEST_BUSY");
         }

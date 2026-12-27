@@ -88,6 +88,9 @@ impl Workspace<'_> {
         if !s.transition_disabled_reason.is_empty() {
             emit(text(lang, Key::AdviceRetry), None);
         }
+        if let Some(reason) = self.network_issue() {
+            emit(text(lang, reason), Some(Remedy::Settings));
+        }
         let no_clip = missing("TEXT_CLIPBOARD");
         if no_clip && s.clipboard_enabled {
             emit(text(lang, Key::AdviceClipMissing), None);
@@ -95,7 +98,9 @@ impl Workspace<'_> {
         let mut local_off = false;
         for peer in self.peers() {
             let (key, action) = if !peer.online {
-                if peer.pairing_maybe_removed {
+                if self.network_issue().is_some() {
+                    continue;
+                } else if peer.pairing_maybe_removed {
                     (Key::AdviceUnpaired, Some(Remedy::Pairs))
                 } else {
                     (Key::AdviceOffline, None)
@@ -164,6 +169,42 @@ mod tests {
         assert_eq!(
             issues(&s),
             [(text(Lang::En, Key::AdvicePortalWaiting).into(), None)]
+        );
+    }
+
+    #[test]
+    fn a_missing_local_interface_is_not_a_lost_pair_or_a_peer_outage() {
+        let mut s = Status {
+            focus: "LOCAL".into(),
+            members: vec![MemberStatus {
+                node_id: "peer".into(),
+                display_name: "LAPTOP".into(),
+                ..Default::default()
+            }],
+            local_listener: Some(protocol::ipc::LocalListener {
+                waiting_for_adapter: true,
+                follows_profile: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            Workspace(&s).headline(Lang::Ru),
+            text(Lang::Ru, Key::NetworkWaiting)
+        );
+        assert_eq!(
+            issues(&s),
+            [(
+                text(Lang::En, Key::SelectedNetworkWaiting).into(),
+                Some(Remedy::Settings)
+            )]
+        );
+        s.local_listener.as_mut().unwrap().waiting_for_adapter = false;
+        assert_eq!(issues(&s)[0].0, text(Lang::En, Key::NetworkPortBusy));
+        s.local_listener.as_mut().unwrap().address = "192.168.1.5".into();
+        assert_eq!(
+            issues(&s)[0].0,
+            fill(Lang::En, Key::AdviceOffline, &[&"LAPTOP"])
         );
     }
 

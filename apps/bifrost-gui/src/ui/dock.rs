@@ -508,8 +508,10 @@ fn this_computer(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
     let lang = vm.look.language;
     cell_head(ui, pal, "A", text(lang, Key::ThisComputerTitle));
     super::rename::show(ui, pal, vm, &vm.this_name(), actions);
-    let address = vm.config.listen_address.as_str();
-    if !remotely_usable_address(address) {
+    let (address, port) = vm.listener();
+    if let Some(reason) = vm.workspace().and_then(|w| w.network_issue()) {
+        widgets::hint(ui, pal, text(lang, reason));
+    } else if port == 0 || !remotely_usable_address(address) {
         widgets::text(
             ui,
             text(lang, Key::NoAddressIsSelected),
@@ -523,7 +525,7 @@ fn this_computer(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
             text(lang, Key::PickAnAddressOnTheLocalNetworkInTheSettings),
         );
     } else {
-        let port = format!(":{}", vm.config.port_input);
+        let port = format!(":{port}");
         let width = ui.available_width();
         let galley = if address.contains(':') && !address.starts_with('[') {
             widgets::mono_runs(
@@ -597,13 +599,27 @@ pub(super) fn window(
     if vm.active_guide().is_none() {
         cell_head(ui, pal, "B", text(lang, Key::PairingWindow));
     }
+    if vm.workspace().is_some_and(|w| w.network_issue().is_some()) {
+        return;
+    }
     match (&vm.pairing.window, vm.pairing.window_deadline) {
         (Some(window), Some(deadline)) => {
-            let usable_address = remotely_usable_address(&window.address);
+            let endpoint = vm
+                .status
+                .as_ref()
+                .and_then(|s| s.local_listener.as_ref())
+                .and_then(|l| {
+                    Some(
+                        SocketAddr::new(l.address.parse().ok()?, u16::try_from(l.port).ok()?)
+                            .to_string(),
+                    )
+                });
+            let destination = endpoint.as_deref().unwrap_or(&window.address);
+            let usable_address = remotely_usable_address(destination);
             widgets::text(
                 ui,
                 if usable_address {
-                    &window.address
+                    destination
                 } else {
                     text(lang, Key::NoAddressIsSelected)
                 },
@@ -736,7 +752,10 @@ pub(super) fn dial(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &m
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             submit = true;
         }
-        let can = vm.connection.is_connected() && !address.trim().is_empty() && !vm.pairing.dialing;
+        let can = vm.connection.is_connected()
+            && !address.trim().is_empty()
+            && !vm.pairing.dialing
+            && !vm.workspace().is_some_and(|w| w.network_issue().is_some());
         let label = if vm.pairing.dialing {
             text(lang, Key::Connecting2)
         } else {

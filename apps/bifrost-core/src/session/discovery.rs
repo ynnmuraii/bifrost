@@ -62,6 +62,10 @@ pub(super) struct Discovery {
 }
 
 impl Discovery {
+    pub(super) fn follows_profile(&self) -> bool {
+        self.follow_dhcp
+    }
+
     pub(super) fn rescan(&mut self) {
         self.next_adapter_scan = None;
         self.next_service = None;
@@ -79,6 +83,7 @@ impl Session {
         follow_dhcp: bool,
     ) {
         self.discovery.follow_dhcp = follow_dhcp && network.listen_adapter.is_some();
+        self.discovery.waiting = self.discovery.follow_dhcp && self.listen.ip().is_loopback();
         self.discovery.enabled = settings.enabled;
         self.discovery.advertise = settings.advertise;
         self.discovery.network = Some(Arc::new(network));
@@ -233,6 +238,9 @@ impl Session {
     }
 
     async fn install_adapters(&mut self, adapters: Vec<config::Candidate>) {
+        if adapters.is_empty() && self.discovery.follow_dhcp && !self.discovery.waiting {
+            self.interrupt_pairing();
+        }
         self.discovery.waiting = adapters.is_empty() && self.discovery.follow_dhcp;
         if adapters != self.discovery.adapters {
             // Stop advertising the old selection even if the secondary

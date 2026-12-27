@@ -488,6 +488,16 @@ fn main() -> std::process::ExitCode {
                     setup.pairing.expanded = true;
                     setup.pairing.guide = Some(Box::default());
                     states.push((format!("{prefix}-guide-find-{tag}"), setup.clone()));
+                    let mut waiting = setup.clone();
+                    let status = waiting.status.as_mut().unwrap();
+                    status.connected = false;
+                    status.discovered_peers.clear();
+                    status.local_listener = Some(ipc::LocalListener {
+                        waiting_for_adapter: true,
+                        follows_profile: true,
+                        ..Default::default()
+                    });
+                    states.push((format!("{prefix}-guide-network-{tag}"), waiting));
                     setup.apply(event(Msg::PairingPrompt(ipc::PairingPrompt {
                         attempt_id: vec![7; 16],
                         sas_code: "482913".into(),

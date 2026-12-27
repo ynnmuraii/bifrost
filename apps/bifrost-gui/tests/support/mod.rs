@@ -129,6 +129,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
         app_edges: vec![],
         link_review: None,
         workday: None,
+        local_listener: None,
         activity_available: true,
         follow_activity: false,
         discovery_enabled: true,

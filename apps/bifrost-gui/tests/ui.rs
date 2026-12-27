@@ -2155,6 +2155,67 @@ fn updater_uses_a_startup_segment_and_aligned_release_actions() {
 }
 
 #[test]
+fn pairing_displays_the_bound_endpoint_without_persisting_an_override_or_a_stale_ip() {
+    use ui_text::{text, Key, Lang};
+    for (lang, theme) in [(Lang::En, Theme::Light), (Lang::Ru, Theme::Dark)] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.theme = theme;
+        vm.look.reduce_motion = true;
+        let mut status = status_with("LOCAL");
+        status.local_listener = Some(ipc::LocalListener {
+            address: "192.168.1.90".into(),
+            port: 47905,
+            ..Default::default()
+        });
+        vm.apply(event(Msg::Status(status.clone())));
+        vm.local(&Action::ToggleDock);
+        vm.apply(event(Msg::PairingWindow(ipc::PairingWindow {
+            open: true,
+            address: "192.168.1.24:47901".into(),
+            seconds_remaining: 60,
+            ..Default::default()
+        })));
+        let mut h = Harness::new();
+        let frame = h.settle(&vm, false);
+        expect(&frame, &["192.168.1.90:47905"]);
+        assert!(!shows(&frame, "192.168.1.24"));
+        assert_eq!(vm.config.listen_address, "192.168.1.24");
+        status.connected = false;
+        status.members.clear();
+        status.local_listener = Some(ipc::LocalListener {
+            waiting_for_adapter: true,
+            follows_profile: true,
+            ..Default::default()
+        });
+        vm.apply(event(Msg::PairingWindow(ipc::PairingWindow::default())));
+        vm.apply(event(Msg::Status(status.clone())));
+        vm.local(&Action::ToggleDock);
+        vm.local(&Action::ToggleDock);
+        let frame = h.settle(&vm, false);
+        expect(
+            &frame,
+            &[
+                text(lang, Key::SelectedNetworkWaiting),
+                text(lang, Key::NetworkWaiting),
+            ],
+        );
+        assert!(!shows(&frame, "192.168.1.24") && !shows(&frame, "192.168.1.90"));
+        assert!(!shows(&frame, text(lang, Key::GuideManual)));
+        status.local_listener = Some(ipc::LocalListener {
+            address: "192.168.1.37".into(),
+            port: 47901,
+            follows_profile: true,
+            ..Default::default()
+        });
+        vm.apply(event(Msg::Status(status)));
+        let ready = h.settle(&vm, false);
+        assert!(shows(&ready, text(lang, Key::GuideManual)));
+        assert_eq!(vm.config.listen_address, "192.168.1.37");
+    }
+}
+
+#[test]
 fn automatic_lan_keeps_the_choice_localized_across_themes() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         for theme in [Theme::Light, Theme::Dark] {

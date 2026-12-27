@@ -349,6 +349,19 @@ impl Session {
             app_edges: self.edges.applications(),
             link_review: self.review_prompt(),
             workday: self.workday.snapshot(|| self.wall_ms()),
+            local_listener: Some(match self.manager.bound_address() {
+                Some(bound) if !self.discovery.waiting => ipc::LocalListener {
+                    address: bound.ip().to_string(),
+                    port: u32::from(bound.port()),
+                    waiting_for_adapter: false,
+                    follows_profile: self.discovery.follows_profile(),
+                },
+                _ => ipc::LocalListener {
+                    waiting_for_adapter: self.discovery.waiting,
+                    follows_profile: self.discovery.follows_profile(),
+                    ..Default::default()
+                },
+            }),
             keyboard: Some(self.keyboard.preference()),
             keyboard_available: self.keyboard.available,
             keyboard_locks_available: self.keyboard.locks_available,
@@ -1619,6 +1632,12 @@ impl Session {
         window_s: u32,
         requester: Option<NodeId>,
     ) -> Result<pairing::Window, pairing::Refusal> {
+        if self.discovery.waiting {
+            return Err((
+                "ADAPTER_WAITING".into(),
+                "waiting for the selected LAN adapter".into(),
+            ));
+        }
         let now = self.now_ms();
         let opened = match requester {
             Some(requester) => self
@@ -1677,6 +1696,14 @@ impl Session {
         &mut self,
         address: String,
     ) -> oneshot::Receiver<pairing::Verdict> {
+        if self.discovery.waiting {
+            let (send, wait) = oneshot::channel();
+            let _ = send.send(Err((
+                "ADAPTER_WAITING".into(),
+                "waiting for the selected LAN adapter".into(),
+            )));
+            return wait;
+        }
         let (ceremony_id, answer, mut cancelled) = self.pairing.begin();
         let wait = self.pairing.dial_started(ceremony_id);
         let parsed: std::net::SocketAddr = match address.parse() {

@@ -86,6 +86,17 @@ impl<'a> Workspace<'a> {
         })
     }
 
+    pub fn network_issue(self) -> Option<Key> {
+        let listener = self.0.local_listener.as_ref()?;
+        if listener.waiting_for_adapter {
+            Some(Key::SelectedNetworkWaiting)
+        } else if listener.address.is_empty() {
+            Some(Key::NetworkPortBusy)
+        } else {
+            None
+        }
+    }
+
     pub fn input_stopped(self) -> bool {
         self.0.agent_restart_circuit_open
     }
@@ -217,6 +228,12 @@ impl<'a> Workspace<'a> {
     pub fn headline(self, lang: Lang) -> String {
         let s = self.0;
         let route = self.input();
+        if !s.connected
+            && matches!(route, Input::Here | Input::OwnedElsewhere)
+            && self.network_issue().is_some()
+        {
+            return text(lang, Key::NetworkWaiting).to_owned();
+        }
         let key = match route {
             Input::Here => Key::InputHere,
             Input::Preparing => Key::PreparingTheSwitch,
