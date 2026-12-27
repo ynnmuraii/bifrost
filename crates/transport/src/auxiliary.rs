@@ -29,6 +29,7 @@ pub enum AuxPurpose {
     AudioReverseKey,
     AudioForwardNonce,
     AudioReverseNonce,
+    FileBinding,
 }
 
 impl AuxPurpose {
@@ -38,6 +39,7 @@ impl AuxPurpose {
             Self::AudioReverseKey => b"bifrost-audio-v1/reverse-key",
             Self::AudioForwardNonce => b"bifrost-audio-v1/forward-nonce",
             Self::AudioReverseNonce => b"bifrost-audio-v1/reverse-nonce",
+            Self::FileBinding => b"bifrost-file-v1/binding",
         }
     }
 }
@@ -165,6 +167,14 @@ impl AuxiliarySecret {
         self.binding
     }
 
+    /// A cheap lifetime check for work already authorized on a side channel.
+    pub fn is_current(&self) -> bool {
+        self.state.upgrade().is_some_and(|state| {
+            let slot = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(&*slot, Slot::Ready(s) if self.binding==s.binding)
+        })
+    }
+
     /// Derive a 32-byte key without exposing the root; fail after parent revocation.
     ///
     /// Context MUST include both node ids in canonical order and a fresh per-session
@@ -267,6 +277,7 @@ mod tests {
             AuxPurpose::AudioReverseKey,
             AuxPurpose::AudioForwardNonce,
             AuxPurpose::AudioReverseNonce,
+            AuxPurpose::FileBinding,
         ];
         for (index, purpose) in purposes.iter().enumerate() {
             assert!(!purpose.label().is_empty());

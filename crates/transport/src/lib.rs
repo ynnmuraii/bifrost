@@ -6,6 +6,7 @@ pub use auxiliary::{
 };
 pub mod clipboard;
 pub mod convert;
+pub mod files;
 pub mod input_metrics;
 pub mod link;
 pub mod manager;

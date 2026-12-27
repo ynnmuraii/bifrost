@@ -37,6 +37,7 @@
 //! the decoder reserve memory. [`frame::decode_message`] composes framing and
 //! Protobuf decoding and reports `Ok(None)` while a frame is incomplete.
 
+pub mod files;
 pub mod frame;
 pub mod hello;
 pub mod limits;

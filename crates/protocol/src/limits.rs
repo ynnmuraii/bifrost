@@ -36,6 +36,11 @@ pub const PORT_CLIPBOARD: u16 = 47902;
 pub const ALPN_INPUT: &str = "bifrost/input/1";
 /// ALPN for the clipboard link. `05-protocol.md`.
 pub const ALPN_CLIPBOARD: &str = "bifrost/clipboard/1";
+/// Separate one-file TLS connection. Never offered on the input or clipboard listener.
+pub const ALPN_FILES: &str = "bifrost/files/1";
+pub const MAX_FRAME_FILES: usize = 65_536;
+pub const FILE_CHUNK: usize = 60 * 1024;
+pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// ALPN for the pairing channel; carries no runtime payload. `05-protocol.md`.
 pub const ALPN_PAIR: &str = "bifrost/pair/1";
 /// Prompt-only pairing requests; never permits runtime traffic or trust changes.

@@ -13,8 +13,8 @@
 //! read buffer into frames without copying.
 
 use crate::limits::{
-    ALPN_CLIPBOARD, ALPN_INPUT, ALPN_PAIR, MAX_FRAME_CLIPBOARD, MAX_FRAME_INPUT_CONTROL,
-    MAX_FRAME_IPC, MAX_FRAME_PAIRING,
+    ALPN_CLIPBOARD, ALPN_FILES, ALPN_INPUT, ALPN_PAIR, MAX_FRAME_CLIPBOARD, MAX_FRAME_FILES,
+    MAX_FRAME_INPUT_CONTROL, MAX_FRAME_IPC, MAX_FRAME_PAIRING,
 };
 use crate::wire;
 
@@ -29,6 +29,8 @@ pub enum Channel {
     InputControl,
     /// `Envelope` over a clipboard link, ALPN [`ALPN_CLIPBOARD`].
     Clipboard,
+    /// `FileFrame` over an accepted transfer, ALPN [`ALPN_FILES`].
+    Files,
     /// `PairingEnvelope` over the pairing channel, ALPN [`ALPN_PAIR`].
     Pairing,
     /// `AgentFrame`/`GuiFrame` over a local IPC channel; never on the network.
@@ -37,7 +39,8 @@ pub enum Channel {
 
 impl Channel {
     /// Every channel, for exhaustive tests and diagnostics.
-    pub const ALL: [Channel; 4] = [
+    pub const ALL: [Channel; 5] = [
+        Channel::Files,
         Channel::InputControl,
         Channel::Clipboard,
         Channel::Pairing,
@@ -50,6 +53,7 @@ impl Channel {
         match self {
             Channel::InputControl => MAX_FRAME_INPUT_CONTROL,
             Channel::Clipboard => MAX_FRAME_CLIPBOARD,
+            Channel::Files => MAX_FRAME_FILES,
             Channel::Pairing => MAX_FRAME_PAIRING,
             Channel::Ipc => MAX_FRAME_IPC,
         }
@@ -60,6 +64,7 @@ impl Channel {
         match self {
             Channel::InputControl => Some(ALPN_INPUT),
             Channel::Clipboard => Some(ALPN_CLIPBOARD),
+            Channel::Files => Some(ALPN_FILES),
             Channel::Pairing => Some(ALPN_PAIR),
             Channel::Ipc => None,
         }

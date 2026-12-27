@@ -8,6 +8,7 @@ fn protocol_identity_is_bifrost_v1() {
     assert_eq!(PROTOCOL_MINOR, 0);
     assert_eq!(ALPN_INPUT, "bifrost/input/1");
     assert_eq!(ALPN_CLIPBOARD, "bifrost/clipboard/1");
+    assert_eq!(Channel::Files.alpn(), Some("bifrost/files/1"));
     assert_eq!(ALPN_PAIR, "bifrost/pair/1");
     assert_eq!(ALPN_PAIR_REQUEST, "bifrost/pair-request/1");
 }
@@ -214,6 +215,7 @@ fn framing_prefix_boundaries_on_every_channel() {
     for (channel, max) in [
         (Channel::InputControl, 65536),
         (Channel::Clipboard, 32768),
+        (Channel::Files, 65536),
         (Channel::Pairing, 8192),
         (Channel::Ipc, 65536),
     ] {
@@ -230,6 +232,30 @@ fn framing_prefix_boundaries_on_every_channel() {
             };
             assert_eq!(decoder.decode(&prefix), expected, "{channel:?}, {len}");
         }
+    }
+}
+
+#[test]
+fn file_frames_carry_data_only_on_the_bounded_data_channel() {
+    use wire::file_frame::Body;
+    for body in [
+        Body::Bind(wire::FileBind {
+            parent_id: vec![1; 16],
+            offer_id: vec![2; 16],
+            proof: vec![3; 32],
+        }),
+        Body::Ready(true),
+        Body::Data(vec![7; FILE_CHUNK]),
+        Body::End(true),
+        Body::Saved(true),
+    ] {
+        round_trip(
+            Channel::Files,
+            wire::FileFrame {
+                seq: 1,
+                body: Some(body),
+            },
+        );
     }
 }
 
