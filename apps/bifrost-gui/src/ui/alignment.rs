@@ -38,13 +38,16 @@ pub(super) fn show(
     let pending = matches!(align.phase, Phase::Starting(_) | Phase::Stopping { .. });
     let close = if testing { Key::UndoTrial } else { Key::Cancel };
     let status = vm.status.as_ref();
-    let can_try = status.is_some_and(|s| {
+    let can_try = vm.workspace().is_some_and(|workspace| {
+        let s = workspace.0;
         s.focus == "LOCAL"
-            && s.is_owner
             && s.game_guard_reason.is_empty()
             && s.edge_pause_minutes == 0
-            && s.transition_disabled_reason.is_empty()
             && s.layout_editable
+            && align
+                .sides
+                .iter()
+                .any(|side| workspace.can_switch(&side.node))
     });
     let ready = align.spans().is_some();
     let stage = match align.phase {

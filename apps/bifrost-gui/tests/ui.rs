@@ -739,6 +739,8 @@ fn setup_from_a_bridge_has_working_marks_keyboard_cancel_and_an_actual_try_reque
         assert!(out.actions.contains(&Action::Align(Edit::Close)));
         vm.local(&Action::Align(Edit::Close));
         assert!(vm.take_outgoing().is_empty());
+        // A cooldown on another edge is not a permanent ban on this trial.
+        vm.status.as_mut().unwrap().transition_disabled_reason = "another route".into();
         vm.local(&Action::Align(Edit::Open("cross".into())));
         harness.settle(&vm, false);
         let at = text_position(&mut harness, &vm, apply);

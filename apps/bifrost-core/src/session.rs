@@ -1724,7 +1724,7 @@ impl Session {
 
     fn transition_disabled_reason(&self) -> String {
         self.transition_retry
-            .reasons()
+            .active(self.now_ms())
             .map(|(peer, reason)| {
                 let name = self
                     .trust
@@ -2971,10 +2971,14 @@ impl Session {
                 tracing::warn!(?trigger, reason = reason.as_str(), "switch refused")
             }
             fr::Notice::Rejected { peer, code } => {
-                if self.transition_retry.reasons().any(|(failed_peer, _)| {
-                    failed_peer == peer
-                        || (*peer == self.node_id && *code == fr::ErrorCode::CaptureFailed)
-                }) {
+                if self
+                    .transition_retry
+                    .active(self.now_ms())
+                    .any(|(failed_peer, _)| {
+                        failed_peer == peer
+                            || (*peer == self.node_id && *code == fr::ErrorCode::CaptureFailed)
+                    })
+                {
                     tracing::debug!(peer = %peer, ?code, "peer refused during transition backoff");
                 } else {
                     tracing::warn!(peer = %peer, ?code, "peer refused");

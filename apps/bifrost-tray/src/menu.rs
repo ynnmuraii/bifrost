@@ -177,6 +177,12 @@ mod tests {
             targets(&items(Some(&s), Some(&doc), Lang::Ru)),
             ["neighbour", "distant"]
         );
+        s.transition_disabled_reason = "neighbour refused an edge crossing".into();
+        assert_eq!(
+            targets(&items(Some(&s), Some(&doc), Lang::En)),
+            ["neighbour", "distant"]
+        );
+        assert!(Workspace(&s).can_switch("distant"));
         s.focus = "REMOTE".into();
         s.active_peer_node_id = "distant".into();
         assert_eq!(

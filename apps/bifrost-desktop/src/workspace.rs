@@ -96,11 +96,12 @@ impl<'a> Workspace<'a> {
         )
     }
 
+    /// Explicit controls are independent of edge cooldowns. The diagnostic line
+    /// can describe an entirely different computer and is not an authorization bit.
     pub fn destinations(self) -> impl Iterator<Item = &'a MemberStatus> {
         let s = self.0;
         let available = s.is_owner
             && matches!(self.input(), Input::Here | Input::Sending)
-            && s.transition_disabled_reason.is_empty()
             && !s.agent_restart_circuit_open
             && !s
                 .capabilities_unavailable

@@ -35,9 +35,11 @@ impl TransitionRetry {
     pub(super) fn success(&mut self, peer: &NodeId) {
         self.failures.remove(peer);
     }
-    pub(super) fn reasons(&self) -> impl Iterator<Item = (&NodeId, &str)> {
+    // Keep the backoff step until success, but never report an expired refusal as active.
+    pub(super) fn active(&self, now_ms: u64) -> impl Iterator<Item = (&NodeId, &str)> {
         self.failures
             .iter()
+            .filter(move |(_, failure)| now_ms < failure.until_ms)
             .map(|(peer, failure)| (peer, failure.reason.as_str()))
     }
 }
@@ -61,6 +63,23 @@ mod tests {
         assert!(!retry.blocked(&peer, 10_000));
         assert_eq!(retry.fail(peer, 10_000, "LeaseMismatch".into()), Some(250));
     }
+    #[test]
+    fn the_visible_refusal_ends_with_the_affected_edge_not_the_retry_history() {
+        let a = NodeId::new([1; 32]);
+        let b = NodeId::new([2; 32]);
+        let mut retry = TransitionRetry::default();
+        retry.fail(a, 0, "first".into());
+        retry.fail(b, 200, "second".into());
+        assert_eq!(retry.active(249).count(), 2);
+        assert_eq!(retry.active(250).collect::<Vec<_>>(), [(&b, "second")]);
+        assert!(!retry.blocked(&a, 250));
+        assert!(retry.blocked(&b, 250));
+        assert_eq!(retry.active(450).count(), 0);
+        assert_eq!(retry.fail(a, 500, "refused".into()), Some(2_000));
+        retry.success(&a);
+        assert_eq!(retry.active(501).count(), 0);
+    }
+
     #[test]
     fn warnings_only_advance_with_the_backoff_step() {
         let peer = NodeId::new([1; 32]);
