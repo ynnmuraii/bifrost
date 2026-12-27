@@ -11,6 +11,7 @@ pub(super) enum Edit {
     Rename(String),
     Pointer(NodeId, config::PointerProfile),
     Edge(Box<config::edge::Rule>),
+    AppEdge(String, Option<config::edge::Mode>),
     Activity(bool),
     Files(bool),
     Keyboard(config::KeyboardMode, bool),
@@ -22,6 +23,13 @@ impl Edit {
             Self::Rename(name) => config.node.display_name.clone_from(name),
             Self::Activity(enabled) => config.input.follow_activity = *enabled,
             Self::Files(enabled) => config.files.enabled = *enabled,
+            Self::AppEdge(app, mode) => {
+                if let Some(mode) = mode {
+                    config.input.app_edges.insert(app.clone(), *mode);
+                } else {
+                    config.input.app_edges.remove(app);
+                }
+            }
             Self::Keyboard(mode, locks) => {
                 config.input.keyboard_mode = *mode;
                 config.input.share_locks = *locks;
@@ -71,6 +79,7 @@ impl Session {
                 Edit::Rename(_) => "RENAME_WRITE",
                 Edit::Pointer(..)
                 | Edit::Edge(_)
+                | Edit::AppEdge(..)
                 | Edit::Activity(_)
                 | Edit::Keyboard(..)
                 | Edit::Files(_) => "CONFIG_SAVE_FAILED",
@@ -113,6 +122,7 @@ impl Session {
             }
             Some(Edit::Pointer(peer, profile)) => self.pointer.applied(peer, profile),
             Some(Edit::Edge(rule)) => self.edge_saved(*rule),
+            Some(Edit::AppEdge(app, mode)) => self.app_edge_saved(app, mode),
             Some(Edit::Files(enabled)) => {
                 if enabled {
                     self.files.enabled = true;

@@ -113,6 +113,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
             ipc::GuiFeature::Keyboard as i32,
             ipc::GuiFeature::Files as i32,
             ipc::GuiFeature::FileClipboard as i32,
+            ipc::GuiFeature::AppEdges as i32,
         ],
         keyboard: Some(ipc::KeyboardPreference {
             mode: "independent".into(),
@@ -123,6 +124,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
         files_enabled: false,
         file_transfer: None,
         file_clipboard: true,
+        app_edges: vec![],
         activity_available: true,
         follow_activity: false,
         discovery_enabled: true,

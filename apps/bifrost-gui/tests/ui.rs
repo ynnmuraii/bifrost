@@ -1815,6 +1815,52 @@ fn activity_mode_needs_a_capable_source_and_an_explicit_action() {
 }
 
 #[test]
+fn application_rules_show_the_last_app_without_saving_it_on_sight_and_hide_for_unsupported_desktops(
+) {
+    use ui_text::{text, Key};
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.reduce_motion = true;
+        vm.look.language = lang;
+        let mut s = status_with("LOCAL");
+        s.game_guard_last_app = "Editor.EXE".into();
+        s.game_guard_signals = Some(ipc::GameGuardSignals {
+            available: true,
+            ..Default::default()
+        });
+        vm.apply(event(Msg::Status(s.clone())));
+        vm.settings.game_guard_apps_open = true;
+        vm.modal = Some(Modal::Settings);
+        let mut h = Harness::new();
+        let _ = h.settle(&vm, false);
+        let last = text_position(&mut h, &vm, text(lang, Key::AppUseLast));
+        let actions = h.frame(&vm, false, SIZE, click_at(last)).output.actions;
+        assert!(actions.is_empty());
+        let shown = h.settle(&vm, false);
+        assert!(shows(&shown, "Editor.EXE"));
+        let apply = text_position(&mut h, &vm, text(lang, Key::Apply));
+        let actions = h.frame(&vm, false, SIZE, click_at(apply)).output.actions;
+        assert!(
+            matches!(actions.as_slice(),[Action::SetAppEdge(r)] if r.app=="editor.exe" && r.mode=="smart")
+        );
+        assert!(vm.status.as_ref().unwrap().app_edges.is_empty());
+        s.game_guard_signals = None;
+        vm.apply(event(Msg::Status(s.clone())));
+        assert!(shows(
+            &h.settle(&vm, false),
+            text(lang, Key::AppNotDetected)
+        ));
+        s.backend = "platform-wayland".into();
+        vm.apply(event(Msg::Status(s.clone())));
+        assert!(!shows(&h.settle(&vm, false), text(lang, Key::AppCrossings)));
+        s.backend = "platform-x11".into();
+        s.features.clear();
+        vm.apply(event(Msg::Status(s)));
+        assert!(!shows(&h.settle(&vm, false), text(lang, Key::AppCrossings)));
+    }
+}
+
+#[test]
 fn resume_crossings_is_available_without_altering_game_mode() {
     for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
         let mut vm = connected();

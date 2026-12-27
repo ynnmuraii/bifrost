@@ -335,10 +335,12 @@ impl Session {
                 ipc::GuiFeature::Keyboard as i32,
                 ipc::GuiFeature::Files as i32,
                 ipc::GuiFeature::FileClipboard as i32,
+                ipc::GuiFeature::AppEdges as i32,
             ],
             files_enabled: self.files.enabled,
             file_transfer: self.files.report(),
             file_clipboard: self.files.clipboard_supported,
+            app_edges: self.edges.applications(),
             keyboard: Some(self.keyboard.preference()),
             keyboard_available: self.keyboard.available,
             keyboard_locks_available: self.keyboard.locks_available,
@@ -736,6 +738,28 @@ impl Session {
         ipc::PendingEdits { edits }
     }
 
+    async fn checked_preference(
+        &mut self,
+        request_id: u64,
+        out: Replies,
+        edit: Result<super::workspace::Edit, &'static str>,
+    ) {
+        match edit {
+            Ok(edit) => self.save_preference(request_id, out, edit),
+            Err(code) => {
+                answer(
+                    &out,
+                    request_id,
+                    Msg::OpResult(ipc::OpResult {
+                        ok: false,
+                        error_code: code.into(),
+                    }),
+                )
+                .await
+            }
+        }
+    }
+
     /// One `GuiFrame` request, answered on the connection it came from.
     pub(crate) async fn on_gui_request(&mut self, request: crate::gui::Request) {
         #[cfg(feature = "audio")]
@@ -943,53 +967,28 @@ impl Session {
                 )
                 .await;
             }
-            Msg::SetKeyboard(pref) => match self.keyboard.edit(&pref) {
-                Some(edit) => self.save_preference(request_id, out, edit),
-                None => {
-                    answer(
-                        &out,
-                        request_id,
-                        Msg::OpResult(ipc::OpResult {
-                            ok: false,
-                            error_code: "KEYBOARD_UNAVAILABLE".into(),
-                        }),
-                    )
-                    .await
-                }
-            },
-            Msg::SetActivityOwnership(request) => {
-                if request.enabled && !self.activity_available() {
-                    answer(
-                        &out,
-                        request_id,
-                        Msg::OpResult(ipc::OpResult {
-                            ok: false,
-                            error_code: "ACTIVITY_UNAVAILABLE".into(),
-                        }),
-                    )
-                    .await;
-                } else {
-                    self.save_preference(
-                        request_id,
-                        out,
-                        super::workspace::Edit::Activity(request.enabled),
-                    );
-                }
+            Msg::SetKeyboard(pref) => {
+                self.checked_preference(
+                    request_id,
+                    out,
+                    self.keyboard.edit(&pref).ok_or("KEYBOARD_UNAVAILABLE"),
+                )
+                .await
             }
-            Msg::SetEdgeRule(request) => match self.edge_edit(&request) {
-                Ok(edit) => self.save_preference(request_id, out, edit),
-                Err(code) => {
-                    answer(
-                        &out,
-                        request_id,
-                        Msg::OpResult(ipc::OpResult {
-                            ok: false,
-                            error_code: code.into(),
-                        }),
-                    )
+            Msg::SetActivityOwnership(request) => {
+                let edit = (!request.enabled || self.activity_available())
+                    .then_some(super::workspace::Edit::Activity(request.enabled))
+                    .ok_or("ACTIVITY_UNAVAILABLE");
+                self.checked_preference(request_id, out, edit).await;
+            }
+            Msg::SetEdgeRule(request) => {
+                self.checked_preference(request_id, out, self.edge_edit(&request))
                     .await
-                }
-            },
+            }
+            Msg::SetAppEdge(request) => {
+                self.checked_preference(request_id, out, self.app_edge_edit(request))
+                    .await
+            }
             Msg::ClaimOwnership(_) => {
                 let response = self.claim().await;
                 answer(&out, request_id, Msg::OpResult(op_result(&response))).await;

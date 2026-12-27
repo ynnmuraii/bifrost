@@ -18,6 +18,7 @@
 //! service says something, and never otherwise.
 
 mod alignment;
+mod app_edges;
 mod appearance;
 pub mod audio_player;
 pub mod audio_settings;

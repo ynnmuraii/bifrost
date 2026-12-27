@@ -55,6 +55,10 @@ pointer_gain = 1.0
 # [input.pointer_profiles."<id>"]: motion_percent, scroll_percent (25–400),
 # match_distance, reverse_vertical, reverse_horizontal (по умолчанию false).
 edge_dwell_ms = 0                    # задержка у края против случайного перехода
+# app_edges = { "editor.exe" = "smart", "game.exe" = "blocked" }
+# Только для приложения на этом компьютере (имя exe или WM_CLASS в нижнем регистре).
+# smart, dwell (250 мс), resistance (12) и shortcut уточняют свободный край;
+# blocked запрещает автоматический переход. Для остальных действуют правила экранов.
 edge_hysteresis_px = 8
 takeover_threshold_px = 12           # receiver: физическое движение для takeover
 repeat_mode = "receiver_software"    # "receiver_native" | "receiver_software"

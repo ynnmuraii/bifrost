@@ -4,6 +4,60 @@ use protocol::ipc::{self, gui_frame::Msg};
 use std::time::{Duration, Instant};
 
 #[test]
+fn application_rules_are_local_normalized_and_cannot_turn_into_a_game_guard_exception() {
+    let _guard = common::serial();
+    let h = Harness::start(false, false);
+    h.wait_linked();
+    let mut a = Window::open(&gui_endpoint_of(&h.a.root));
+    let mut b = Window::open(&gui_endpoint_of(&h.b.root));
+    let old = a.status();
+    assert!(old.features.contains(&(ipc::GuiFeature::AppEdges as i32)));
+    let update = |ui: &mut Window, name: &str, mode: &str| {
+        let Msg::OpResult(result) = ui.request(Msg::SetAppEdge(ipc::AppEdge {
+            app: name.into(),
+            mode: mode.into(),
+        })) else {
+            panic!("expected a settings result")
+        };
+        result
+    };
+    for (name, mode) in [
+        ("*", "smart"),
+        ("/bin/paint", "blocked"),
+        ("editor", "free"),
+        ("editor", "unknown"),
+        ("editor", "shortcut"),
+    ] {
+        assert!(!update(&mut a, name, mode).ok);
+    }
+    assert!(a.status().app_edges.is_empty());
+    for mode in ["smart", "resistance", "dwell", "blocked"] {
+        assert!(update(&mut a, "FileEditor.EXE", mode).ok);
+        let s = a.status();
+        assert_eq!(
+            s.app_edges,
+            [ipc::AppEdge {
+                app: "fileeditor.exe".into(),
+                mode: mode.into()
+            }]
+        );
+        assert_eq!(s.game_guard_mode, old.game_guard_mode);
+        assert_eq!(s.game_guard_allow_apps, old.game_guard_allow_apps);
+        assert_eq!(s.game_guard_block_apps, old.game_guard_block_apps);
+        assert!(b.status().app_edges.is_empty());
+        let saved = config::Config::load(h.a.root.join("config/config.toml")).unwrap();
+        assert_eq!(saved.input.app_edges["fileeditor.exe"].as_str(), mode);
+    }
+    assert!(update(&mut a, "FILEEDITOR.exe", "inherit").ok);
+    assert!(a.status().app_edges.is_empty());
+    assert!(config::Config::load(h.a.root.join("config/config.toml"))
+        .unwrap()
+        .input
+        .app_edges
+        .is_empty());
+}
+
+#[test]
 fn pausing_prevents_an_automatic_lease_but_not_manual_switches_or_return() {
     let _guard = common::serial();
     let h = Harness::start_fault_controls(false, false);

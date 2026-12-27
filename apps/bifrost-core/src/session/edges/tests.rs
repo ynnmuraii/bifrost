@@ -39,6 +39,50 @@ fn gate(mode: Mode) -> Edges {
 }
 
 #[test]
+fn application_edits_never_spill_into_a_remote_chain_or_a_different_foreground_window() {
+    let source = NodeId::new([1; 32]);
+    let mut edges = gate(Mode::Free);
+    edges.apps.insert("editor.exe".into(), Mode::Dwell);
+    edges.apps.insert("game.exe".into(), Mode::Blocked);
+    edges.apps.insert("paint".into(), Mode::Resistance);
+    edges.apps.insert("studio".into(), Mode::Smart);
+    let app = |name: &str| ipc::GameGuardSignals {
+        available: true,
+        app: name.into(),
+        ..Default::default()
+    };
+    let push = |edges: &mut Edges, now| {
+        let (hit, p) = crossing(Edge::Right, 450.);
+        edges.consider(hit, &p, SCREEN, Point::new(1., 4.), now)
+    };
+    edges.foreground_changed(source, &app("EDITOR.EXE"));
+    assert!(push(&mut edges, 1).is_none());
+    assert!(edges.take_ready(250).is_none());
+    assert!(edges.take_ready(251).is_some());
+    assert!(push(&mut edges, 400).is_none());
+    edges.foreground_changed(source, &app("GAME.EXE"));
+    assert!(edges.take_ready(650).is_none());
+    assert!(push(&mut edges, 650).is_none());
+    let (mut chain, p) = crossing(Edge::Right, 450.);
+    chain.source.node = NodeId::new([3; 32]);
+    assert!(edges
+        .consider(chain, &p, SCREEN, Point::new(3., 0.), 651)
+        .is_some());
+    edges.foreground_changed(source, &app("Studio"));
+    assert!(push(&mut edges, 800).is_none());
+    edges.foreground_changed(source, &app("Paint"));
+    assert!(push(&mut edges, 900).is_none());
+    edges.push(Point::new(12., 0.), 901);
+    assert!(edges.take_ready(901).is_some());
+    edges.foreground_changed(source, &ipc::GameGuardSignals::default());
+    assert!(push(&mut edges, 1000).is_some());
+    edges.fallback.mode = Mode::Blocked;
+    edges.foreground_changed(source, &app("Editor.exe"));
+    assert!(push(&mut edges, 1200).is_none());
+    assert!(edges.deadline().is_none());
+}
+
+#[test]
 fn pauses_expire_at_each_requested_deadline_and_never_resurrect_a_dwell() {
     let mut edges = gate(Mode::Dwell);
     for minutes in [5, 15, 30] {

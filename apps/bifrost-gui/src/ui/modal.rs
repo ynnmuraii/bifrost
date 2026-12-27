@@ -1262,6 +1262,7 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
         if !vm.settings.game_guard_apps_open {
             return;
         }
+        super::app_edges::show(ui, pal, vm, actions);
         let id = ui.id().with("game_guard_lists");
         let mut lists = ui
             .data_mut(|data| data.get_temp::<(String, String)>(id))

@@ -3878,8 +3878,8 @@ impl Session {
                     );
                     self.game_guard_logged = false;
                 }
-                if self.game_guard_signals.app != signals.app {
-                    self.edges.cancel();
+                if self.game_guard_signals != *signals {
+                    self.edges.foreground_changed(self.node_id, signals);
                 }
                 self.game_guard_signals = signals.clone();
                 if !signals.app.is_empty() {
@@ -4895,8 +4895,9 @@ impl Session {
                 tracing::warn!(%error, "an agent frame from the tail could not be handled");
             }
         }
-        self.edges.cancel();
         self.game_guard_signals = protocol::ipc::GameGuardSignals::default();
+        self.edges
+            .foreground_changed(self.node_id, &self.game_guard_signals);
         self.game_guard_logged = false;
         self.fail_clipboard_applies().await;
         self.agent_lost_reported = true;

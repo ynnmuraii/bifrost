@@ -6,6 +6,14 @@ use protocol::ipc;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_RULES: usize = 128;
+pub const MAX_APPLICATIONS: usize = 16;
+
+/// The same input vocabulary as the local game guard. No patterns, paths
+/// or window titles. Normalization is performed on focus changes, not motion.
+pub fn application_key(value: &str) -> Option<String> {
+    let key = crate::game_guard::sanitize_app(value)?.to_lowercase();
+    (key.len() <= 128 && key != "." && key != "..").then_some(key)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -21,6 +29,17 @@ pub struct Policy {
 impl Policy {
     pub const DELAY: std::ops::RangeInclusive<u32> = 1..=5000;
     pub const PRESSURE: std::ops::RangeInclusive<u32> = 2..=64;
+
+    /// An app can always prohibit automatic exit, never relax a screen rule
+    /// or a protected region. Non-blocking modes only refine a Free edge.
+    pub fn for_application(mut self, mode: Mode) -> Self {
+        if mode == Mode::Blocked || self.mode == Mode::Free {
+            self.mode = mode;
+            self.delay_ms = if mode == Mode::Dwell { 250 } else { 0 };
+            self.pressure = if mode == Mode::Resistance { 12 } else { 0 };
+        }
+        self
+    }
 
     pub fn from_dwell(ms: u32) -> Self {
         if ms == 0 {
@@ -138,6 +157,60 @@ pub(crate) fn validate(rules: &[Rule]) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_edges_are_bounded_canonical_and_cannot_weaken_a_screen_guard() {
+        for bad in [
+            "",
+            "..",
+            "c:\\app.exe",
+            "/usr/bin/editor",
+            "*.exe",
+            "app\nname",
+            &"а".repeat(65),
+        ] {
+            assert!(application_key(bad).is_none());
+        }
+        assert_eq!(
+            application_key(" Редактор.EXE ").as_deref(),
+            Some("редактор.exe")
+        );
+        let mut cfg = crate::Config::default();
+        cfg.network.listen_address = "127.0.0.1".into();
+        for n in 0..MAX_APPLICATIONS {
+            cfg.input
+                .app_edges
+                .insert(format!("editor{n}"), Mode::Dwell);
+        }
+        assert!(cfg.validate().is_ok());
+        cfg.input.app_edges.insert("game.exe".into(), Mode::Blocked);
+        assert!(cfg.validate().is_err());
+        cfg.input.app_edges.clear();
+        cfg.input.app_edges.insert("Game.exe".into(), Mode::Blocked);
+        assert!(cfg.validate().is_err());
+        cfg.input.app_edges.clear();
+        cfg.input.app_edges.insert("game.exe".into(), Mode::Free);
+        assert!(cfg.validate().is_err());
+        let protected = Policy {
+            mode: Mode::Shortcut,
+            window_controls: true,
+            corners: true,
+            ..Default::default()
+        };
+        for mode in [Mode::Smart, Mode::Dwell, Mode::Resistance, Mode::Free] {
+            assert_eq!(protected.for_application(mode), protected);
+        }
+        assert_eq!(protected.for_application(Mode::Blocked).mode, Mode::Blocked);
+        assert!(Policy::from_dwell(721)
+            .for_application(Mode::Blocked)
+            .valid());
+        assert_eq!(
+            Policy::from_dwell(721)
+                .for_application(Mode::Smart)
+                .delay_ms,
+            721
+        );
+    }
 
     #[test]
     fn ambiguous_or_unsafe_overrides_do_not_survive_the_configuration_boundary() {

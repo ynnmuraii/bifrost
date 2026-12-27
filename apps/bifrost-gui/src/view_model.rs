@@ -262,6 +262,7 @@ pub enum Request {
     RenameComputer,
     Pointer(ipc::PointerOperation),
     EdgeRule,
+    AppEdge,
     Profile,
     ActivityOwnership,
     Keyboard,
@@ -344,6 +345,7 @@ impl Request {
             Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
+            Request::AppEdge => text(lang, Key::AppCrossings),
             Request::Profile => text(lang, Key::WorkspaceProfiles),
             Request::ActivityOwnership => text(lang, Key::ActivitySource),
             Request::Keyboard => text(lang, Key::InputLanguage),
@@ -1260,6 +1262,7 @@ impl ViewModel {
                     Request::RenameComputer
                     | Request::Profile
                     | Request::EdgeRule
+                    | Request::AppEdge
                     | Request::Pointer(ipc::PointerOperation::Save) => {
                         config::lock::ACQUIRE_TIMEOUT + REQUEST_TIMEOUT
                     }
@@ -2312,6 +2315,7 @@ impl ViewModel {
                 | Request::SetAppearance
                 | Request::SetDiscovery
                 | Request::SetPairingRequests
+                | Request::AppEdge
                 | Request::SetGameGuard => {
                     let id = self.begin_request(Request::GetStatus, Instant::now());
                     self.outgoing.push((id, Msg::GetStatus(ipc::GetStatus {})));
@@ -3182,6 +3186,7 @@ pub enum Action {
     /// Change this node's public label, not its identity.
     RenameComputer(String),
     SetEdgeRule(ipc::SetEdgeRule),
+    SetAppEdge(ipc::AppEdge),
     SetActivityOwnership(bool),
     SetKeyboard(ipc::KeyboardPreference),
     File(files::Edit),
@@ -3441,6 +3446,7 @@ impl Action {
             ),
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
             Action::SetEdgeRule(edit) => (Request::EdgeRule, Msg::SetEdgeRule(edit.clone())),
+            Action::SetAppEdge(edit) => (Request::AppEdge, Msg::SetAppEdge(edit.clone())),
             Action::SetKeyboard(pref) => (Request::Keyboard, Msg::SetKeyboard(pref.clone())),
             Action::File(edit) => return edit.wire(),
             Action::SetActivityOwnership(enabled) => (
@@ -4811,6 +4817,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::RenameComputer(_) => "RenameComputer",
         Msg::SetPointer(_) => "SetPointer",
         Msg::SetEdgeRule(_) => "SetEdgeRule",
+        Msg::SetAppEdge(_) => "SetAppEdge",
         Msg::SetActivityOwnership(_) => "SetActivityOwnership",
         Msg::SetKeyboard(_) => "SetKeyboard",
         Msg::SetFiles(_) => "SetFiles",
@@ -4916,6 +4923,8 @@ fn code_label(lang: Lang, code: &str) -> String {
         "INVALID_EDGE_RULE" => text(lang, Key::EdgeInvalid).to_owned(),
         "EDGE_NEEDS_KEY" => text(lang, Key::EdgeNeedsKey).to_owned(),
         "EDGE_RULE_LIMIT" => text(lang, Key::EdgeLimit).to_owned(),
+        "APP_EDGE_LIMIT" => text(lang, Key::AppEdgeLimit).into(),
+        "BAD_APP_NAME" => text(lang, Key::AppBadName).into(),
         "POINTER_RANGE" => text(lang, Key::PointerRange).to_owned(),
         "POINTER_OFFLINE" => text(lang, Key::PointerOffline).to_owned(),
         "CONFIG_SAVE_FAILED" => text(lang, Key::PreferenceNotSaved).to_owned(),
@@ -4946,6 +4955,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::CheckCrossing => request.label(lang).to_owned(),
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
+        Request::AppEdge => text(lang, Key::AppEdgeSaved).into(),
         Request::CopyFile => text(lang, Key::FileCopyConfirmed).into(),
         Request::ReadFile | Request::Profile => request.label(lang).to_owned(),
         Request::Files

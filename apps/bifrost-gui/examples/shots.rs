@@ -339,6 +339,26 @@ fn main() -> std::process::ExitCode {
             }
         } else {
             states.push((format!("{prefix}-main-{tag}"), mockup(theme, None, lang)));
+            let mut apps = mockup(theme, Some(Modal::Settings), lang);
+            apps.settings.game_guard_apps_open = true;
+            if let Some(s) = apps.status.as_mut() {
+                s.game_guard_signals = Some(ipc::GameGuardSignals {
+                    available: true,
+                    ..Default::default()
+                });
+                s.game_guard_last_app = "studio.exe".into();
+                s.app_edges = vec![
+                    ipc::AppEdge {
+                        app: "editor.exe".into(),
+                        mode: "smart".into(),
+                    },
+                    ipc::AppEdge {
+                        app: "studio.exe".into(),
+                        mode: "blocked".into(),
+                    },
+                ];
+            }
+            states.push((format!("{prefix}-app-edges-{tag}"), apps));
             if filter.as_ref().is_none_or(|f| f.contains("profile")) {
                 let (offer, preview) = profile_views(theme, lang);
                 states.push((format!("{prefix}-profile-offer-{tag}"), offer));
@@ -2107,6 +2127,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::Keyboard as i32,
             ipc::GuiFeature::Files as i32,
             ipc::GuiFeature::FileClipboard as i32,
+            ipc::GuiFeature::AppEdges as i32,
         ],
         file_clipboard: true,
         keyboard: Some(ipc::KeyboardPreference {

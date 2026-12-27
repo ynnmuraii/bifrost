@@ -12,6 +12,8 @@ use protocol::ipc;
 pub(super) struct Edges {
     fallback: Policy,
     rules: Vec<Rule>,
+    apps: std::collections::BTreeMap<String, Mode>,
+    foreground: Option<(NodeId, Mode)>,
     // Same order as the resolved topology, including split desktop-wide links.
     policies: Vec<Policy>,
     contact: Option<Contact>,
@@ -92,6 +94,26 @@ fn authored(link: &config::LinkConfig, local: NodeId, policy: Policy) -> Option<
 }
 
 impl Edges {
+    pub(super) fn foreground_changed(&mut self, local: NodeId, signals: &ipc::GameGuardSignals) {
+        self.cancel();
+        self.foreground = if self.apps.is_empty() || !signals.available {
+            None
+        } else {
+            config::edge::application_key(&signals.app)
+                .and_then(|key| self.apps.get(&key).map(|&m| (local, m)))
+        };
+    }
+
+    pub(super) fn applications(&self) -> Vec<ipc::AppEdge> {
+        self.apps
+            .iter()
+            .map(|(app, mode)| ipc::AppEdge {
+                app: app.clone(),
+                mode: mode.as_str().into(),
+            })
+            .collect()
+    }
+
     pub(super) fn cancel(&mut self) {
         self.contact = None;
     }
@@ -192,7 +214,13 @@ impl Edges {
         motion: Point,
         now: u64,
     ) -> Option<Transition> {
-        let policy = self.policy(&hit);
+        let mut policy = self.policy(&hit);
+        // A chain from a remote screen must not see the local foreground app.
+        if let Some((source, mode)) = self.foreground {
+            if source == hit.source.node {
+                policy = policy.for_application(mode);
+            }
+        }
         let previous = self.contact.take();
         if protected(policy, &hit, size) {
             return None;
@@ -312,10 +340,62 @@ impl Edges {
 }
 
 impl Session {
-    pub(crate) fn set_edge_source(&mut self, dwell_ms: u32, rules: Vec<Rule>) {
+    pub(crate) fn set_edge_source(
+        &mut self,
+        dwell_ms: u32,
+        rules: Vec<Rule>,
+        apps: std::collections::BTreeMap<String, Mode>,
+    ) {
+        self.edges.apps = apps;
+        self.edges
+            .foreground_changed(self.node_id, &self.game_guard_signals);
         self.edges.fallback = Policy::from_dwell(dwell_ms);
         self.edges.rules = rules;
         self.edges.rebuild(self.topology.as_ref());
+    }
+
+    fn accepts_mode(&self, mode: Mode) -> Result<(), &'static str> {
+        if mode == Mode::Shortcut
+            && !self.hotkey_status.iter().any(|b| {
+                b.action == ipc::HotkeyAction::ArmEdge as i32 && b.available && !b.chord.is_empty()
+            })
+        {
+            return Err("EDGE_NEEDS_KEY");
+        }
+        Ok(())
+    }
+
+    pub(super) fn app_edge_edit(
+        &self,
+        request: ipc::AppEdge,
+    ) -> Result<workspace::Edit, &'static str> {
+        let app = config::edge::application_key(&request.app).ok_or("BAD_APP_NAME")?;
+        let mode = if request.mode == "inherit" {
+            None
+        } else {
+            let mode = Mode::parse(&request.mode).map_err(|_| "INVALID_EDGE_RULE")?;
+            if mode == Mode::Free {
+                return Err("INVALID_EDGE_RULE");
+            }
+            if self.edges.apps.len() >= config::edge::MAX_APPLICATIONS
+                && !self.edges.apps.contains_key(&app)
+            {
+                return Err("APP_EDGE_LIMIT");
+            }
+            self.accepts_mode(mode)?;
+            Some(mode)
+        };
+        Ok(workspace::Edit::AppEdge(app, mode))
+    }
+
+    pub(super) fn app_edge_saved(&mut self, app: String, mode: Option<Mode>) {
+        if let Some(mode) = mode {
+            self.edges.apps.insert(app, mode);
+        } else {
+            self.edges.apps.remove(&app);
+        }
+        self.edges
+            .foreground_changed(self.node_id, &self.game_guard_signals);
     }
 
     pub(super) fn edge_edit(
@@ -337,13 +417,7 @@ impl Session {
             .find(|l| l.id == request.link_id)
             .ok_or("TRIAL_NO_LINK")?;
         let policy = Policy::try_from(request.policy.as_ref().ok_or("BAD_REQUEST")?)?;
-        if policy.mode == Mode::Shortcut
-            && !self.hotkey_status.iter().any(|b| {
-                b.action == ipc::HotkeyAction::ArmEdge as i32 && b.available && !b.chord.is_empty()
-            })
-        {
-            return Err("EDGE_NEEDS_KEY");
-        }
+        self.accepts_mode(policy.mode)?;
         let rule = authored(link, self.node_id, policy).ok_or("TRIAL_NO_LINK")?;
         for end in [&rule.a, &rule.b] {
             let node = NodeId::new(config::node_id_from_hex(&end.node_id).ok_or("UNKNOWN_PEER")?);

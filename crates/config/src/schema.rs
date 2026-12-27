@@ -1021,6 +1021,9 @@ pub struct InputConfig {
     pub edge_dwell_ms: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edge_rules: Vec<crate::edge::Rule>,
+    /// Local foreground overrides, keyed by a normalized basename or WM_CLASS.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub app_edges: BTreeMap<String, EdgeMode>,
     /// Retreat from an edge a return came home through, in logical units: the edge is
     /// re-armed that far inward (or after a short pause without pushing into it).
     #[serde(default = "default_edge_hysteresis_px")]
@@ -1055,6 +1058,7 @@ impl Default for InputConfig {
             pointer_profiles: BTreeMap::new(),
             edge_dwell_ms: 0,
             edge_rules: Vec::new(),
+            app_edges: BTreeMap::new(),
             edge_hysteresis_px: default_edge_hysteresis_px(),
             takeover_threshold_px: default_takeover_threshold_px(),
             follow_activity: false,
@@ -1088,6 +1092,17 @@ impl InputConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         self.hotkeys.validate()?;
         crate::edge::validate(&self.edge_rules)?;
+        if self.app_edges.len() > crate::edge::MAX_APPLICATIONS
+            || self.app_edges.iter().any(|(app, mode)| {
+                *mode == EdgeMode::Free || crate::edge::application_key(app).as_ref() != Some(app)
+            })
+        {
+            return Err(ConfigError::invalid(
+                "input.app_edges",
+                "invalid application rules",
+                "up to 16 lowercase application identifiers and a non-free crossing mode",
+            ));
+        }
         for (id, profile) in &self.pointer_profiles {
             if crate::node_id_from_hex(id).is_none()
                 || id.bytes().any(|b| b.is_ascii_uppercase())

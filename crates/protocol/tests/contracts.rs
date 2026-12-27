@@ -1205,6 +1205,30 @@ fn pointer_preferences_are_optional_for_older_windows_and_only_in_local_ipc() {
 }
 
 #[test]
+fn application_edges_stay_local_and_an_old_status_has_no_implicit_rule() {
+    use prost::Message;
+    let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
+    assert!(old.app_edges.is_empty());
+    assert!(!old.features.contains(&(ipc::GuiFeature::AppEdges as i32)));
+    let rule = ipc::AppEdge {
+        app: "editor.exe".into(),
+        mode: "smart".into(),
+    };
+    let request = ipc::GuiFrame {
+        msg: Some(ipc::gui_frame::Msg::SetAppEdge(rule.clone())),
+        ..Default::default()
+    };
+    assert_eq!(&request.encode_to_vec()[..2], &[0x92, 6]);
+    round_trip(Channel::Ipc, request);
+    let report = ipc::Status {
+        app_edges: vec![rule],
+        ..Default::default()
+    };
+    assert_eq!(&report.encode_to_vec()[..2], &[0xea, 3]);
+    round_trip(Channel::Ipc, report);
+}
+
+#[test]
 fn edge_rules_and_local_pressure_require_new_endpoints_and_leave_old_defaults_alone() {
     use prost::Message;
     assert!(
