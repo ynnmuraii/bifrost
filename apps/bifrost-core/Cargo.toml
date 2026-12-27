@@ -65,8 +65,12 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # Job objects: the agent must not outlive core (see `src/job.rs`).
+# IP Helper: wake the selected-adapter check on local IPv4 changes.
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
     "Win32_System_Threading",

@@ -10,6 +10,9 @@ use tokio::sync::{mpsc, watch};
 use super::Session;
 use crate::discovery::{Advertisement, Beacon, Received, Table};
 
+#[cfg(any(windows, target_os = "linux"))]
+mod changes;
+
 struct Runtime {
     state: watch::Sender<Advertisement>,
     events: mpsc::Receiver<Received>,
@@ -49,6 +52,8 @@ pub(super) struct Discovery {
     follow_dhcp: bool,
     pub waiting: bool,
     scan: Option<Scan>,
+    #[cfg(any(windows, target_os = "linux"))]
+    changes: Option<changes::Watch>,
     saving: Option<tokio::task::JoinHandle<Result<Ipv4Addr, String>>>,
     adapters: Vec<config::first_run::Candidate>,
     next_adapter_scan: Option<Instant>,
@@ -83,6 +88,16 @@ impl Session {
     ) {
         self.discovery.follow_dhcp = network.listen_adapter.is_some();
         self.discovery.waiting = self.discovery.follow_dhcp;
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.discovery.follow_dhcp {
+            self.discovery.changes = match changes::Watch::new() {
+                Ok(watch) => Some(watch),
+                Err(error) => {
+                    tracing::warn!(%error, "adapter notifications unavailable; using periodic checks");
+                    None
+                }
+            };
+        }
         self.discovery.enabled = settings.enabled;
         self.discovery.advertise = settings.advertise;
         self.discovery.network = Some(Arc::new(network));
@@ -239,6 +254,20 @@ impl Session {
             return;
         };
         let follow = self.discovery.follow_dhcp;
+        // Check after joining any previous scan so notices arriving during
+        // enumeration trigger a fresh decision instead of being forgotten.
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(changes) = &mut self.discovery.changes {
+            match changes.changed() {
+                Ok(true) => self.discovery.next_adapter_scan = None,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "adapter notifications stopped; using periodic checks");
+                    self.discovery.changes = None;
+                    self.discovery.next_adapter_scan = None;
+                }
+            }
+        }
         if (!self.discovery.enabled && !follow)
             || self
                 .discovery
