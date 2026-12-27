@@ -112,7 +112,7 @@ impl Session {
         if report.observed_us == 0 {
             self.activity.supported = false;
         } else if claim && self.activity_available() {
-            self.edges.returned_by_command();
+            self.edges.require_retreat();
             self.feed(fr::Input::Local(fr::LocalInput::Claim {
                 reason: fr::ClaimReason::Takeover,
             }))

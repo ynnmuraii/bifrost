@@ -650,6 +650,103 @@ fn the_emergency_while_local_re_arms_the_observation_without_a_restart() {
         .expect("the pointer must cross the edge once the observation is re-armed");
 }
 
+/// Network recovery must need neither a manual claim nor a new pairing. A
+/// cursor parked against the edge must not hand control back on reconnect.
+#[test]
+fn a_reconnected_edge_accepts_only_a_fresh_crossing_without_manual_repair() {
+    let _serial = common::serial();
+    let h = Harness::start_fault_controls(true, false);
+    let proxy = h.proxy.as_ref().unwrap();
+    let wait = Duration::from_secs(10);
+    h.wait_linked();
+    let cross = || {
+        h.a.wait_dry_capture("Observe");
+        h.a.seed_dry_pointer(1600., 540.);
+        h.a.hold_dry_pointer(1960., 540.);
+        for node in [&h.a, &h.b] {
+            node.wait_for("committed edge crossing", wait, |s| s.focus == "Remote")
+                .unwrap();
+        }
+        h.a.wait_dry_capture("Remote");
+    };
+    let dir = h.a.dry_control_dir();
+    let physical = |event| {
+        std::fs::write(dir.join("key.tmp"), event).unwrap();
+        std::fs::rename(dir.join("key.tmp"), dir.join("keys")).unwrap();
+    };
+    for (round, fault) in ["reset", "blackhole"].into_iter().enumerate() {
+        cross();
+        let with_ctrl = fault == "blackhole";
+        let old_links = h.a.marked("link up").len();
+        let applied = h.b.dry_control_dir().join("injected-keys.txt");
+        if with_ctrl {
+            physical("224 down\n");
+            h.b.wait_for("receiver holds synthetic Ctrl", wait, |_| {
+                std::fs::read_to_string(&applied).is_ok_and(|s| s.starts_with("224 Down"))
+            })
+            .unwrap();
+            proxy.blackhole();
+            for node in [&h.a, &h.b] {
+                node.wait_for("unreachable link retired", wait, |s| s.members == 0)
+                    .unwrap();
+            }
+            proxy.forward();
+        } else {
+            proxy.reset();
+        }
+        let restored = Instant::now();
+        h.a.wait_for("control stays here after loss", wait, |s| {
+            s.focus == "Local" && s.peer == "-" && s.pressed == usize::from(with_ctrl)
+        })
+        .unwrap();
+        h.b.wait_for("synthetic holds released", wait, |s| s.is_idle())
+            .unwrap();
+        if with_ctrl {
+            let released = h.b.dry_control_dir().join("released-counts.txt");
+            assert_eq!(std::fs::read_to_string(released).unwrap(), "1 0");
+            physical("224 up\n");
+            h.a.wait_for("physical Ctrl released locally", wait, |s| s.is_idle())
+                .unwrap();
+        }
+        h.a.wait_for("fresh authenticated connection", wait, |s| {
+            s.members == 1 && h.a.marked("link up").len() > old_links
+        })
+        .unwrap();
+        h.wait_linked();
+        let relinked = restored.elapsed();
+        h.a.hold_dry_pointer(1965., 540.);
+        let before = h.a.dry_local_passthrough();
+        h.a.trigger_dry_click();
+        h.a.wait_for("a click at the parked edge remains local", wait, |s| {
+            s.is_idle() && h.a.dry_local_passthrough() == before + 2
+        })
+        .unwrap();
+        cross();
+        h.a.trigger_dry_click();
+        h.b.wait_for("new click actually arrived", wait, |_| {
+            h.b.dry_injected_buttons().len() >= (round + 1) * 2
+        })
+        .unwrap();
+        println!(
+            "{fault}: reconnected in {relinked:?}, fresh edge and click in {:?}",
+            restored.elapsed()
+        );
+        h.a.hold_dry_pointer(1300., 540.);
+        for node in [&h.a, &h.b] {
+            node.wait_for("return over the same edge", wait, |s| s.is_idle())
+                .unwrap();
+        }
+        assert_eq!(
+            h.b.dry_injected_buttons(),
+            ["Left Down", "Left Up"].repeat(round + 1)
+        );
+        if with_ctrl {
+            assert_eq!(std::fs::read_to_string(applied).unwrap().lines().count(), 1);
+        }
+    }
+    assert!(h.a.switch_windows().is_empty());
+}
+
 /// `AC-02`, blackhole: the link stays up at the socket level and says nothing.
 #[test]
 fn a_blackholed_link_returns_both_sides_to_local() {

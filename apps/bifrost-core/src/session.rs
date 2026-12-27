@@ -1718,7 +1718,7 @@ impl Session {
         match &input {
             fr::Input::Local(fr::LocalInput::Emergency | fr::LocalInput::SuspendOrLock) => {
                 self.pending_target = None;
-                self.edges.returned_by_command();
+                self.edges.require_retreat();
             }
             fr::Input::Local(fr::LocalInput::SwitchRequest { .. }) => self.edges.cancel(),
             _ => {}
@@ -1745,6 +1745,12 @@ impl Session {
                 )
             });
             if previous_source != source && !normal_leave {
+                // Restoring a transport is not a request to resume input. Only
+                // a fresh approach from inside the screen may open a new lease.
+                self.pending_target = None;
+                self.remote_node = None;
+                self.remote_pointer = None;
+                self.edges.require_retreat();
                 if let Some(handle) = self.manager.handle(&peer).await {
                     handle.abort_input_lease(lease_id);
                 }
@@ -5379,7 +5385,7 @@ impl Session {
         self.edges.cancel();
         self.apply(outputs).await;
         if explicit_return && refusal.is_none() {
-            self.edges.returned_by_command();
+            self.edges.require_retreat();
             self.service_clipboard_follow(true).await;
         }
         match refusal {
@@ -5412,7 +5418,7 @@ impl Session {
         let Some(peer) = peer else {
             self.release_source_local_sound();
             self.pending_target = None;
-            self.edges.returned_by_command();
+            self.edges.require_retreat();
             let input = match self.router.lease() {
                 fr::LeaseSlot::Idle => None,
                 fr::LeaseSlot::Source(lease) if lease.state == fr::SourceState::Releasing => None,

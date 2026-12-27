@@ -107,7 +107,7 @@ fn an_explicit_return_ignores_outside_samples_until_a_real_retreat() {
     for side in Edge::ALL {
         let (_, mut p) = crossing(side, 540.);
         let normal = side.outward_normal();
-        edges.returned_by_command();
+        edges.require_retreat();
         for outward in [400., 1., 0., -4.] {
             let sample = Position::new("panel", p.x + normal.x * outward, p.y + normal.y * outward);
             edges.observe_return(&sample, SCREEN, 8.);

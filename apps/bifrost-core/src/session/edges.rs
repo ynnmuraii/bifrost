@@ -117,9 +117,9 @@ impl Edges {
     pub(super) fn cancel(&mut self) {
         self.contact = None;
     }
-    /// An explicit return has no geometric entry point. Do not treat the
-    /// virtual lease coordinate or a still-pinned cursor as a new approach.
-    pub(super) fn returned_by_command(&mut self) {
+    /// A command or interrupted lease has no geometric entry point. Do not
+    /// treat the virtual coordinate or a pinned cursor as a new approach.
+    pub(super) fn require_retreat(&mut self) {
         self.cancel();
         self.await_retreat = true;
     }
