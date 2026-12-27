@@ -19,7 +19,7 @@ pub enum Remedy {
 impl Workspace<'_> {
     pub fn needs_attention(self) -> bool {
         let s = self.0;
-        s.agent_restart_circuit_open
+        self.input_stopped()
             || !s.agent_degraded_reason.is_empty()
             || self.input() == Input::Blocked
             || matches!(

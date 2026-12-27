@@ -64,6 +64,34 @@ impl<'a> Workspace<'a> {
 
     pub const PAUSE_CHOICES: [u32; 3] = [5, 15, 30];
 
+    pub fn incoming_file(self) -> Option<&'a protocol::ipc::FileTransfer> {
+        self.0.file_transfer.as_ref().filter(|t| {
+            self.0.files_enabled
+                && t.incoming
+                && t.phase() == protocol::ipc::FilePhase::Incoming
+                && t.handle.len() == 16
+        })
+    }
+
+    pub fn input_stopped(self) -> bool {
+        self.0.agent_restart_circuit_open
+    }
+
+    pub fn clipboard_resume_failed(self) -> bool {
+        self.0.clipboard_pause_minutes == Some(0)
+    }
+
+    /// Never infer identity from a display name or offer a discovery card.
+    /// A legacy peer's lack of a status report is not an explicit refusal.
+    pub fn clipboard_targets(self) -> impl Iterator<Item = &'a MemberStatus> {
+        let local_enabled = self.0.clipboard_enabled
+            && !self.0.local_node_id.is_empty()
+            && self.0.clipboard_pause_minutes.is_none();
+        self.peers().filter(move |peer| {
+            local_enabled && peer.online && peer.clipboard_enabled != Some(false)
+        })
+    }
+
     pub fn can_pause_clipboard(self) -> bool {
         (self.0.clipboard_enabled || self.0.clipboard_pause_minutes.is_some())
             && self
@@ -73,9 +101,12 @@ impl<'a> Workspace<'a> {
     }
 
     pub fn clipboard_pause_note(self, lang: Lang) -> Option<String> {
-        self.0.clipboard_pause_minutes.map(|minutes| match minutes {
-            0 => text(lang, Key::ClipboardResumeFailed).to_owned(),
-            _ => fill(lang, Key::ClipboardPaused, &[&minutes]),
+        self.0.clipboard_pause_minutes.map(|minutes| {
+            if self.clipboard_resume_failed() {
+                text(lang, Key::ClipboardResumeFailed).to_owned()
+            } else {
+                fill(lang, Key::ClipboardPaused, &[&minutes])
+            }
         })
     }
 

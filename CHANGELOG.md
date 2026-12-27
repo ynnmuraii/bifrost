@@ -35,6 +35,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - On Windows and X11, drag a received file into a folder with a new gesture after saving. Bifrost never switches computers during a drag.
 - Save named workspace profiles, compare screen layouts and undo changes. Reconnecting familiar displays offers a preview, never an automatic switch or permission change.
 - The map waits for the control computer to be ready before accepting a move, so a first edit during startup no longer gets stranded as an offline change.
+- Quiet, private desktop alerts for incoming requests and recovery failures. Clicking an alert opens Bifrost without accepting anything.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -68,6 +69,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - В Windows и X11 принятый файл можно перетащить в папку за его имя. Для этого нужен новый жест, без перехода с зажатой кнопкой мыши.
 - В профилях можно сохранять рабочие места, сравнивать схемы экранов и отменять применение. При подключении знакомых экранов Bifrost предлагает просмотр, не переключая управление и не меняя разрешения.
 - При запуске карта ждёт, пока станет известно, какой компьютер принимает изменения. Первая перестановка экранов больше не попадает из-за этого в очередь несохранённых правок.
+- Тихие системные уведомления о входящих запросах и сбоях восстановления. Нажатие открывает Bifrost, но ничего не подтверждает.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

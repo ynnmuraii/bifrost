@@ -1286,15 +1286,7 @@ impl ViewModel {
     pub fn clipboard_targets(&self) -> impl Iterator<Item = &ipc::MemberStatus> {
         self.workspace()
             .into_iter()
-            .filter(|w| w.0.clipboard_enabled)
-            .flat_map(|workspace| {
-                let status = workspace.0;
-                workspace.peers().filter(move |member| {
-                    !status.local_node_id.is_empty()
-                        && member.online
-                        && member.clipboard_enabled != Some(false)
-                })
-            })
+            .flat_map(|w| w.clipboard_targets())
     }
 
     /// Remember the destination independently of subsequent status pushes.

@@ -557,13 +557,7 @@ fn rail_draw(
         row(
             index,
             section_icon(section),
-            if section == Modal::Files
-                && vm
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.file_transfer.as_ref())
-                    .is_some_and(|t| t.phase() == protocol::ipc::FilePhase::Incoming)
-            {
+            if section == Modal::Files && vm.workspace().and_then(|w| w.incoming_file()).is_some() {
                 text(lang, Key::FileWaitingHere)
             } else {
                 section.title(lang)

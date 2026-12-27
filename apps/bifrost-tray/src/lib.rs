@@ -1,6 +1,9 @@
 //! Lightweight desktop tray. It observes an existing core; it never starts one.
+mod alerts;
 mod audio;
 mod menu;
+#[cfg(target_os = "linux")]
+mod notifications;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod platform;
@@ -25,6 +28,7 @@ fn language_of(file: Option<&std::path::Path>) -> Lang {
 #[derive(Clone, Default)]
 struct State {
     status: Option<wire::Status>,
+    alert: Option<alerts::Alert>,
     topology: Option<wire::TopologyDoc>,
     audio: audio::Audio,
     /// The window's own `gui.toml`, read every time the menu is built.
@@ -142,6 +146,7 @@ async fn worker(
     state: watch::Sender<State>,
 ) {
     let mut id = 0u64;
+    let mut alerts = alerts::Alerts::default();
     loop {
         let connection = async {
             match &endpoint {
@@ -191,7 +196,15 @@ async fn worker(
                     frame = link.recv() => match frame {
                         Ok(frame) => match frame.msg {
                             Some(Msg::QuitDesktop(_)) if frame.request_id==0=>return,
-                            Some(Msg::Status(status)) => { state.send_modify(|s| s.status = Some(status)); }
+                            Some(Msg::Status(status)) => { state.send_modify(|s| {
+                                alerts.status(&status,std::time::Instant::now(),&mut s.alert);
+                                s.status=Some(status);
+                            }); }
+                            Some(Msg::IncomingPairingRequest(request))=>{state.send_if_modified(|s|{
+                                let previous=s.alert;
+                                alerts.pairing(&request,std::time::Instant::now(),&mut s.alert);
+                                s.alert!=previous
+                            });}
                             Some(Msg::TopologyDoc(topology)) => { state.send_modify(|s| s.topology = Some(topology)); }
                             Some(msg) => {
                                 let mut refresh = false;
@@ -250,6 +263,7 @@ async fn worker(
             }
             state.send_modify(|s| {
                 s.status = None;
+                s.alert = None;
                 s.topology = None;
                 s.audio.disconnected();
             });

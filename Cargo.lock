@@ -731,12 +731,14 @@ version = "0.6.0"
 dependencies = [
  "bifrost-desktop",
  "config",
+ "futures-util",
  "ipc",
  "ksni",
  "protocol",
  "tokio",
  "ui-text",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]

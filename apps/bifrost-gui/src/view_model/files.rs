@@ -1,7 +1,7 @@
 //! A picker or a native drop stages a file for review. Only the Send button
 //! creates an offer. The peer id, not a mutable display name, owns the selection.
 use super::{node_id_bytes, Modal, Msg, Outcome, Request, ViewModel};
-use protocol::ipc::{self, FileChoice, FilePhase};
+use protocol::ipc::{self, FileChoice};
 use std::path::{Path, PathBuf};
 use ui_text::{text, Key};
 
@@ -184,13 +184,15 @@ impl ViewModel {
         if !status.files_enabled && self.status.as_ref().is_some_and(|s| s.files_enabled) {
             self.settings.files = Draft::default();
         }
-        if let Some(t) = status
+        if status
             .file_transfer
             .as_ref()
-            .filter(|t| old.is_none_or(|o| o.handle != t.handle))
+            .is_some_and(|t| old.is_none_or(|o| o.handle != t.handle))
         {
             self.settings.files = Draft::default();
-            if t.phase() == FilePhase::Incoming
+            if bifrost_desktop::workspace::Workspace(status)
+                .incoming_file()
+                .is_some()
                 && self.modal.is_none()
                 && !self.appearance_open
                 && !self.pairing.expanded

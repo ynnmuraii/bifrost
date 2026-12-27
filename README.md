@@ -102,6 +102,8 @@ Closing the window keeps the service and your current session running. If the de
 
 Use the tray or **Settings → Pause crossings** to pause automatic edge switching for 5, 15 or 30 minutes. Manual switches and emergency return still work. **Resume crossings** ends the pause early. The timer never changes your game mode, edge rules or sharing permissions.
 
+The tray can show a silent system notification for a pairing request, an incoming file, exhausted input recovery or failed clipboard resumption. It never includes a computer name, code, file name or clipboard content. Clicking only opens Bifrost; approval stays in the window. Your desktop may suppress notifications.
+
 ## Platform support
 
 | Platform | Input sharing | Shared audio |

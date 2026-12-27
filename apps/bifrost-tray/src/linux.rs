@@ -83,6 +83,7 @@ pub(super) fn run(
         .build()
         .map_err(|e| e.to_string())?;
     runtime.block_on(async move {
+        let notices = tokio::spawn(crate::notifications::run(state.clone(), commands.clone()));
         let watcher_up = Arc::new(AtomicBool::new(true));
         let tray = Tray {
             state: state.borrow().clone(),
@@ -106,6 +107,7 @@ pub(super) fn run(
             }
         }
         ready.set(false);
+        notices.abort();
         handle.shutdown().await;
         Ok(())
     })

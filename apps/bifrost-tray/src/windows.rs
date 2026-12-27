@@ -17,11 +17,31 @@ const STOP: u32 = WM_APP + 3;
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+// The resident icon never stores balloon text: a taskbar recreation or
+// a tooltip update must not replay a request.
+fn balloon(icon: &NOTIFYICONDATAW, text: &str) -> NOTIFYICONDATAW {
+    let mut data = *icon;
+    data.uFlags = NIF_INFO | NIF_REALTIME;
+    data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+    for (dst, s) in [
+        (&mut data.szInfoTitle[..], "Bifrost"),
+        (&mut data.szInfo[..], text),
+    ] {
+        dst.fill(0);
+        let n = dst.len() - 1;
+        for (c, b) in dst[..n].iter_mut().zip(s.encode_utf16()) {
+            *c = b;
+        }
+    }
+    data
+}
 struct Window {
     state: watch::Receiver<State>,
     commands: mpsc::UnboundedSender<Action>,
     icon: RefCell<NOTIFYICONDATAW>,
+    shown: Cell<Option<u64>>,
     taskbar_created: u32,
     ready: bifrost_desktop::TrayReady,
 }
@@ -49,7 +69,7 @@ unsafe extern "system" fn procedure(
             match message {
                 CALLBACK => {
                     match lparam as u32 {
-                        WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        NIN_BALLOONUSERCLICK | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                             let _ = window.commands.send(Action::Open);
                         }
                         WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -97,14 +117,34 @@ unsafe extern "system" fn procedure(
                 UPDATE => {
                     let latest = window.state.borrow();
                     let text = latest.tooltip();
-                    // The icon is borrowed only for these statements, never across a
-                    // nested message loop (`TrackPopupMenu` below re-enters this function).
-                    let mut icon = window.icon.borrow_mut();
+                    let alert = latest.alert;
+                    let id = alert.map(|n| n.id);
+                    let changed = window.shown.replace(id) != id;
+                    let message = if changed {
+                        alert
+                            .map(|a| {
+                                ui_text::text(
+                                    crate::language_of(latest.look_file.as_deref()),
+                                    a.text,
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        ""
+                    };
+                    drop(latest);
+                    let mut icon = *window.icon.borrow();
                     icon.szTip.fill(0);
                     for (slot, ch) in icon.szTip.iter_mut().take(127).zip(text.encode_utf16()) {
                         *slot = ch;
                     }
-                    Shell_NotifyIconW(NIM_MODIFY, &*icon);
+                    if icon.szTip != window.icon.borrow().szTip {
+                        *window.icon.borrow_mut() = icon;
+                        Shell_NotifyIconW(NIM_MODIFY, &icon);
+                    }
+                    if changed {
+                        Shell_NotifyIconW(NIM_MODIFY, &balloon(&icon, message));
+                    }
                     return 0;
                 }
                 STOP | WM_CLOSE => {
@@ -214,6 +254,7 @@ pub(super) fn run(
             state: state.clone(),
             commands,
             icon: RefCell::new(notify),
+            shown: Cell::new(None),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             ready,
         });
@@ -223,6 +264,7 @@ pub(super) fn run(
         if Shell_NotifyIconW(NIM_ADD, &*window.icon.borrow()) != 0 {
             window.ready.set(true);
         }
+        PostMessageW(hwnd, UPDATE, 0, 0);
         // A watch receiver blocks without polling; status broadcasts wake the native loop.
         let address = hwnd as usize;
         let watcher = std::thread::Builder::new()
@@ -268,6 +310,45 @@ pub(super) fn run(
             Err(std::io::Error::last_os_error().to_string())
         } else {
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn alert_is_silent_and_never_part_of_the_resident_icon() {
+        let icon = NOTIFYICONDATAW {
+            uID: 17,
+            uFlags: NIF_ICON | NIF_TIP,
+            ..Default::default()
+        };
+        for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
+            for key in [
+                ui_text::Key::AlertInput,
+                ui_text::Key::AlertPairing,
+                ui_text::Key::AlertFile,
+                ui_text::Key::ClipboardResumeFailed,
+            ] {
+                let message = ui_text::text(lang, key);
+                let data = balloon(&icon, message);
+                assert_eq!(data.uID, 17);
+                assert_eq!(
+                    data.dwInfoFlags & (NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME),
+                    NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME
+                );
+                assert_eq!(data.uFlags, NIF_REALTIME | NIF_INFO);
+                assert_eq!(
+                    String::from_utf16(
+                        &data.szInfo[..data.szInfo.iter().position(|c| *c == 0).unwrap()]
+                    )
+                    .unwrap(),
+                    message
+                );
+                assert_eq!(icon.uFlags & NIF_INFO, 0);
+                assert!(icon.szInfo.iter().all(|c| *c == 0));
+            }
         }
     }
 }
