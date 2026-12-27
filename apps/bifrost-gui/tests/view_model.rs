@@ -549,10 +549,20 @@ fn clipboard_send_results_keep_destination_name_and_localize_success_and_failure
                 } else {
                     ui_text::Key::ClipboardSendFailed
                 },
-                &[("target", &"linux-box"), ("detail", &"linux-box: offline")],
+                &[
+                    ("target", &"linux-box"),
+                    (
+                        "detail",
+                        &ui_text::text(lang, ui_text::Key::ClipboardTargetFailed),
+                    ),
+                ],
             );
             assert_eq!(vm.outcome.as_ref().unwrap().text, expected);
             assert!(vm.inflight.is_empty());
+            assert!(!vm
+                .log
+                .iter()
+                .any(|line| line.contains("linux-box: offline")));
         }
     }
 }

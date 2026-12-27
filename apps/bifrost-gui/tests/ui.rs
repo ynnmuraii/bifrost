@@ -2659,6 +2659,64 @@ fn a_backend_that_cannot_deliver_the_clipboard_offers_no_switch() {
     );
 }
 
+#[test]
+fn clipboard_search_uses_fresh_matching_ids_not_preview_text_and_enter_copies_only_the_selected_item(
+) {
+    use bifrost_gui::view_model::Request;
+    let mut vm = connected();
+    vm.look.reduce_motion = true;
+    vm.local(&Action::ToggleModal(Modal::Clip));
+    let entry = |id, preview: &str| ipc::ClipboardHistoryEntry {
+        id,
+        preview: preview.into(),
+        direction: ipc::ClipboardHistoryDirection::Received as i32,
+        peer_name: "LAPTOP".into(),
+        ..Default::default()
+    };
+    vm.apply(event(Msg::ClipboardHistory(ipc::ClipboardHistory {
+        items: vec![entry(9, "first"), entry(8, "second"), entry(7, "third")],
+    })));
+    let mut h = Harness::new();
+    h.settle(&vm, false);
+    let search = egui::Id::new("history-find");
+    h.ctx.memory_mut(|m| m.request_focus(search));
+    let query = "beyond-preview";
+    let frame = h.frame(&vm, false, SIZE, vec![egui::Event::Text(query.into())]);
+    assert!(!shows(&frame, "first"));
+    let outgoing = (0..20)
+        .find_map(|_| {
+            h.frame(&vm, false, SIZE, Vec::new())
+                .output
+                .actions
+                .into_iter()
+                .find(|action| matches!(action, Action::SearchHistory(_)))
+        })
+        .expect("the debounced search runs");
+    assert!(!format!("{outgoing:?}").contains(query));
+    let Some((Request::SearchHistory, Msg::SearchClipboardHistory(find))) = outgoing.wire() else {
+        panic!("query not routed to core")
+    };
+    assert_eq!(find.query, query);
+    vm.local(&outgoing);
+    let id = vm.begin_request(Request::SearchHistory, Instant::now());
+    let found = |ids| Msg::ClipboardMatches(ipc::ClipboardMatches { ids });
+    vm.apply(support::answer(id + 1, found(vec![8])));
+    assert!(!shows(&h.settle(&vm, false), "second"));
+    vm.apply(support::answer(id, found(vec![9, 7])));
+    let visible = h.settle(&vm, false);
+    expect(&visible, &["first", "third"]);
+    assert!(!shows(&visible, "second"));
+    h.frame(&vm, false, SIZE, vec![key(egui::Key::ArrowDown)]);
+    let copy = h.frame(&vm, false, SIZE, vec![key(egui::Key::Enter)]);
+    assert_eq!(copy.output.actions, [Action::CopyClipboardHistory(7)]);
+    vm.apply(event(Msg::ClipboardHistory(
+        ipc::ClipboardHistory::default(),
+    )));
+    vm.apply(support::answer(id, found(vec![7])));
+    let cleared = h.settle(&vm, false);
+    assert!(!shows(&cleared, "third") && !shows(&cleared, query));
+}
+
 /// One history row is the metadata line (with a human size), the flat one-line
 /// preview and «Копировать»; «Обновить» is gone, and clearing asks first.
 #[test]

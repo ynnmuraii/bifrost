@@ -77,6 +77,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
             ipc::GuiFeature::CheckCrossing as i32,
             ipc::GuiFeature::HistoryAck as i32,
             ipc::GuiFeature::PauseClipboard as i32,
+            ipc::GuiFeature::HistorySearch as i32,
         ],
         discovery_enabled: true,
         accept_pairing_requests: true,

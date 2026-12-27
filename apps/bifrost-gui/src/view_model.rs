@@ -289,6 +289,7 @@ pub enum Request {
     SetGameGuard,
     /// Read the in-memory clipboard history.
     GetClipboardHistory,
+    SearchHistory,
     /// Copy a history item through the core's local clipboard adapter.
     CopyClipboardHistory,
     /// Send a history item to one online member.
@@ -349,6 +350,7 @@ impl Request {
             Request::SetDiscovery => text(lang, Key::LanDiscovery),
             Request::SetGameGuard => text(lang, Key::GameMode),
             Request::GetClipboardHistory => text(lang, Key::TheClipboardHistory),
+            Request::SearchHistory => text(lang, Key::FindClipboard),
             Request::CopyClipboardHistory => text(lang, Key::CopyFromTheHistory),
             Request::SendClipboardHistory => text(lang, Key::SendClipboardTo),
             Request::SetClipboardPolicy => text(lang, Key::ClipboardRouting),
@@ -361,6 +363,16 @@ impl Request {
             Request::RetryAgent => text(lang, Key::StartTheInputServiceAgain),
             Request::Shutdown => text(lang, Key::StopTheService),
         }
+    }
+}
+
+/// A short-lived local search term. Never include queries in diagnostic output.
+#[derive(Clone, PartialEq)]
+pub struct HistoryQuery(pub(crate) String);
+
+impl std::fmt::Debug for HistoryQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HistoryQuery(..)")
     }
 }
 
@@ -990,6 +1002,8 @@ pub struct ViewModel {
     pub app_versions: std::collections::BTreeMap<String, String>,
     /// Metadata only; full clipboard text remains in the core.
     pub clipboard_history: Vec<ipc::ClipboardHistoryEntry>,
+    /// IDs only. Query text is owned by the open panel, not by the model or settings.
+    pub(crate) history_matches: Option<Vec<u64>>,
     /// The last finished operation, shown as a toast until [`TOAST_FOR`] runs out.
     pub outcome: Option<Outcome>,
     /// The shared Appearance modal is open; `modal` is empty while this flag is set.
@@ -1080,6 +1094,7 @@ impl ViewModel {
             checked_release: None,
             app_versions: Default::default(),
             clipboard_history: Vec::new(),
+            history_matches: None,
             outcome: None,
             appearance_open: false,
             flash: None,
@@ -1147,6 +1162,7 @@ impl ViewModel {
         self.audio_player.replace_cards(Vec::new(), false);
         // History belongs to the lost core session, not to the last known status.
         self.clipboard_history.clear();
+        self.history_matches = None;
         self.silent = false;
         // The banner described what the *core we just lost* did («Готово: …»). Leaving it up
         // under a header that now says «Служба не запущена» is the window contradicting
@@ -1576,6 +1592,23 @@ impl ViewModel {
         // `TopologyDoc`) and still carries the `request_id` it answers, so
         // those requests are retired here; the write half answers with an `OpResult`, which
         // is the one message that has to name its request to be understood.
+        if let Msg::ClipboardMatches(found) = msg {
+            if self
+                .inflight
+                .iter()
+                .any(|r| r.id == frame.request_id && r.request == Request::SearchHistory)
+            {
+                self.take_inflight(frame.request_id);
+                if !self
+                    .inflight
+                    .iter()
+                    .any(|r| r.request == Request::SearchHistory && r.id > frame.request_id)
+                {
+                    self.history_matches = Some(found.ids);
+                }
+            }
+            return;
+        }
         if !matches!(&msg, Msg::OpResult(_)) && !matches!(&msg, Msg::AudioDevices(_)) {
             self.take_inflight(frame.request_id);
         }
@@ -2108,11 +2141,17 @@ impl ViewModel {
         }
         if request == Request::SendClipboardHistory {
             let target = clipboard_target.as_deref().unwrap_or("");
-            let detail = if result.error_code.starts_with("CLIPBOARD_PAUSED:") {
-                text(lang, Key::ClipboardPauseRetry)
-            } else {
-                result.error_code.as_str()
-            };
+            // Older peers can supply arbitrary error details. Don't display or log them.
+            let detail = text(
+                lang,
+                match result.error_code.as_str() {
+                    "CLIPBOARD_PAUSED" => Key::ClipboardPauseRetry,
+                    "HISTORY_NOT_FOUND" => Key::ClipboardHistoryMissing,
+                    "CLIPBOARD_TARGET_OFFLINE" => Key::ClipboardTargetUnavailable,
+                    "CLIPBOARD_SEND_TIMEOUT" => Key::ClipboardTargetTimeout,
+                    _ => Key::ClipboardTargetFailed,
+                },
+            );
             let line = fill_named(
                 lang,
                 if result.ok {
@@ -2840,6 +2879,7 @@ impl ViewModel {
                 self.appearance_open = false;
                 self.pairing.expanded = true;
             }
+            Action::SearchHistory(_) => self.history_matches = None,
             Action::SetClipboard(enabled) => self.settings.clipboard_pending = Some(*enabled),
             Action::SetClipboardImages(enabled) => {
                 self.settings.clipboard_images_pending = Some(*enabled);
@@ -3144,6 +3184,7 @@ pub enum Action {
     ToggleGameGuardApps,
     /// Refresh metadata without fetching clipboard contents.
     RefreshClipboardHistory,
+    SearchHistory(HistoryQuery),
     /// Copy a stored item to this computer's clipboard through the core.
     CopyClipboardHistory(u64),
     /// Send a stored item to one remote member; never retrieves its text.
@@ -3452,6 +3493,12 @@ impl Action {
                 Msg::SetDiscovery(ipc::SetDiscovery { enabled: *enabled }),
             ),
             Action::SetGameGuard(set) => (Request::SetGameGuard, Msg::SetGameGuard(set.clone())),
+            Action::SearchHistory(query) => (
+                Request::SearchHistory,
+                Msg::SearchClipboardHistory(ipc::SearchClipboardHistory {
+                    query: query.0.clone(),
+                }),
+            ),
             Action::RefreshClipboardHistory => (
                 Request::GetClipboardHistory,
                 Msg::GetClipboardHistory(ipc::GetClipboardHistory {}),
@@ -4703,6 +4750,8 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::SetDiscovery(_) => "SetDiscovery",
         Msg::SetGameGuard(_) => "SetGameGuard",
         Msg::GetClipboardHistory(_) => "GetClipboardHistory",
+        Msg::SearchClipboardHistory(_) => "SearchClipboardHistory",
+        Msg::ClipboardMatches(_) => "ClipboardMatches",
         Msg::GetClipboardHistoryItem(_) => "GetClipboardHistoryItem",
         Msg::ClearClipboardHistory(_) => "ClearClipboardHistory",
         Msg::ClipboardHistory(_) => "ClipboardHistory",
@@ -4834,6 +4883,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::SetClipboardImages => text(lang, Key::Images).to_owned(),
         Request::SetPortalClipboardText => text(lang, Key::PortalClipboardText).to_owned(),
         Request::GetClipboardHistory => text(lang, Key::TheClipboardHistoryIsRefreshed).to_owned(),
+        Request::SearchHistory => text(lang, Key::FindClipboard).to_owned(),
         Request::CopyClipboardHistory => text(lang, Key::TheTextIsCopied).to_owned(),
         Request::SendClipboardHistory => text(lang, Key::SendClipboardTo).to_owned(),
         Request::SetClipboardPolicy => text(lang, Key::ClipboardRouting).to_owned(),
@@ -4858,6 +4908,7 @@ fn success_text(lang: Lang, request: Request) -> String {
 fn failure_text(lang: Lang, request: Request, code: &str) -> String {
     let label = code_label(lang, code);
     match request {
+        Request::SearchHistory => text(lang, Key::ClipboardSearchFailed).into(),
         Request::CopyClipboardHistory
             if matches!(code, "AGENT_UNAVAILABLE" | "CLIPBOARD_DISABLED") =>
         {

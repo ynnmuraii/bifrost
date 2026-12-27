@@ -23,7 +23,7 @@ pub mod audio_player;
 pub mod audio_settings;
 mod audio_summary;
 mod bridge;
-mod clipboard;
+pub(crate) mod clipboard;
 mod diagnostics;
 mod dock;
 mod field;
@@ -150,9 +150,7 @@ pub struct UiState {
     modal_focus_pending: bool,
     map_shown: Vec<Pos2>,
     map_cache: crate::view_model::layout::MapCache,
-    confirm_clear_history: bool,
-    /// History row whose destination menu is expanded.
-    pub clipboard_send_menu: Option<u64>,
+    pub history: clipboard::HistoryPanel,
 }
 
 impl UiState {
@@ -179,8 +177,7 @@ impl UiState {
             modal_focus_pending: false,
             map_shown: Vec::new(),
             map_cache: crate::view_model::layout::MapCache::default(),
-            confirm_clear_history: false,
-            clipboard_send_menu: None,
+            history: Default::default(),
         }
     }
 

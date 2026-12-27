@@ -52,6 +52,7 @@ struct Item {
 pub struct History {
     items: VecDeque<Item>,
     last_id: u64,
+    searches: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl History {
@@ -133,6 +134,71 @@ impl History {
             .map(|item| item.text.as_str())
     }
 
+    /// Search outside the input loop. Two views can search at once. Queued work
+    /// cannot keep an evicted item alive; results never contain the text itself.
+    pub(crate) fn search(&mut self, query: String, id: u64, out: crate::gui::Replies) {
+        use protocol::ipc::gui_frame::Msg;
+        let error = |code: &str| {
+            Msg::OpResult(ipc::OpResult {
+                ok: false,
+                error_code: code.into(),
+            })
+        };
+        if id == 0
+            || query.is_empty()
+            || query
+                .chars()
+                .nth(protocol::limits::MAX_CLIPBOARD_SEARCH_CHARS)
+                .is_some()
+        {
+            let _ = out.try_send((id, error("BAD_REQUEST")));
+            return;
+        }
+        let slots = self
+            .searches
+            .get_or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(2)));
+        let Ok(permit) = Arc::clone(slots).try_acquire_owned() else {
+            let _ = out.try_send((id, error("HISTORY_SEARCH_BUSY")));
+            return;
+        };
+        let rows: Vec<_> = self
+            .items
+            .iter()
+            .map(|row| {
+                (
+                    row.entry.id,
+                    row.entry.peer_name.clone(),
+                    Arc::downgrade(&row.text.0),
+                )
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if out.is_closed() {
+                return;
+            }
+            let Ok(pattern) = regex::RegexBuilder::new(&regex::escape(&query))
+                .case_insensitive(true)
+                .build()
+            else {
+                let _ = out.try_send((id, error("BAD_REQUEST")));
+                return;
+            };
+            let mut ids = Vec::new();
+            for (row, peer, weak) in rows {
+                if out.is_closed() {
+                    return;
+                }
+                if let Some(bytes) = weak.upgrade() {
+                    if pattern.is_match(&peer) || pattern.is_match(SharedText(bytes).as_str()) {
+                        ids.push(row);
+                    }
+                }
+            }
+            let _ = out.try_send((id, Msg::ClipboardMatches(ipc::ClipboardMatches { ids })));
+        });
+    }
+
     /// Drops all retained payloads without reusing IDs for later transfers.
     pub fn clear(&mut self) {
         self.items.clear();
@@ -142,6 +208,63 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn literal_search_matches_full_unicode_and_computer_without_publishing_content() {
+        use protocol::ipc::gui_frame::Msg;
+        let mut history = History::default();
+        let marker = "КоШкА.*";
+        let mut text = " ".repeat(1024 * 1024 - marker.len());
+        text.push_str(marker);
+        let a = history
+            .record(
+                ipc::ClipboardHistoryDirection::Received,
+                "ЛАПТОП".into(),
+                text,
+                false,
+            )
+            .unwrap();
+        let b = history
+            .record(
+                ipc::ClipboardHistoryDirection::Copied,
+                "WORKSTATION".into(),
+                "кошка".into(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            history.record(
+                ipc::ClipboardHistoryDirection::Received,
+                "SECRET".into(),
+                marker.into(),
+                true
+            ),
+            None
+        );
+        let (out, mut events) = crate::gui::Replies::channel(1);
+        for (query, wanted) in [
+            ("кошка.*", vec![a]),
+            ("кошкА", vec![b, a]),
+            ("лаптоп", vec![a]),
+            ("SECRET", vec![]),
+            (".*", vec![a]),
+        ] {
+            history.search(query.into(), 8, out.clone());
+            let Some((8, Msg::ClipboardMatches(found))) = events.recv().await else {
+                panic!("expected only matching ids")
+            };
+            assert_eq!(found.ids, wanted);
+        }
+        for invalid in [String::new(), "ю".repeat(129)] {
+            history.search(invalid, 9, out.clone());
+            assert!(matches!(events.recv().await,Some((9,Msg::OpResult(r))) if !r.ok));
+        }
+        history.clear();
+        history.search("ю".repeat(128), 10, out);
+        assert!(
+            matches!(events.recv().await,Some((10,Msg::ClipboardMatches(r))) if r.ids.is_empty())
+        );
+    }
 
     #[test]
     fn shared_text_rejects_invalid_utf8_and_history_outlives_transfer_and_carry() {

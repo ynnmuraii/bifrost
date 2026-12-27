@@ -329,6 +329,7 @@ impl Session {
                 ipc::GuiFeature::CheckCrossing as i32,
                 ipc::GuiFeature::HistoryAck as i32,
                 ipc::GuiFeature::PauseClipboard as i32,
+                ipc::GuiFeature::HistorySearch as i32,
             ],
             role: if self.router.is_owner() {
                 "owner".to_owned()
@@ -1004,6 +1005,9 @@ impl Session {
                         });
                     }
                 }
+            }
+            Msg::SearchClipboardHistory(search) => {
+                self.clipboard_history.search(search.query, request_id, out)
             }
             Msg::GetClipboardHistory(_) => {
                 answer(
@@ -2243,10 +2247,25 @@ fn bad_request() -> ipc::OpResult {
 
 fn clipboard_op_result(response: ctl::Response) -> ipc::OpResult {
     match response {
-        ctl::Response::Error { code, detail } => ipc::OpResult {
-            ok: false,
-            error_code: format!("{code}: {detail}"),
-        },
+        ctl::Response::Error { code, detail } => {
+            // A peer may supply the failure detail. Never forward arbitrary
+            // peer text into the GUI log or an OS notification.
+            let error_code = match (code.as_str(), detail.as_str()) {
+                ("CLIPBOARD_SEND_FAILED", "peer is offline or untrusted") => {
+                    "CLIPBOARD_TARGET_OFFLINE".into()
+                }
+                ("CLIPBOARD_SEND_FAILED", "history item not found") => "HISTORY_NOT_FOUND".into(),
+                ("CLIPBOARD_SEND_FAILED", "clipboard is disabled") => "CLIPBOARD_DISABLED".into(),
+                ("CLIPBOARD_SEND_FAILED", "clipboard transfer timed out") => {
+                    "CLIPBOARD_SEND_TIMEOUT".into()
+                }
+                _ => code,
+            };
+            ipc::OpResult {
+                ok: false,
+                error_code,
+            }
+        }
         _ => ok(),
     }
 }

@@ -1138,6 +1138,35 @@ fn edge_rules_and_local_pressure_require_new_endpoints_and_leave_old_defaults_al
 }
 
 #[test]
+fn local_history_search_returns_ids_only_and_needs_a_capable_service() {
+    use ipc::gui_frame::Msg;
+    use prost::Message;
+    let legacy = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
+    assert!(!legacy
+        .features
+        .contains(&(ipc::GuiFeature::HistorySearch as i32)));
+    for (tag, message) in [
+        (
+            0xca,
+            Msg::SearchClipboardHistory(ipc::SearchClipboardHistory {
+                query: "поиск".into(),
+            }),
+        ),
+        (
+            0xd2,
+            Msg::ClipboardMatches(ipc::ClipboardMatches { ids: vec![4, 1] }),
+        ),
+    ] {
+        let request = ipc::GuiFrame {
+            msg: Some(message),
+            ..Default::default()
+        };
+        assert_eq!(&request.encode_to_vec()[..2], &[tag, 5]);
+        round_trip(Channel::Ipc, request);
+    }
+}
+
+#[test]
 fn desktop_control_ipc_keeps_legacy_shutdown_separate_and_pause_off_by_default() {
     use ipc::gui_frame::Msg;
     use prost::Message;

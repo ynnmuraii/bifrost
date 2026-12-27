@@ -26,6 +26,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Navigate bridges and display properties by keyboard, preview placement before saving and adjust edge marks with a screen reader.
 - Copying a history item now reports success only after the system clipboard accepts the text. An unavailable or busy clipboard no longer produces a false confirmation.
 - Pause clipboard sharing from the window or tray. Use local history during the pause and resume without changing saved permissions.
+- Search the full text or computer name in clipboard history with Ctrl+F. Pick a match with the arrows and copy it with Enter. Transfer failures now give a next step rather than raw service messages.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -50,6 +51,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Клавиатурой можно выбирать мосты и свойства экранов. Расположение видно до сохранения, а метки перехода можно двигать через экранный диктор.
 - Копирование из истории подтверждается только после записи текста в системный буфер. Если буфер занят или недоступен, ложного успеха больше нет.
 - Передачу через буфер можно приостановить из окна или трея. Местная история доступна и во время паузы, сохранённые разрешения не меняются.
+- В истории буфера Ctrl+F ищет по всему тексту и имени компьютера. Стрелки выбирают запись, Enter копирует. При сбое передачи окно подсказывает, что делать.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

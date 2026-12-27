@@ -689,7 +689,23 @@ fn history_lists_both_directions_reassembles_unicode_mebibyte_and_clears() {
         .wait_for_clipboard(&large, SETTLE)
         .expect("large transfer");
     wait_history(&harness.a, 2);
-    wait_history(&harness.b, 1);
+    let received = wait_history(&harness.b, 1);
+    let search = |query: &str| {
+        let replies = history_exchange(
+            &harness.b,
+            Msg::SearchClipboardHistory(protocol::ipc::SearchClipboardHistory {
+                query: query.into(),
+            }),
+            |_| true,
+        );
+        let Some(Msg::ClipboardMatches(matches)) = &replies[0].msg else {
+            panic!("expected only matching ids")
+        };
+        matches.ids.clone()
+    };
+    assert_eq!(search("x"), [received[0].id]);
+    assert_eq!(search("SoURce"), [received[0].id]);
+    assert!(search(".*").is_empty());
     let reply = "Ответ обратно — café 🙂";
     harness.b.copy_to_clipboard(reply);
     harness

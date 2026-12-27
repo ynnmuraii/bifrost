@@ -18,7 +18,7 @@ use super::theme::{fam, font, Palette};
 use super::widgets::{self, Icon, Kind};
 use super::{act, UiState};
 use crate::view_model::{Action, Modal, ViewModel};
-use ui_text::{ago, ago_next_change_in, clipboard_size, fill, fill_named, text, Key, Lang};
+use ui_text::{fill, text, Key, Lang};
 
 /// The reveal time of a dialog, seconds.
 const OPEN_FOR: f32 = 0.32;
@@ -89,9 +89,13 @@ fn draw_contents(
     } else {
         vm.modal
     }) else {
-        st.modal_open = None;
-        st.confirm_clear_history = false;
-        st.clipboard_send_menu = None;
+        if st
+            .modal_open
+            .take()
+            .is_some_and(|(section, _)| section == Modal::Clip)
+        {
+            st.history.clear(ui.ctx());
+        }
         ui.ctx().data_mut(|d| {
             d.remove::<crate::view_model::hotkeys::Editor>(egui::Id::new("hotkey-editor"));
         });
@@ -100,7 +104,9 @@ fn draw_contents(
     let started = match st.modal_open {
         Some((open, at)) if open == modal => at,
         _ => {
-            st.confirm_clear_history = false;
+            if modal != Modal::Clip {
+                st.history.clear(ui.ctx());
+            }
             st.modal_open = Some((modal, t));
             t
         }
@@ -1083,171 +1089,8 @@ fn clip_body(
         );
     });
     row(ui, pal, text(lang, Key::History), true, |ui| {
-        let connected = vm.connection.is_connected();
-        // The list is a stack of two-line entries: keep them close to each other.
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
-        if vm.clipboard_history.is_empty() {
-            st.confirm_clear_history = false;
-        }
-        if st.confirm_clear_history {
-            widgets::wrapped(
-                ui,
-                text(lang, Key::ConfirmClearHistory),
-                13.0,
-                fam::sans(),
-                pal.ink,
-            );
-            ui.horizontal(|ui| {
-                if widgets::small_button(ui, pal, text(lang, Key::Cancel), true).clicked() {
-                    st.confirm_clear_history = false;
-                }
-                if widgets::small_button(ui, pal, text(lang, Key::ClearHistory), connected)
-                    .clicked()
-                {
-                    actions.push(Action::ClearClipboardHistory);
-                    st.confirm_clear_history = false;
-                }
-            });
-        } else if widgets::small_button(
-            ui,
-            pal,
-            text(lang, Key::ClearHistory),
-            connected && !vm.clipboard_history.is_empty(),
-        )
-        .clicked()
-        {
-            st.confirm_clear_history = true;
-        }
-        widgets::hint(ui, pal, text(lang, Key::ClipboardHistoryPrivacy));
-        if vm.clipboard_history.is_empty() {
-            widgets::wrapped(
-                ui,
-                text(lang, Key::TheHistoryIsEmptyForNow),
-                13.0,
-                fam::sans(),
-                pal.ink,
-            );
-        }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        for entry in &vm.clipboard_history {
-            ui.push_id(entry.id, |ui| {
-                // Two lines per entry: the metadata and the preview, close together.
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 1.0);
-                ui.separator();
-                let direction =
-                    match protocol::ipc::ClipboardHistoryDirection::try_from(entry.direction) {
-                        Ok(protocol::ipc::ClipboardHistoryDirection::Sent) => text(lang, Key::Sent),
-                        Ok(protocol::ipc::ClipboardHistoryDirection::Copied) => {
-                            text(lang, Key::Copied)
-                        }
-                        Ok(protocol::ipc::ClipboardHistoryDirection::Received) => {
-                            text(lang, Key::Received)
-                        }
-                        _ => text(lang, Key::Transfer),
-                    };
-                let age_seconds = (now_ms.saturating_sub(u128::from(entry.time_unix_ms)) / 1000)
-                    .try_into()
-                    .unwrap_or(u64::MAX);
-                // The next frame this row needs is the one that changes its «10 минут назад»;
-                // one a minute, an hour or a day, and never a frame between them.
-                let wait = Duration::from_secs(ago_next_change_in(age_seconds));
-                *relabel = Some(match *relabel {
-                    Some(w) => w.min(wait),
-                    None => wait,
-                });
-                let metadata = fill_named(
-                    lang,
-                    Key::HistoryEntryMetadata,
-                    &[
-                        ("direction", &direction),
-                        ("peer_name", &entry.peer_name),
-                        ("age", &ago(lang, age_seconds)),
-                        ("size", &clipboard_size(lang, entry.size_bytes)),
-                    ],
-                );
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(metadata)
-                                .font(font(11.0, fam::sans()))
-                                .color(pal.ink2),
-                        )
-                        .truncate(),
-                    );
-                    // «Копировать» keeps to the right edge, the metadata stays left.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::small_button(ui, pal, text(lang, Key::Copy), connected)
-                            .clicked()
-                        {
-                            st.clipboard_send_menu = None;
-                            actions.push(Action::CopyClipboardHistory(entry.id));
-                        }
-                        let has_targets = vm.clipboard_targets().next().is_some();
-                        if widgets::small_button(
-                            ui,
-                            pal,
-                            text(lang, Key::SendClipboardTo),
-                            connected && has_targets,
-                        )
-                        .clicked()
-                        {
-                            st.clipboard_send_menu =
-                                (st.clipboard_send_menu != Some(entry.id)).then_some(entry.id);
-                        }
-                    });
-                });
-                if st.clipboard_send_menu == Some(entry.id) {
-                    if connected && vm.clipboard_targets().next().is_some() {
-                        ui.horizontal_wrapped(|ui| {
-                            widgets::hint(ui, pal, text(lang, Key::SendClipboardTo));
-                            for member in vm.clipboard_targets() {
-                                let Some(workspace) = vm.workspace() else {
-                                    break;
-                                };
-                                let label = workspace.peer_name(member, lang);
-                                if widgets::small_button(ui, pal, &label, true).clicked() {
-                                    actions.push(Action::SendClipboardHistory {
-                                        id: entry.id,
-                                        peer_node_id: member.node_id.clone(),
-                                    });
-                                    st.clipboard_send_menu = None;
-                                }
-                            }
-                            if widgets::small_button(ui, pal, text(lang, Key::Cancel), true)
-                                .clicked()
-                            {
-                                st.clipboard_send_menu = None;
-                            }
-                        });
-                    } else {
-                        st.clipboard_send_menu = None;
-                    }
-                }
-                // Flatten only the displayed preview; Copy still uses the stored entry id.
-                let preview: String = entry
-                    .preview
-                    .chars()
-                    .map(|c| {
-                        if matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
-                            ' '
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(preview)
-                            .font(font(13.0, fam::sans()))
-                            .color(pal.ink),
-                    )
-                    .truncate(),
-                );
-            });
-        }
+        st.history.controls(ui, pal, vm, actions);
+        *relabel = st.history.rows(ui, pal, vm, actions);
     });
 }
 

@@ -380,6 +380,8 @@ message GuiFrame {
     PauseEdges pause_edges = 86;
     QuitDesktop quit_desktop = 87;
     PauseClipboard pause_clipboard = 88;
+    SearchClipboardHistory search_clipboard_history = 89;
+    ClipboardMatches clipboard_matches = 90;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -428,6 +430,7 @@ enum GuiFeature {
   GUI_FEATURE_CHECK_CROSSING = 7;
   GUI_FEATURE_HISTORY_ACK = 8; // copy_to_local success follows a matching native ClipboardApplied
   GUI_FEATURE_PAUSE_CLIPBOARD = 9;
+  GUI_FEATURE_HISTORY_SEARCH = 10;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -740,6 +743,9 @@ message DiscardPendingEdit { bytes edit_id = 1; }
 
 // Session-only history: at most 30 transferred text items, never secret-marked or persisted.
 message GetClipboardHistory {}
+// Literal substring, at most 128 Unicode scalar values. Local-only; no query or text in replies.
+message SearchClipboardHistory { string query = 1; }
+message ClipboardMatches { repeated uint64 ids = 1; }
 // copy_to_local applies locally and returns OpResult; otherwise returns chunked full text.
 message GetClipboardHistoryItem { uint64 id = 1; bool copy_to_local = 2; }
 // Returns OpResult; the GUI requests fresh history afterward.

@@ -24,6 +24,9 @@ ipc = { path = "../../crates/ipc" }
 bifrost-desktop = { path = "../bifrost-desktop" }
 platform-probe = { path = "../../crates/platform-probe" }
 protocol = { path = "../../crates/protocol" }
+# History queries are escaped literals. Use Unicode simple case folding without
+# copying whole payloads into a lowercased search index.
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case"] }
 ring = "0.17"
 zune-core = "0.5.3"
 zune-jpeg = "0.5.15"

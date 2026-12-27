@@ -1469,7 +1469,7 @@ fn shoot_frame(
         let started = Instant::now();
         let mut ui_state = UiState::new(started);
         let mut frame = 0_u32;
-        ui_state.clipboard_send_menu = clipboard_menu;
+        ui_state.history.send_menu = clipboard_menu;
         let mut bridge_menu = None;
         let resize = matches!(&selection, Some(MapShotSelection::Resize));
         match selection {
@@ -1987,6 +1987,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::DesktopControls as i32,
             ipc::GuiFeature::CheckCrossing as i32,
             ipc::GuiFeature::PauseClipboard as i32,
+            ipc::GuiFeature::HistorySearch as i32,
         ],
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,
