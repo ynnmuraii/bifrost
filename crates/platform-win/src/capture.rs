@@ -230,19 +230,32 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
+struct Physical {
+    pressed: [u64; 4],
+    hotkeys: crate::event::Hotkeys,
+}
+
+impl Physical {
+    fn new(emergency: EmergencyCombo) -> Self {
+        Self {
+            pressed: [0; 4],
+            hotkeys: crate::event::Hotkeys::new([Some(emergency)]),
+        }
+    }
+}
+
 /// State shared between the caller and the capture thread.
 struct Shared {
     tx: SyncSender<QueuedEvent>,
     mode: AtomicU8,
     epoch: AtomicU64,
     // The hook's physical state and its suppression decision share this lock with commit.
-    physical: Mutex<[u64; 4]>,
+    physical: Mutex<Physical>,
     /// Packed hold point `(x << 32) | y`.
     hold: AtomicI64,
     hold_valid: AtomicBool,
     terminal_acknowledged: AtomicU64,
     modifiers: AtomicU32,
-    hotkeys: AtomicU64,
     swallowed_keys: [AtomicU64; 4],
     captured: AtomicU64,
     dropped: AtomicU64,
@@ -316,14 +329,11 @@ impl Capture {
             tx,
             mode: AtomicU8::new(config.mode as u8),
             epoch: AtomicU64::new(1),
-            physical: Mutex::new([0; 4]),
+            physical: Mutex::new(Physical::new(config.emergency)),
             hold: AtomicI64::new(0),
             hold_valid: AtomicBool::new(false),
             terminal_acknowledged: AtomicU64::new(0),
             modifiers: AtomicU32::new(0),
-            hotkeys: AtomicU64::new(
-                crate::event::Hotkeys::new([Some(config.emergency), None, None, None, None]).0,
-            ),
             swallowed_keys: std::array::from_fn(|_| AtomicU64::new(0)),
             keyboard_hook_events: AtomicU64::new(0),
             keyboard_injected_seen: AtomicU64::new(0),
@@ -384,7 +394,7 @@ impl Capture {
     /// Complete hook-tracked state, seeded before readiness and updated even in Temporary.
     pub fn physical_pressed(&self) -> Option<input_model::PressedState> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
-        let physical = self.shared.physical.lock().ok()?;
+        let physical = self.shared.physical.lock().ok()?.pressed;
         let mut pressed = input_model::PressedState::default();
         for vk in 8..=255u16 {
             if physical[usize::from(vk / 64)] & (1 << (vk % 64)) == 0 {
@@ -436,7 +446,7 @@ impl Capture {
         };
         let generation = self.shared.terminal_generation.load(Ordering::SeqCst);
         if mode == CaptureKind::Remote
-            && (physical.iter().any(|bits| *bits != 0)
+            && (physical.pressed.iter().any(|bits| *bits != 0)
                 || generation != self.shared.terminal_acknowledged.load(Ordering::SeqCst))
         {
             return false;
@@ -534,8 +544,13 @@ impl Capture {
     }
 
     /// Replaces all combinations atomically without interrupting capture or held-key swallowing.
-    pub fn set_hotkeys(&self, hotkeys: crate::event::Hotkeys) {
-        self.shared.hotkeys.store(hotkeys.0, Ordering::SeqCst);
+    pub fn set_hotkeys(&self, mut hotkeys: crate::event::Hotkeys) -> bool {
+        // Prepare the table beforehand and retire the old allocation outside the lock.
+        let Ok(mut state) = self.shared.physical.lock() else {
+            return false;
+        };
+        std::mem::swap(&mut state.hotkeys, &mut hotkeys);
+        true
     }
 
     /// Switch mode.
@@ -796,7 +811,7 @@ unsafe fn install(
             }
             // SAFETY: read-only state query, before callbacks are pumped.
             if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
-                physical[usize::from(vk / 64)] |= 1 << (vk % 64);
+                physical.pressed[usize::from(vk / 64)] |= 1 << (vk % 64);
             }
         }
     }
@@ -1019,7 +1034,7 @@ fn handle_keyboard(shared: &Shared, wparam: WPARAM, lparam: LPARAM) -> Option<bo
     };
     if !injected {
         let vk = kb.vkCode as u16;
-        let bucket = &mut physical[usize::from(vk / 64).min(3)];
+        let bucket = &mut physical.pressed[usize::from(vk / 64).min(3)];
         let bit = 1 << (vk % 64);
         if down {
             *bucket |= bit;
@@ -1040,7 +1055,7 @@ fn handle_keyboard(shared: &Shared, wparam: WPARAM, lparam: LPARAM) -> Option<bo
         }
         return Some(true);
     }
-    let hotkeys = crate::event::Hotkeys(shared.hotkeys.load(Ordering::SeqCst));
+    let hotkeys = &physical.hotkeys;
     if !injected && down && hotkeys.contains_key(vk) {
         let mask = shared.modifiers.load(Ordering::Relaxed) | physical_modifiers();
         let action = hotkeys.matching(
@@ -1133,9 +1148,9 @@ fn handle_mouse(shared: &Shared, wparam: WPARAM, lparam: LPARAM) -> Option<bool>
         };
         if let Some((vk, down)) = edge {
             if down {
-                physical[0] |= 1 << vk;
+                physical.pressed[0] |= 1 << vk;
             } else {
-                physical[0] &= !(1 << vk);
+                physical.pressed[0] &= !(1 << vk);
             }
         }
     }
@@ -1403,24 +1418,22 @@ mod tests {
     #[test]
     fn lifetime_hook_publishes_complete_set_without_resetting_swallowed_keys() {
         use super::*;
-        let (shared, _) = hook_state(CaptureKind::Observe);
-        let old = shared.hotkeys.load(Ordering::SeqCst);
-        shared.swallowed_keys[1].store(1 << 59, Ordering::Relaxed);
-        let replacement = crate::event::Hotkeys::new([
-            Some(EmergencyCombo {
-                vk: 0x70,
-                ctrl: false,
-                alt: false,
-                shift: false,
-            }),
-            None,
-            None,
-            None,
-            None,
-        ]);
-        shared.hotkeys.store(replacement.0, Ordering::SeqCst);
-        assert_ne!(old, shared.hotkeys.load(Ordering::SeqCst));
-        assert_eq!(shared.swallowed_keys[1].load(Ordering::Relaxed), 1 << 59);
+        let capture = controlled_capture(CaptureKind::Observe);
+        capture.shared.swallowed_keys[1].store(1 << 59, Ordering::Relaxed);
+        let replacement = crate::event::Hotkeys::new([Some(EmergencyCombo {
+            vk: 0x70,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            super_key: false,
+        })]);
+        assert!(capture.set_hotkeys(replacement));
+        let state = capture.shared.physical.lock().unwrap();
+        let replacement = &state.hotkeys;
+        assert_eq!(
+            capture.shared.swallowed_keys[1].load(Ordering::Relaxed),
+            1 << 59
+        );
         assert_eq!(
             replacement.matching(0x70, false, false, false, false),
             Some(0)
@@ -1436,21 +1449,11 @@ mod tests {
             tx,
             mode: AtomicU8::new(mode as u8),
             epoch: AtomicU64::new(1),
-            physical: Mutex::new([0; 4]),
+            physical: Mutex::new(Physical::new(EmergencyCombo::default())),
             hold: AtomicI64::new(0),
             hold_valid: AtomicBool::new(true),
             terminal_acknowledged: AtomicU64::new(0),
             modifiers: AtomicU32::new(MOD_CTRL | MOD_ALT | MOD_SHIFT),
-            hotkeys: AtomicU64::new(
-                crate::event::Hotkeys::new([
-                    Some(EmergencyCombo::default()),
-                    None,
-                    None,
-                    None,
-                    None,
-                ])
-                .0,
-            ),
             swallowed_keys: std::array::from_fn(|_| AtomicU64::new(0)),
             captured: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -1671,6 +1674,7 @@ mod tests {
             .physical
             .lock()
             .unwrap()
+            .pressed
             .iter()
             .all(|bits| *bits == 0));
         assert_eq!(capture.mode(), CaptureKind::Temporary);

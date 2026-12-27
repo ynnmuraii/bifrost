@@ -386,7 +386,7 @@ impl X11Capture {
     /// Acquires every new passive grab before retiring the old set. On refusal, rolls back additions.
     pub fn set_hotkeys(
         &mut self,
-        bindings: [Option<crate::hotkeys::Hotkey>; 5],
+        bindings: Vec<Option<crate::hotkeys::Hotkey>>,
     ) -> Result<(), X11Error> {
         // Seed and fence only after the replacement is installed on the server.
         let mut wanted = Vec::new();
@@ -1510,10 +1510,11 @@ mod boundary_tests {
             "queued receipt must not cross the cancellation watermark"
         );
         let mut hotkeys = crate::hotkeys::HotkeyState::default();
-        hotkeys.bindings[1] = Some(crate::hotkeys::Hotkey {
+        hotkeys.bindings.push(None);
+        hotkeys.bindings.push(Some(crate::hotkeys::Hotkey {
             keycode: 38,
             modifiers: 0,
-        });
+        }));
         assert_eq!(hotkey_edge(&mut hotkeys, 20, 19, 38, true), (false, None));
         assert_eq!(hotkey_edge(&mut hotkeys, 20, 19, 38, false), (false, None));
         assert_eq!(hotkey_edge(&mut hotkeys, 20, 20, 38, true), (true, Some(1)));

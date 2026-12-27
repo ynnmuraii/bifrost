@@ -11,13 +11,7 @@ pub(crate) fn bindings(config: &config::HotkeyBindings) -> Vec<ipc::HotkeyBindin
     config
         .iter()
         .map(|(action, chord)| ipc::HotkeyBinding {
-            action: match action {
-                config::HotkeyAction::EmergencyRelease => ipc::HotkeyAction::EmergencyRelease,
-                config::HotkeyAction::SwitchNext => ipc::HotkeyAction::SwitchNext,
-                config::HotkeyAction::ReturnLocal => ipc::HotkeyAction::ReturnLocal,
-                config::HotkeyAction::ClaimOwnership => ipc::HotkeyAction::ClaimOwnership,
-                config::HotkeyAction::GameGuardToggle => ipc::HotkeyAction::GameGuardToggle,
-            } as i32,
+            action: action.ipc() as i32,
             chord: chord.to_owned(),
             available: false,
             detail: "Awaiting agent registration".to_owned(),
@@ -59,6 +53,18 @@ impl Session {
         self.start_hotkey_update().await;
     }
 
+    fn agent_bindings(&self, wanted: &config::HotkeyBindings) -> Vec<ipc::HotkeyBinding> {
+        let mut result = bindings(wanted);
+        result.retain(|b| {
+            b.action <= ipc::HotkeyAction::GameGuardToggle as i32
+                || self
+                    .hotkey_status
+                    .iter()
+                    .any(|known| known.action == b.action)
+        });
+        result
+    }
+
     async fn start_hotkey_update(&mut self) {
         if self
             .hotkey_status
@@ -74,17 +80,12 @@ impl Session {
             let ipc::gui_frame::Msg::SetHotkey(set) = &request.message else {
                 continue;
             };
-            let action = match ipc::HotkeyAction::try_from(set.action) {
-                Ok(ipc::HotkeyAction::EmergencyRelease) => config::HotkeyAction::EmergencyRelease,
-                Ok(ipc::HotkeyAction::SwitchNext) => config::HotkeyAction::SwitchNext,
-                Ok(ipc::HotkeyAction::ReturnLocal) => config::HotkeyAction::ReturnLocal,
-                Ok(ipc::HotkeyAction::ClaimOwnership) => config::HotkeyAction::ClaimOwnership,
-                Ok(ipc::HotkeyAction::GameGuardToggle) => config::HotkeyAction::GameGuardToggle,
-                _ => {
-                    self.hotkey_answer(request, false, "Unknown hotkey action")
-                        .await;
-                    continue;
-                }
+            let Some(action) = config::HotkeyAction::from_ipc(set.action)
+                .filter(|_| self.hotkey_status.iter().any(|b| b.action == set.action))
+            else {
+                self.hotkey_answer(request, false, "Unknown hotkey action")
+                    .await;
+                continue;
             };
             let mut wanted = self.hotkeys.clone();
             wanted.set(action, set.chord.clone());
@@ -100,7 +101,7 @@ impl Session {
             if let Err(error) = self
                 .agent
                 .send(Msg::SetHotkeys(ipc::SetHotkeys {
-                    bindings: bindings(&wanted),
+                    bindings: self.agent_bindings(&wanted),
                 }))
                 .await
             {
@@ -172,7 +173,7 @@ impl Session {
                 if self
                     .agent
                     .send(Msg::SetHotkeys(ipc::SetHotkeys {
-                        bindings: bindings(&self.hotkeys),
+                        bindings: self.agent_bindings(&self.hotkeys),
                     }))
                     .await
                     .is_ok()
@@ -210,6 +211,7 @@ impl Session {
 
     pub(super) async fn dispatch_hotkey(&mut self, action: i32) {
         match ipc::HotkeyAction::try_from(action) {
+            Ok(ipc::HotkeyAction::FindCursor) => self.find_cursor(None).await,
             Ok(ipc::HotkeyAction::GameGuardToggle) => {
                 let mode = if self.game_guard.mode == config::game_guard::Mode::Always {
                     "auto"

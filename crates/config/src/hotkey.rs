@@ -13,9 +13,39 @@ pub enum HotkeyAction {
     ReturnLocal,
     ClaimOwnership,
     GameGuardToggle,
+    FindCursor,
 }
 
 impl HotkeyAction {
+    /// Registration slots are in IPC order. Slot zero is always the autonomous release.
+    pub const ALL: [Self; 6] = [
+        Self::EmergencyRelease,
+        Self::SwitchNext,
+        Self::ReturnLocal,
+        Self::ClaimOwnership,
+        Self::GameGuardToggle,
+        Self::FindCursor,
+    ];
+    pub const LEGACY_COUNT: usize = 5;
+
+    pub const fn ipc(self) -> protocol::ipc::HotkeyAction {
+        use protocol::ipc::HotkeyAction as Wire;
+        match self {
+            Self::EmergencyRelease => Wire::EmergencyRelease,
+            Self::SwitchNext => Wire::SwitchNext,
+            Self::ReturnLocal => Wire::ReturnLocal,
+            Self::ClaimOwnership => Wire::ClaimOwnership,
+            Self::GameGuardToggle => Wire::GameGuardToggle,
+            Self::FindCursor => Wire::FindCursor,
+        }
+    }
+
+    pub fn from_ipc(value: i32) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|action| action.ipc() as i32 == value)
+    }
+
     /// Configuration field name for this action.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -24,6 +54,7 @@ impl HotkeyAction {
             Self::ReturnLocal => "return_local",
             Self::ClaimOwnership => "claim_ownership",
             Self::GameGuardToggle => "game_guard_toggle",
+            Self::FindCursor => "find_cursor",
         }
     }
 
@@ -34,6 +65,7 @@ impl HotkeyAction {
             Self::ReturnLocal => "input.hotkeys.return_local",
             Self::ClaimOwnership => "input.hotkeys.claim_ownership",
             Self::GameGuardToggle => "input.hotkeys.game_guard_toggle",
+            Self::FindCursor => "input.hotkeys.find_cursor",
         }
     }
 }
@@ -47,6 +79,8 @@ pub struct HotkeyBindings {
     pub return_local: String,
     pub claim_ownership: String,
     pub game_guard_toggle: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub find_cursor: String,
 }
 
 impl Default for HotkeyBindings {
@@ -57,6 +91,7 @@ impl Default for HotkeyBindings {
             return_local: "Ctrl+Alt+Shift+Left".to_owned(),
             claim_ownership: "Ctrl+Alt+Shift+Home".to_owned(),
             game_guard_toggle: "Ctrl+Alt+Shift+G".to_owned(),
+            find_cursor: String::new(),
         }
     }
 }
@@ -69,6 +104,7 @@ impl HotkeyBindings {
             HotkeyAction::ReturnLocal => &self.return_local,
             HotkeyAction::ClaimOwnership => &self.claim_ownership,
             HotkeyAction::GameGuardToggle => &self.game_guard_toggle,
+            HotkeyAction::FindCursor => &self.find_cursor,
         }
     }
 
@@ -79,23 +115,18 @@ impl HotkeyBindings {
             HotkeyAction::ReturnLocal => &mut self.return_local,
             HotkeyAction::ClaimOwnership => &mut self.claim_ownership,
             HotkeyAction::GameGuardToggle => &mut self.game_guard_toggle,
+            HotkeyAction::FindCursor => &mut self.find_cursor,
         } = chord;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (HotkeyAction, &str)> {
-        [
-            HotkeyAction::EmergencyRelease,
-            HotkeyAction::SwitchNext,
-            HotkeyAction::ReturnLocal,
-            HotkeyAction::ClaimOwnership,
-            HotkeyAction::GameGuardToggle,
-        ]
-        .into_iter()
-        .map(|action| (action, self.get(action)))
+        HotkeyAction::ALL
+            .into_iter()
+            .map(|action| (action, self.get(action)))
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let mut parsed = [None, None, None, None, None];
+        let mut parsed = [const { None }; HotkeyAction::ALL.len()];
         for (index, (action, chord)) in self.iter().enumerate() {
             let field = action.config_key();
             if chord.trim().is_empty() && action != HotkeyAction::EmergencyRelease {

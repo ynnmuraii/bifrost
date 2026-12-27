@@ -5,37 +5,21 @@
 
 use protocol::ipc;
 
-pub fn wire_hotkey_action(action: config::HotkeyAction) -> ipc::HotkeyAction {
-    match action {
-        config::HotkeyAction::EmergencyRelease => ipc::HotkeyAction::EmergencyRelease,
-        config::HotkeyAction::SwitchNext => ipc::HotkeyAction::SwitchNext,
-        config::HotkeyAction::ReturnLocal => ipc::HotkeyAction::ReturnLocal,
-        config::HotkeyAction::ClaimOwnership => ipc::HotkeyAction::ClaimOwnership,
-        config::HotkeyAction::GameGuardToggle => ipc::HotkeyAction::GameGuardToggle,
-    }
-}
-
 pub fn hotkeys_from_wire(
     bindings: &[ipc::HotkeyBinding],
 ) -> Result<config::HotkeyBindings, String> {
     let mut parsed = config::HotkeyBindings::default();
-    let mut seen = [false; 5];
+    let mut seen = [false; config::HotkeyAction::ALL.len()];
     for binding in bindings {
-        let (index, action) = match ipc::HotkeyAction::try_from(binding.action) {
-            Ok(ipc::HotkeyAction::EmergencyRelease) => (0, config::HotkeyAction::EmergencyRelease),
-            Ok(ipc::HotkeyAction::SwitchNext) => (1, config::HotkeyAction::SwitchNext),
-            Ok(ipc::HotkeyAction::ReturnLocal) => (2, config::HotkeyAction::ReturnLocal),
-            Ok(ipc::HotkeyAction::ClaimOwnership) => (3, config::HotkeyAction::ClaimOwnership),
-            Ok(ipc::HotkeyAction::GameGuardToggle) => (4, config::HotkeyAction::GameGuardToggle),
-            _ => return Err("unknown hotkey action".to_owned()),
-        };
-        if std::mem::replace(&mut seen[index], true) {
+        let action =
+            config::HotkeyAction::from_ipc(binding.action).ok_or("unknown hotkey action")?;
+        if std::mem::replace(&mut seen[action as usize], true) {
             return Err("duplicate hotkey action".to_owned());
         }
         parsed.set(action, binding.chord.clone());
     }
-    if seen.iter().any(|present| !present) {
-        return Err("hotkey update must contain all five actions".to_owned());
+    if seen[..config::HotkeyAction::LEGACY_COUNT].contains(&false) {
+        return Err("hotkey update is missing a required action".to_owned());
     }
     parsed.validate().map_err(|error| error.to_string())?;
     Ok(parsed)
@@ -54,7 +38,7 @@ pub fn hotkey_result(
         bindings: bindings
             .iter()
             .map(|(action, chord)| ipc::HotkeyBinding {
-                action: wire_hotkey_action(action) as i32,
+                action: action.ipc() as i32,
                 chord: chord.to_owned(),
                 available: success && !chord.is_empty(),
                 detail: if chord.is_empty() {
@@ -77,7 +61,7 @@ mod hotkey_tests {
         let mut wire: Vec<_> = expected
             .iter()
             .map(|(action, chord)| ipc::HotkeyBinding {
-                action: wire_hotkey_action(action) as i32,
+                action: action.ipc() as i32,
                 chord: chord.to_owned(),
                 available: false,
                 detail: String::new(),
@@ -87,9 +71,12 @@ mod hotkey_tests {
         for (action, chord) in expected.iter() {
             assert_eq!(parsed.get(action), chord);
         }
-        wire.pop();
-        assert!(hotkeys_from_wire(&wire).is_err());
+        wire.truncate(config::HotkeyAction::LEGACY_COUNT);
+        assert!(hotkeys_from_wire(&wire).unwrap().find_cursor.is_empty());
         wire.push(wire[0].clone());
+        assert!(hotkeys_from_wire(&wire).is_err());
+        wire.pop();
+        wire.remove(0);
         assert!(hotkeys_from_wire(&wire).is_err());
     }
 }

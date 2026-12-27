@@ -50,7 +50,16 @@ pub(crate) use dry_clipboard::DRY_CLIPBOARD_POLL;
 #[cfg(target_os = "linux")]
 pub(crate) use ready::portal_progress_message;
 pub use ready::{Ready, Refusal, TakeoverPlan};
-pub use wire::{hotkey_result, hotkeys_from_wire, wire_hotkey_action};
+pub use wire::{hotkey_result, hotkeys_from_wire};
+
+/// Both native capture adapters return the slot in the submitted table.
+#[cfg(any(windows, target_os = "linux"))]
+fn hotkey_event(index: u8, issued_at: Instant) -> Event {
+    Event::HotkeyPressed {
+        action: config::HotkeyAction::ALL[usize::from(index)],
+        issued_at,
+    }
+}
 
 /// The platform input path this agent drives.
 ///
@@ -790,11 +799,9 @@ impl Backend {
                                     dry.write_capture_mode(CaptureKind::Observe);
                                     return Some(Event::Emergency);
                                 }
-                                "2" => Some(config::HotkeyAction::SwitchNext),
-                                "3" => Some(config::HotkeyAction::ReturnLocal),
-                                "4" => Some(config::HotkeyAction::ClaimOwnership),
-                                "5" => Some(config::HotkeyAction::GameGuardToggle),
-                                _ => None,
+                                value => {
+                                    value.parse().ok().and_then(config::HotkeyAction::from_ipc)
+                                }
                             };
                             if let Some(action) = action {
                                 if !dry.hotkeys.get(action).is_empty() {

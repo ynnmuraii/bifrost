@@ -212,6 +212,9 @@ async fn worker(
                             Some(Action::Claim) => state.borrow().status.as_ref()
                                 .filter(|s| Workspace(s).can_claim())
                                 .map(|_| Msg::ClaimOwnership(wire::ClaimOwnership {})),
+                            Some(Action::FindCursor) => state.borrow().status.as_ref()
+                                .filter(|s|s.features.contains(&(wire::GuiFeature::ScreenCue as i32)))
+                                .map(|_|Msg::FindCursor(wire::FindCursor{})),
                             Some(Action::DisableClipboard) => state.borrow().status.as_ref()
                                 .filter(|s| s.clipboard_enabled)
                                 .map(|_| Msg::SetClipboard(wire::SetClipboard { enabled: false })),

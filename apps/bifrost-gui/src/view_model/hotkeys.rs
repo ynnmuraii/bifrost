@@ -5,12 +5,13 @@ use protocol::ipc;
 use ui_text::{text, Key as TextKey, Lang};
 
 /// Stable wire action, catalogue label, and default chord, in display order.
-pub const ROWS: [(i32, TextKey, &str); 5] = [
+pub const ROWS: [(i32, TextKey, &str); config::HotkeyAction::ALL.len()] = [
     (1, TextKey::Emergency, "Ctrl+Alt+Shift+F12"),
     (2, TextKey::NextComputer, "Ctrl+Alt+Shift+Right"),
     (3, TextKey::ReturnHere, "Ctrl+Alt+Shift+Left"),
     (4, TextKey::ClaimOwnership, "Ctrl+Alt+Shift+Home"),
     (5, TextKey::GameMode, "Ctrl+Alt+Shift+G"),
+    (6, TextKey::FindCursor, ""),
 ];
 
 /// Capture state survives repainting, but never writes a local config file.
@@ -89,25 +90,14 @@ pub fn validate(
 ) -> Result<(), String> {
     let mut proposed = config::HotkeyBindings::default();
     for binding in bindings {
-        if let Some(action) = config_action(binding.action) {
+        if let Some(action) = config::HotkeyAction::from_ipc(binding.action) {
             proposed.set(action, binding.chord.clone());
         }
     }
-    let action =
-        config_action(action).ok_or_else(|| text(lang, TextKey::InvalidShortcut).to_owned())?;
+    let action = config::HotkeyAction::from_ipc(action)
+        .ok_or_else(|| text(lang, TextKey::InvalidShortcut).to_owned())?;
     proposed.set(action, chord.to_owned());
     proposed.validate().map_err(|error| error.to_string())
-}
-
-fn config_action(action: i32) -> Option<config::HotkeyAction> {
-    match action {
-        1 => Some(config::HotkeyAction::EmergencyRelease),
-        2 => Some(config::HotkeyAction::SwitchNext),
-        3 => Some(config::HotkeyAction::ReturnLocal),
-        4 => Some(config::HotkeyAction::ClaimOwnership),
-        5 => Some(config::HotkeyAction::GameGuardToggle),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

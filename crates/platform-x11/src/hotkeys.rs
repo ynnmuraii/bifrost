@@ -39,7 +39,7 @@ pub struct Hotkey {
 
 #[derive(Clone)]
 pub struct HotkeyState {
-    pub bindings: [Option<Hotkey>; 5],
+    pub bindings: Vec<Option<Hotkey>>,
     pressed: [bool; 256],
     swallowed: [bool; 256],
 }
@@ -47,7 +47,7 @@ pub struct HotkeyState {
 impl Default for HotkeyState {
     fn default() -> Self {
         Self {
-            bindings: [None; 5],
+            bindings: Vec::new(),
             pressed: [false; 256],
             swallowed: [false; 256],
         }
@@ -88,7 +88,7 @@ impl HotkeyState {
                         binding.keycode == keycode && binding.modifiers == mask
                     })
                 })
-                .map(|index| index as u8)
+                .and_then(|index| u8::try_from(index).ok())
         };
         if action.is_some() {
             self.swallowed[index] = true;
@@ -138,27 +138,55 @@ mod tests {
     use super::*;
     #[test]
     fn trigger_repeats_and_release_are_swallowed_across_live_update() {
-        let mut state = HotkeyState::default();
-        state.bindings[1] = Some(Hotkey {
-            keycode: 114,
-            modifiers: 4 | 8,
-        });
+        let mut state = HotkeyState {
+            bindings: vec![
+                None,
+                Some(Hotkey {
+                    keycode: 114,
+                    modifiers: 4 | 8,
+                }),
+            ],
+            ..Default::default()
+        };
         state.edge(37, true);
         state.edge(64, true);
         assert_eq!(state.edge(114, true), (true, Some(1)));
-        state.bindings = [None; 5];
+        state.bindings.clear();
         assert_eq!(state.edge(114, true), (true, None));
         assert_eq!(state.edge(114, false), (true, None));
         assert_eq!(state.edge(114, true), (false, None));
     }
 
     #[test]
-    fn snapshot_retires_only_released_swallowed_triggers() {
+    fn disabled_slots_before_find_cursor_cannot_renumber_it_or_swallow_unrelated_releases() {
         let mut state = HotkeyState::default();
-        state.bindings[1] = Some(Hotkey {
-            keycode: 38,
-            modifiers: 0,
-        });
+        state.bindings.resize(5, None);
+        state.bindings.push(Some(Hotkey {
+            keycode: 41,
+            modifiers: 4 | 64,
+        }));
+        state.edge(37, true);
+        state.edge(133, true);
+        assert_eq!(state.edge(41, true), (true, Some(5)));
+        state.bindings.clear();
+        assert_eq!(state.edge(41, false), (true, None));
+        assert_eq!(state.edge(133, false), (false, None));
+        assert_eq!(state.edge(37, false), (false, None));
+        assert_eq!(state.edge(41, true), (false, None));
+    }
+
+    #[test]
+    fn snapshot_retires_only_released_swallowed_triggers() {
+        let mut state = HotkeyState {
+            bindings: vec![
+                None,
+                Some(Hotkey {
+                    keycode: 38,
+                    modifiers: 0,
+                }),
+            ],
+            ..Default::default()
+        };
         assert_eq!(state.edge(38, true), (true, Some(1)));
         let mut keys = [0; 32];
         keys[38 / 8] |= 1 << (38 % 8);
@@ -180,10 +208,10 @@ mod tests {
     #[test]
     fn two_modifier_sides_and_exact_modifiers() {
         let mut state = HotkeyState::default();
-        state.bindings[0] = Some(Hotkey {
+        state.bindings.push(Some(Hotkey {
             keycode: 96,
             modifiers: 4,
-        });
+        }));
         state.edge(37, true);
         state.edge(105, true);
         state.edge(37, false);

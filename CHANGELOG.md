@@ -10,7 +10,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - The map fills the workspace. Select a display or bridge to adjust its properties, and open **Add computer** when you need pairing. The window now fits 760 × 520 logical pixels.
 - Double-click this computer’s name to rename it without restarting. Compatible peers update their maps and can tell you where clipboard sharing is off.
 - Align a pair of connected displays and try the crossing for a minute. Only a round trip through the selected edge and explicit confirmation save the change.
-- Matching edge marks appear on supported screens during setup. **Find cursor** highlights the active pointer on Windows and X11 without moving it or taking focus.
+- Matching edge marks appear on supported screens during setup. **Find cursor** highlights the active pointer on Windows and X11 without moving it or taking focus. Use the tray or assign a shortcut in **Keys**.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -19,7 +19,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Карта занимает рабочую область. Свойства открываются при выборе экрана или моста, сопряжение — через «Добавить компьютер». Минимальный размер окна уменьшен до 760 × 520 логических пикселей.
 - Имя компьютера можно изменить двойным щелчком без перезапуска. У совместимых соседей обновится карта. В разделе буфера видно, где ещё нужно включить обмен.
 - Настройте переход между двумя экранами и попробуйте его в течение минуты. Для сохранения пройдите через выбранный край туда и обратно и подтвердите результат.
-- Во время настройки на совместимых экранах появляются метки. «Найти курсор» подсвечивает активный указатель в Windows и X11 без перемещения и смены фокуса.
+- Во время настройки на совместимых экранах появляются метки. «Найти курсор» подсвечивает активный указатель в Windows и X11 без перемещения и смены фокуса. Используйте трей или назначьте сочетание в «Клавишах».
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

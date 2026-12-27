@@ -15,6 +15,7 @@ pub(crate) enum Action {
     Switch(String),
     Claim,
     DisableClipboard,
+    FindCursor,
     GameGuardToggle,
     Stop,
     Exit,
@@ -76,6 +77,12 @@ pub(crate) fn items(
                 Some(Action::Switch(id)) => !linked(doc, local, id),
                 _ => false,
             });
+        }
+        if s.features
+            .contains(&(protocol::ipc::GuiFeature::ScreenCue as i32))
+            && matches!(s.focus.as_str(), "REMOTE" | "LOCAL")
+        {
+            items.push(item(Key::FindCursor, Some(Action::FindCursor)));
         }
         if s.clipboard_enabled {
             items.push(item(Key::DisableClipboard, Some(Action::DisableClipboard)));
@@ -207,6 +214,23 @@ mod tests {
                 assert_eq!(targets(&menu), ["distant", "neighbour"]);
             }
         }
+    }
+
+    #[test]
+    fn locator_is_available_only_for_a_known_input_target_and_a_compatible_core() {
+        let mut s = status();
+        let shows = |s: &Status| {
+            items(Some(s), None, Lang::En)
+                .iter()
+                .any(|item| item.action == Some(Action::FindCursor))
+        };
+        assert!(!shows(&s));
+        s.features.push(protocol::ipc::GuiFeature::ScreenCue as i32);
+        assert!(shows(&s));
+        s.focus = "PREPARING".into();
+        assert!(!shows(&s));
+        s.focus = "REMOTE".into();
+        assert!(shows(&s));
     }
 
     #[test]

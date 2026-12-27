@@ -116,6 +116,7 @@ fn shortcut_action(id: &str) -> Option<config::HotkeyAction> {
         "return_local" => Some(HotkeyAction::ReturnLocal),
         "claim_ownership" => Some(HotkeyAction::ClaimOwnership),
         "game_guard_toggle" => Some(HotkeyAction::GameGuardToggle),
+        "find_cursor" => Some(HotkeyAction::FindCursor),
         _ => None,
     }
 }
@@ -149,6 +150,11 @@ async fn register_shortcuts(
             "game_guard_toggle",
             "Bifrost: toggle game mode",
             &bindings.game_guard_toggle,
+        ),
+        (
+            "find_cursor",
+            "Bifrost: find the active pointer",
+            &bindings.find_cursor,
         ),
     ];
     let requested: Vec<_> = requested
@@ -1079,13 +1085,7 @@ impl Wayland {
                         let mut descriptions = Vec::new();
                         let result = candidate.map(|candidate| {
                             for (action, chord) in bindings.iter() {
-                                let id = match action {
-                                    config::HotkeyAction::EmergencyRelease => "emergency",
-                                    config::HotkeyAction::SwitchNext => "switch_next",
-                                    config::HotkeyAction::ReturnLocal => "return_local",
-                                    config::HotkeyAction::ClaimOwnership => "claim_ownership",
-                                    config::HotkeyAction::GameGuardToggle => "game_guard_toggle",
-                                };
+                                let id = if action == config::HotkeyAction::EmergencyRelease {"emergency"} else {action.as_str()};
                                 descriptions.push(if chord.trim().is_empty() {
                                     format!("{}: disabled", action.as_str())
                                 } else {
@@ -1648,13 +1648,15 @@ mod activation_tests {
     }
 
     #[test]
-    fn portal_ids_map_to_all_four_actions_without_falling_back_to_emergency() {
+    fn portal_ids_map_to_actions_without_falling_back_to_emergency() {
         use config::HotkeyAction;
         for (id, action) in [
             ("emergency", HotkeyAction::EmergencyRelease),
             ("switch_next", HotkeyAction::SwitchNext),
             ("return_local", HotkeyAction::ReturnLocal),
             ("claim_ownership", HotkeyAction::ClaimOwnership),
+            ("game_guard_toggle", HotkeyAction::GameGuardToggle),
+            ("find_cursor", HotkeyAction::FindCursor),
         ] {
             assert_eq!(shortcut_action(id), Some(action));
         }

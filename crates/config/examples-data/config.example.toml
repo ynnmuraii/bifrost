@@ -64,6 +64,7 @@ switch_next = "Ctrl+Alt+Shift+Right"
 return_local = "Ctrl+Alt+Shift+Left"
 claim_ownership = "Ctrl+Alt+Shift+Home"
 game_guard_toggle = "Ctrl+Alt+Shift+G"
+find_cursor = ""                    # необязательно: подсветить указатель без смены фокуса
 
 [game_guard]
 mode = "auto"                       # auto | always | off; Wayland: ручной always/off

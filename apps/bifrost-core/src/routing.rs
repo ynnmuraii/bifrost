@@ -200,6 +200,7 @@ pub fn attach(
         edge_effects: appearance.edge_effects,
         hide_cursor: appearance.hide_remote_cursor,
         hotkeys: Vec::new(),
+        extra_hotkeys: Vec::new(),
     }
 }
 

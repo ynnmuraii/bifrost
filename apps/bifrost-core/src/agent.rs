@@ -577,6 +577,7 @@ impl Supervisor {
             self.appearance,
         );
         attach.hotkeys = super::session::hotkeys::bindings(&self.hotkeys);
+        attach.extra_hotkeys = attach.hotkeys.split_off(config::HotkeyAction::LEGACY_COUNT);
         if let Err(error) = link.attach(attach).await {
             self.stop().await;
             return Err(format!("AgentAttach failed: {error}"));

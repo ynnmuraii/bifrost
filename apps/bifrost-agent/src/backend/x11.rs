@@ -157,7 +157,7 @@ impl X11 {
                 let mut capture =
                     X11Capture::new(CaptureKind::Observe).map_err(|error| error.to_string())?;
                 capture
-                    .set_hotkeys([None; 5])
+                    .set_hotkeys(Vec::new())
                     .map_err(|error| error.to_string())?;
                 capture
             }),
@@ -179,6 +179,7 @@ impl X11 {
             return_local: String::new(),
             claim_ownership: String::new(),
             game_guard_toggle: String::new(),
+            find_cursor: String::new(),
         })?;
         Ok(backend)
     }
@@ -193,9 +194,9 @@ impl X11 {
             .capture
             .as_mut()
             .ok_or("X11 hotkey connection unavailable")?;
-        let mut compiled = [None; 5];
+        let mut compiled = vec![None; config::HotkeyAction::ALL.len()];
         for (index, (_, chord)) in bindings.iter().enumerate() {
-            if chord.is_empty() {
+            if chord.trim().is_empty() {
                 continue;
             }
             let chord = config::Hotkey::parse(chord).map_err(|error| error.to_string())?;
@@ -336,7 +337,7 @@ impl X11 {
                 }
                 if let CapturedEvent::HotkeyPressed(action, issued_at) = event {
                     self.pending_hotkeys
-                        .push_back(hotkey_event(action, issued_at));
+                        .push_back(super::hotkey_event(action, issued_at));
                 }
             }
             self.repeats.clear();
@@ -545,7 +546,7 @@ impl X11 {
                 // Rule 4: the emergency combination works on a receiver too.
                 Ok(Some(CapturedEvent::Emergency)) => return Some(Event::Emergency),
                 Ok(Some(CapturedEvent::HotkeyPressed(action, issued_at))) => {
-                    return Some(hotkey_event(action, issued_at))
+                    return Some(super::hotkey_event(action, issued_at))
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -622,22 +623,9 @@ fn drain_capture(
             }
             CapturedEvent::Emergency => return Ok(Some(Event::Emergency)),
             CapturedEvent::HotkeyPressed(action, issued_at) => {
-                return Ok(Some(hotkey_event(action, issued_at)))
+                return Ok(Some(super::hotkey_event(action, issued_at)))
             }
         }
-    }
-}
-
-fn hotkey_event(action: u8, issued_at: std::time::Instant) -> Event {
-    Event::HotkeyPressed {
-        issued_at,
-        action: match action {
-            1 => config::HotkeyAction::SwitchNext,
-            2 => config::HotkeyAction::ReturnLocal,
-            3 => config::HotkeyAction::ClaimOwnership,
-            4 => config::HotkeyAction::GameGuardToggle,
-            _ => config::HotkeyAction::EmergencyRelease,
-        },
     }
 }
 

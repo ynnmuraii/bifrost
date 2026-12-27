@@ -694,20 +694,22 @@ fn keys_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
         .as_ref()
         .map(|s| s.hotkeys.as_slice())
         .unwrap_or_default();
-    if let Some((action, chord)) = editor.capture(lang, &ui.input(|i| i.events.clone()), bindings) {
+    if let Some((action, chord)) = ui.input(|input| editor.capture(lang, &input.events, bindings)) {
         actions.push(Action::SetHotkey { action, chord });
     }
     for (action, label, default) in ROWS {
         let binding = bindings.iter().find(|binding| binding.action == action);
+        if default.is_empty() && binding.is_none() {
+            continue;
+        }
         row(ui, pal, text(lang, label), action == 1, |ui| {
+            let current = binding.map(|b| b.chord.as_str()).unwrap_or(default);
             let chord = ui.scope(|ui| {
-                widgets::chord(
-                    ui,
-                    pal,
-                    binding
-                        .map(|binding| binding.chord.as_str())
-                        .unwrap_or(default),
-                );
+                if current.is_empty() {
+                    widgets::hint(ui, pal, text(lang, Key::NoKeyAssigned));
+                } else {
+                    widgets::chord(ui, pal, current);
+                }
             });
             if matches!(action, 1 | 3) {
                 chord
@@ -723,7 +725,19 @@ fn keys_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
                         editor.capturing = Some(action);
                         editor.error = None;
                     }
-                    if widgets::button(ui, pal, text(lang, Key::Reset), Kind::Solid, true).clicked()
+                    let reset_label = if default.is_empty() {
+                        Key::DisableShortcut
+                    } else {
+                        Key::Reset
+                    };
+                    if widgets::button(
+                        ui,
+                        pal,
+                        text(lang, reset_label),
+                        Kind::Plain,
+                        current != default,
+                    )
+                    .clicked()
                     {
                         match hotkeys::validate(lang, action, default, bindings) {
                             Ok(()) => {
@@ -749,10 +763,10 @@ fn keys_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
                 );
             }
             if let Some(binding) = binding {
-                if !binding.available {
+                if !binding.available && !current.is_empty() {
                     widgets::wrapped(ui, text(lang, Key::Unavailable), 12.0, fam::sans(), pal.ink);
                 }
-                if !binding.detail.is_empty() {
+                if !binding.detail.is_empty() && !current.is_empty() {
                     widgets::wrapped(ui, &binding.detail, 12.0, fam::sans(), pal.ink);
                 }
             } else {

@@ -235,8 +235,10 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
             recovery_loop(&mut link, &mut backend).await?;
             return Ok(());
         }
-        if !attach.hotkeys.is_empty() {
-            if let Some(result) = install_hotkeys(&mut backend, &attach.hotkeys).await {
+        let mut bindings = attach.hotkeys;
+        bindings.extend(attach.extra_hotkeys);
+        if !bindings.is_empty() {
+            if let Some(result) = install_hotkeys(&mut backend, &bindings).await {
                 link.send(Msg::HotkeysResult(result)).await?;
             }
         }
@@ -2075,7 +2077,7 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
         }
         Event::HotkeyPressed { action, .. } => {
             link.send(Msg::HotkeyPressed(ipc::HotkeyPressed {
-                action: backend::wire_hotkey_action(action) as i32,
+                action: action.ipc() as i32,
             }))
             .await?;
         }
@@ -5784,6 +5786,7 @@ mod tests {
                 edge_effects: true,
                 hide_cursor: true,
                 hotkeys: Vec::new(),
+                extra_hotkeys: Vec::new(),
             }))
             .await;
         match harness.recv().await {

@@ -81,13 +81,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
         hotkeys: config::HotkeyBindings::default()
             .iter()
             .map(|(action, chord)| ipc::HotkeyBinding {
-                action: match action {
-                    config::HotkeyAction::EmergencyRelease => 1,
-                    config::HotkeyAction::SwitchNext => 2,
-                    config::HotkeyAction::ReturnLocal => 3,
-                    config::HotkeyAction::ClaimOwnership => 4,
-                    config::HotkeyAction::GameGuardToggle => 5,
-                },
+                action: action.ipc() as i32,
                 chord: chord.to_owned(),
                 available: true,
                 detail: String::new(),

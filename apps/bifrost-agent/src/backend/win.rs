@@ -189,31 +189,19 @@ impl Win {
     }
 
     pub fn set_hotkeys(&mut self, bindings: &config::HotkeyBindings) -> Result<(), String> {
-        let mut combinations = [None; 5];
-        let mut super_bits = 0;
+        let mut combinations = [None; config::HotkeyAction::ALL.len()];
         for (index, (_, text)) in bindings.iter().enumerate() {
-            if text.is_empty() {
-                continue;
-            }
-            let chord = config::Hotkey::parse(text).map_err(|error| error.to_string())?;
-            let vk = virtual_key(&chord.key().to_ascii_lowercase())
-                .ok_or_else(|| format!("unsupported Windows hotkey key: {}", chord.key()))?;
-            combinations[index] = Some(EmergencyCombo {
-                vk,
-                ctrl: chord.modifiers().contains(&config::Modifier::Ctrl),
-                alt: chord.modifiers().contains(&config::Modifier::Alt),
-                shift: chord.modifiers().contains(&config::Modifier::Shift),
-            });
-            if chord.modifiers().contains(&config::Modifier::Super) {
-                super_bits |= 1u64 << (index * 12 + 11);
+            if !text.trim().is_empty() {
+                combinations[index] = Some(compile_chord(text)?);
             }
         }
-        self.capture
+        let capture = self
+            .capture
             .as_ref()
-            .ok_or("Windows hotkey hook is unavailable")?
-            .set_hotkeys(platform_win::event::Hotkeys(
-                platform_win::event::Hotkeys::new(combinations).0 | super_bits,
-            ));
+            .ok_or("Windows hotkey hook is unavailable")?;
+        if !capture.set_hotkeys(platform_win::event::Hotkeys::new(combinations)) {
+            return Err("Windows hotkey hook is unavailable".into());
+        }
         // The emergency combination is already reported by `new` ("armed in the
         // capture hook"); the rest of the applied set is reported here, so the log
         // carries every action the capture hook now watches.
@@ -513,7 +501,7 @@ impl Win {
                 };
                 match Capture::start(config) {
                     Ok(capture) => {
-                        capture.set_hotkeys(platform_win::event::Hotkeys::new([None; 5]));
+                        capture.set_hotkeys(platform_win::event::Hotkeys::default());
                         tracing::info!(
                             threshold_px = plan.threshold_px,
                             "receiver takeover detector armed (observe-only hooks)"
@@ -699,7 +687,7 @@ impl Win {
                 // is the only place it can be seen while the source capture is not running.
                 Some(CaptureEvent::Emergency) => return Some(Event::Emergency),
                 Some(CaptureEvent::HotkeyPressed(action, issued_at)) => {
-                    return Some(hotkey_event(action, issued_at))
+                    return Some(super::hotkey_event(action, issued_at))
                 }
                 Some(CaptureEvent::QueueOverflow) => return Some(Event::QueueOverflow),
                 None => {}
@@ -812,23 +800,10 @@ fn drain_capture(
             }
             CaptureEvent::Emergency => return Some(Event::Emergency),
             CaptureEvent::HotkeyPressed(action, issued_at) => {
-                return Some(hotkey_event(action, issued_at))
+                return Some(super::hotkey_event(action, issued_at))
             }
             CaptureEvent::QueueOverflow => return Some(Event::QueueOverflow),
         }
-    }
-}
-
-fn hotkey_event(action: u8, issued_at: Instant) -> Event {
-    Event::HotkeyPressed {
-        issued_at,
-        action: match action {
-            1 => config::HotkeyAction::SwitchNext,
-            2 => config::HotkeyAction::ReturnLocal,
-            3 => config::HotkeyAction::ClaimOwnership,
-            4 => config::HotkeyAction::GameGuardToggle,
-            _ => config::HotkeyAction::EmergencyRelease,
-        },
     }
 }
 
@@ -906,50 +881,22 @@ fn distance_of(trigger: crate::takeover::Trigger) -> Option<f64> {
     }
 }
 
-/// `input.emergency_hotkey` → the hook's virtual-key combination.
-///
-/// The combination is a plain config string («Ctrl+Alt+Shift+F12»); this parses the
-/// documented shape (one non-modifier key plus any of Ctrl/Alt/Shift) so the agent
-/// does not have to link the `config` crate, whose `Hotkey::parse` owns the
-/// validated form. An unparsable string keeps the default combination and is
-/// logged: the emergency path must not be silently missing.
+fn compile_chord(text: &str) -> Result<EmergencyCombo, String> {
+    let chord = config::Hotkey::parse(text).map_err(|error| error.to_string())?;
+    let vk = virtual_key(&chord.key().to_ascii_lowercase())
+        .ok_or_else(|| format!("unsupported Windows hotkey key: {}", chord.key()))?;
+    Ok(EmergencyCombo {
+        vk,
+        ctrl: chord.has(config::Modifier::Ctrl),
+        alt: chord.has(config::Modifier::Alt),
+        shift: chord.has(config::Modifier::Shift),
+        super_key: chord.has(config::Modifier::Super),
+    })
+}
+
+/// The autonomous release must exist even before the full action table arrives.
 fn parse_emergency_hotkey(text: &str) -> EmergencyCombo {
-    let default = EmergencyCombo::default();
-    if text.trim().is_empty() {
-        return default;
-    }
-    let mut combo = EmergencyCombo {
-        vk: 0,
-        ctrl: false,
-        alt: false,
-        shift: false,
-    };
-    let mut key: Option<u16> = None;
-    for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
-        match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => combo.ctrl = true,
-            "alt" => combo.alt = true,
-            "shift" => combo.shift = true,
-            other => match virtual_key(other) {
-                Some(vk) => key = Some(vk),
-                None => {
-                    tracing::warn!(
-                        hotkey = text,
-                        part = other,
-                        "unparsable emergency hotkey part; keeping Ctrl+Alt+Shift+F12"
-                    );
-                    return default;
-                }
-            },
-        }
-    }
-    match key {
-        Some(vk) => {
-            combo.vk = vk;
-            combo
-        }
-        None => default,
-    }
+    compile_chord(text).unwrap_or_default()
 }
 
 /// Virtual-key codes for the keys the emergency combination can name.
@@ -1419,6 +1366,7 @@ mod tests {
                 ctrl: true,
                 alt: true,
                 shift: true,
+                super_key: false,
             }
         );
     }

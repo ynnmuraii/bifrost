@@ -57,6 +57,26 @@ fn two_isolated_x_servers_confirm_guides_without_a_lease_then_find_the_active_po
     let mut right = Window::open(&gui_endpoint_of(&h.b.root));
     assert_eq!(left.status().backend, "platform-x11");
     assert_eq!(right.status().backend, "platform-x11");
+    let find_id = ipc::HotkeyAction::FindCursor as i32;
+    let assign = |chord: &str| {
+        Msg::SetHotkey(ipc::SetHotkey {
+            action: find_id,
+            chord: chord.into(),
+        })
+    };
+    let result = left.request(assign("Ctrl+Shift+F"));
+    assert!(
+        matches!(&result, Msg::HotkeysResult(r) if r.success && r.bindings.iter().any(|b| b.action==find_id && b.available && b.chord=="Ctrl+Shift+F")),
+        "{result:?}"
+    );
+    assert!(
+        matches!(left.request(assign("Ctrl+Alt+Shift+F12")),Msg::HotkeysResult(r) if !r.success)
+    );
+    let saved = config::Config::load(h.a.root.join("config/config.toml")).unwrap();
+    assert_eq!(saved.input.hotkeys.find_cursor, "Ctrl+Shift+F");
+    assert!(
+        matches!(left.request(assign("")),Msg::HotkeysResult(r) if r.success && r.bindings.iter().any(|b|b.action==find_id && b.chord.is_empty() && !b.available))
+    );
     // AgentReady can precede both desktop manifests. A live mTLS connection alone
     // is not yet a pair of displays that the owner can arrange.
     let ready = |doc: &ipc::TopologyDoc| {

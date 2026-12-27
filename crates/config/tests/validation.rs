@@ -291,6 +291,7 @@ fn hotkey_bindings_validate_supported_distinct_chords() {
         ("switch_next", "Ctrl+Unknown"),
         ("return_local", "shift+alt+control+right"),
         ("claim_ownership", "Ctrl++F11"),
+        ("find_cursor", "shift+alt+ctrl+G"),
     ] {
         let error = reject(&format!("[input.hotkeys]\n{field} = \"{chord}\"\n"));
         assert_eq!(code_of(&error), Some(ErrorCode::Hotkey));

@@ -141,6 +141,17 @@ fn game_guard_ipc_round_trip_and_append_only_tags() {
         },
     );
     assert_eq!(ipc::HotkeyAction::GameGuardToggle as i32, 5);
+    assert_eq!(ipc::HotkeyAction::FindCursor as i32, 6);
+    let extension = ipc::AgentAttach {
+        extra_hotkeys: vec![ipc::HotkeyBinding {
+            action: ipc::HotkeyAction::FindCursor as i32,
+            chord: "Ctrl+Shift+F".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(extension.encode_to_vec()[0], 0x7a);
+    round_trip(Channel::Ipc, extension);
 }
 
 #[test]

@@ -102,6 +102,7 @@ message AgentAttach {
   bool edge_effects = 12;                   // `[appearance].edge_effects`
   bool hide_cursor = 13;                    // `[appearance].hide_remote_cursor`
   repeated HotkeyBinding hotkeys = 14;
+  repeated HotkeyBinding extra_hotkeys = 15; // older agents require exactly the original five in field 14
 }
 
 // `[input].repeat_mode`: which side repeats a held key. ADR-006: one engine only — the
@@ -464,6 +465,7 @@ enum HotkeyAction {
   HOTKEY_ACTION_RETURN_LOCAL = 3;
   HOTKEY_ACTION_CLAIM_OWNERSHIP = 4;
   HOTKEY_ACTION_GAME_GUARD_TOGGLE = 5;
+  HOTKEY_ACTION_FIND_CURSOR = 6;
 }
 message HotkeyBinding {
   HotkeyAction action = 1;
