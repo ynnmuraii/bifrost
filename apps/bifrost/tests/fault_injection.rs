@@ -650,6 +650,90 @@ fn the_emergency_while_local_re_arms_the_observation_without_a_restart() {
         .expect("the pointer must cross the edge once the observation is re-armed");
 }
 
+fn cross(h: &Harness) {
+    h.a.wait_dry_capture("Observe");
+    h.a.seed_dry_pointer(1600., 540.);
+    h.a.hold_dry_pointer(1960., 540.);
+    for node in [&h.a, &h.b] {
+        node.wait_for("committed edge crossing", Duration::from_secs(10), |s| {
+            s.focus == "Remote"
+        })
+        .unwrap();
+    }
+    h.a.wait_dry_capture("Remote");
+}
+
+fn physical(node: &common::Node, event: &str) {
+    let dir = node.dry_control_dir();
+    std::fs::write(dir.join("key.tmp"), event).unwrap();
+    std::fs::rename(dir.join("key.tmp"), dir.join("keys")).unwrap();
+}
+
+/// These are dry wake events, not a hardware power cycle. A live TCP link
+/// removes packet loss and timeouts as possible reasons for the release.
+#[test]
+fn a_resume_at_either_end_releases_held_input_before_the_next_edge() {
+    let _serial = common::serial();
+    let h = Harness::start_fault_controls(false, false);
+    h.wait_linked();
+    let agents = [h.a.agent_pid().unwrap(), h.b.agent_pid().unwrap()];
+    let wait = Duration::from_secs(10);
+    let applied = h.b.dry_control_dir().join("injected-keys.txt");
+    let released = h.b.dry_control_dir().join("released-counts.txt");
+    for (round, node) in [&h.a, &h.b].into_iter().enumerate() {
+        cross(&h);
+        physical(&h.a, "224 down\n");
+        h.b.wait_for("receiver holds Ctrl", wait, |_| {
+            std::fs::read_to_string(&applied).is_ok_and(|s| s.lines().count() == round + 1)
+        })
+        .unwrap();
+        let started = Instant::now();
+        std::fs::write(node.dry_control_dir().join("resume"), b"").unwrap();
+        h.a.wait_for("physical Ctrl is still down", wait, |s| {
+            s.focus == "Local" && s.pressed == 1 && s.members == 1
+        })
+        .unwrap();
+        h.b.wait_for("receiver released injected Ctrl", wait, |s| {
+            s.is_idle()
+                && s.members == 1
+                && std::fs::read_to_string(&released)
+                    .as_deref()
+                    .is_ok_and(|n| n == "1 0")
+        })
+        .unwrap();
+        std::fs::remove_file(&released).unwrap();
+        let release_time = started.elapsed();
+        physical(&h.a, "224 up\n");
+        h.a.wait_for("local key-up", wait, |s| s.is_idle()).unwrap();
+        cross(&h);
+        h.a.trigger_dry_click();
+        h.b.wait_for("new click after resume", wait, |_| {
+            h.b.dry_injected_buttons().len() >= (round + 1) * 2
+        })
+        .unwrap();
+        let role = if round == 0 { "source" } else { "receiver" };
+        println!(
+            "dry resume ({role}): released in {release_time:?}, fresh edge and click in {:?}",
+            started.elapsed()
+        );
+        h.a.hold_dry_pointer(1300., 540.);
+        for side in [&h.a, &h.b] {
+            side.wait_for("clean edge return", wait, |s| s.is_idle())
+                .unwrap();
+        }
+        assert_eq!(
+            h.b.dry_injected_buttons(),
+            ["Left Down", "Left Up"].repeat(round + 1)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&applied).unwrap().lines().count(),
+            round + 1
+        );
+    }
+    assert_eq!([h.a.agent_pid().unwrap(), h.b.agent_pid().unwrap()], agents);
+    assert!(h.a.switch_windows().is_empty());
+}
+
 /// Network recovery must need neither a manual claim nor a new pairing. A
 /// cursor parked against the edge must not hand control back on reconnect.
 #[test]
@@ -659,28 +743,13 @@ fn a_reconnected_edge_accepts_only_a_fresh_crossing_without_manual_repair() {
     let proxy = h.proxy.as_ref().unwrap();
     let wait = Duration::from_secs(10);
     h.wait_linked();
-    let cross = || {
-        h.a.wait_dry_capture("Observe");
-        h.a.seed_dry_pointer(1600., 540.);
-        h.a.hold_dry_pointer(1960., 540.);
-        for node in [&h.a, &h.b] {
-            node.wait_for("committed edge crossing", wait, |s| s.focus == "Remote")
-                .unwrap();
-        }
-        h.a.wait_dry_capture("Remote");
-    };
-    let dir = h.a.dry_control_dir();
-    let physical = |event| {
-        std::fs::write(dir.join("key.tmp"), event).unwrap();
-        std::fs::rename(dir.join("key.tmp"), dir.join("keys")).unwrap();
-    };
     for (round, fault) in ["reset", "blackhole"].into_iter().enumerate() {
-        cross();
+        cross(&h);
         let with_ctrl = fault == "blackhole";
         let old_links = h.a.marked("link up").len();
         let applied = h.b.dry_control_dir().join("injected-keys.txt");
         if with_ctrl {
-            physical("224 down\n");
+            physical(&h.a, "224 down\n");
             h.b.wait_for("receiver holds synthetic Ctrl", wait, |_| {
                 std::fs::read_to_string(&applied).is_ok_and(|s| s.starts_with("224 Down"))
             })
@@ -704,7 +773,7 @@ fn a_reconnected_edge_accepts_only_a_fresh_crossing_without_manual_repair() {
         if with_ctrl {
             let released = h.b.dry_control_dir().join("released-counts.txt");
             assert_eq!(std::fs::read_to_string(released).unwrap(), "1 0");
-            physical("224 up\n");
+            physical(&h.a, "224 up\n");
             h.a.wait_for("physical Ctrl released locally", wait, |s| s.is_idle())
                 .unwrap();
         }
@@ -721,7 +790,7 @@ fn a_reconnected_edge_accepts_only_a_fresh_crossing_without_manual_repair() {
             s.is_idle() && h.a.dry_local_passthrough() == before + 2
         })
         .unwrap();
-        cross();
+        cross(&h);
         h.a.trigger_dry_click();
         h.b.wait_for("new click actually arrived", wait, |_| {
             h.b.dry_injected_buttons().len() >= (round + 1) * 2

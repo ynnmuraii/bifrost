@@ -139,6 +139,20 @@ struct Ceremony {
     window_attempt: Option<AttemptId>,
 }
 
+impl Ceremony {
+    fn cancel(&mut self, reason: &str) {
+        self.superseded = true;
+        self.prompt = None;
+        self.answer = None;
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Err(("PAIRING_CANCELLED".to_owned(), reason.to_owned())));
+        }
+    }
+}
+
 /// Everything the loop knows about pairing.
 pub struct Pairing {
     gate: transport::PairingGate,
@@ -260,20 +274,23 @@ impl Pairing {
             .values_mut()
             .filter(|ceremony| ceremony.window_attempt == Some(window.attempt_id))
         {
-            ceremony.superseded = true;
-            ceremony.prompt = None;
-            ceremony.answer = None;
-            if let Some(cancel) = ceremony.cancel.take() {
-                let _ = cancel.send(());
-            }
-            if let Some(reply) = ceremony.reply.take() {
-                let _ = reply.send(Err((
-                    "PAIRING_CANCELLED".to_owned(),
-                    "the local pairing window was closed".to_owned(),
-                )));
-            }
+            ceremony.cancel("the local pairing window was closed");
         }
         Some(window)
+    }
+
+    /// After sleep neither an incoming gate nor an outgoing confirmation
+    /// may keep the remainder of a clock that stopped while asleep.
+    pub(super) fn interrupt(&mut self) -> Option<Window> {
+        let closed = self.close();
+        let reason = "the desktop session was interrupted";
+        for ceremony in self.ceremonies.values_mut() {
+            ceremony.cancel(reason);
+        }
+        if let Some((_, dial)) = self.dial.take() {
+            let _ = dial.send(Err(("PAIRING_CANCELLED".to_owned(), reason.to_owned())));
+        }
+        closed
     }
 
     /// Closes the window if its deadline passed. Returns it when it did.
@@ -312,18 +329,7 @@ impl Pairing {
     /// admitted window id is kept separately for handshake-budget accounting.
     pub fn begin(&mut self) -> (CeremonyId, oneshot::Receiver<bool>, oneshot::Receiver<()>) {
         for ceremony in self.ceremonies.values_mut() {
-            ceremony.superseded = true;
-            ceremony.prompt = None;
-            ceremony.answer = None;
-            if let Some(cancel) = ceremony.cancel.take() {
-                let _ = cancel.send(());
-            }
-            if let Some(reply) = ceremony.reply.take() {
-                let _ = reply.send(Err((
-                    "PAIRING_CANCELLED".to_owned(),
-                    "a newer pairing attempt replaced this ceremony".to_owned(),
-                )));
-            }
+            ceremony.cancel("a newer pairing attempt replaced this ceremony");
         }
         let ceremony_id = self.next_ceremony_id();
         let (answer, receiver) = oneshot::channel();
@@ -770,6 +776,30 @@ mod tests {
             })
         ));
         assert!(pairing.close().is_none(), "closing twice is safe");
+    }
+
+    #[test]
+    fn sleep_also_cancels_outgoing_dials_and_displayed_confirmations() {
+        let mut pairing = open_pairing();
+        let (id, _, mut cancelled) = pairing.begin();
+        let mut dial = pairing.dial_started(id);
+        assert!(pairing.interrupt().is_some());
+        assert!(pairing.gate.window(1).is_none());
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert_eq!(dial.try_recv().unwrap().unwrap_err().0, "PAIRING_CANCELLED");
+        assert!(pairing
+            .on_event(super::expiry_tests::prompt(id), 1)
+            .is_none());
+        let (id, _answer, mut cancelled) = pairing.begin();
+        pairing.on_event(super::expiry_tests::prompt(id), 2);
+        assert!(pairing.pending_prompt(3).is_some());
+        pairing.interrupt();
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert!(pairing.pending_prompt(4).is_none());
+        assert_eq!(
+            pairing.answer(&id, true).unwrap_err().0,
+            "PAIRING_CANCELLED"
+        );
     }
 
     #[test]

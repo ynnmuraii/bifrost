@@ -53,6 +53,16 @@ pub(super) struct Discovery {
     last_warning: Option<Instant>,
 }
 
+impl Discovery {
+    pub(super) fn rescan(&mut self) {
+        self.next_adapter_scan = None;
+        self.next_service = None;
+        self.table.clear();
+        self.refresh = None;
+        self.attempts.clear();
+        self.runtime = None;
+    }
+}
 impl Session {
     pub fn set_discovery_source(
         &mut self,

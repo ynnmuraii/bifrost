@@ -1,19 +1,6 @@
-//! The wall clock next to the monotonic one: the seam that makes a suspend visible.
-//!
-//! Everything the daemons time is measured on [`std::time::Instant`] — `CLOCK_MONOTONIC`
-//! on Linux — and that clock **does not advance while the machine is suspended**, while
-//! [`std::time::SystemTime`] does. A resume therefore shows up as wall time having jumped
-//! far ahead of monotonic time, which is what [`SuspendDetector`] recognises. A heartbeat
-//! that "went quiet" across such a jump was frozen with the machine, not lost: the laptop
-//! that slept is the case `docs/03-architecture.md` scopes to «Сон, блокировка, отказы»
-//! and `docs/05-protocol.md` to «Просыпание после suspend всегда отменяет lease, даже
-//! если ОС monotonic clock не учитывал время сна».
-//!
-//! The [`Watchdog`](crate::watchdog::Watchdog) of this crate stays sans-IO and still takes
-//! `now_ms` from its caller; [`Clock`] is where the callers — `bifrost-core`'s supervision and
-//! `bifrost-agent`'s session — get that reading from, together with the wall reading that tells
-//! the two apart. [`ManualClock`] is the other implementation: a test advances it by hand
-//! instead of sleeping.
+//! Lease deadlines use the existing monotonic clock. [`ResumeWatch`] separately
+//! compares uptime with awake time, even where `Instant` includes system sleep.
+//! A local scheduling stall advances both counters and is not a suspend.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,25 +32,30 @@ pub fn host_monotonic_us() -> Option<u64> {
     }
     #[cfg(target_os = "linux")]
     {
-        let mut value = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: value is writable and CLOCK_MONOTONIC requires no other resources.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut value) } != 0 {
-            return None;
-        }
-        let seconds = u64::try_from(value.tv_sec).ok()?;
-        let nanos = u64::try_from(value.tv_nsec).ok()?;
-        if nanos >= 1_000_000_000 {
-            return None;
-        }
-        seconds.checked_mul(1_000_000)?.checked_add(nanos / 1_000)
+        linux_us(libc::CLOCK_MONOTONIC)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_us(id: libc::clockid_t) -> Option<u64> {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the OS writes to one valid timespec. Both IDs are system clocks.
+    if unsafe { libc::clock_gettime(id, &mut value) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(value.tv_sec).ok()?;
+    let nanos = u64::try_from(value.tv_nsec).ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    seconds.checked_mul(1_000_000)?.checked_add(nanos / 1_000)
 }
 
 #[cfg(any(windows, test))]
@@ -82,7 +74,7 @@ fn ticks_to_us(ticks: u64, frequency: u64) -> Option<u64> {
 pub trait Clock {
     /// Monotonic milliseconds since this clock's origin.
     ///
-    /// Frozen while the machine is suspended (`CLOCK_MONOTONIC`, `Instant`).
+    /// May stop during suspend (Linux) or include it (Windows).
     fn monotonic_ms(&self) -> u64;
 
     /// Wall-clock milliseconds since the Unix epoch.
@@ -186,11 +178,7 @@ impl Clock for ManualClock {
     }
 }
 
-/// Recognises a suspend from the divergence between the two clocks.
-///
-/// One sample per call; the divergence is what wall time did that the monotonic clock did
-/// not. Ordinary operation keeps the two within scheduling jitter of each other, so
-/// anything above the threshold is time this process spent not running.
+/// Recognises sleep from the difference between elapsed and awake time.
 #[derive(Debug, Clone, Copy)]
 pub struct SuspendDetector {
     last_monotonic_ms: u64,
@@ -219,12 +207,8 @@ impl SuspendDetector {
         (late_ms >= threshold_ms).then_some(late_ms)
     }
 
-    /// Samples both clocks and returns the wall time the monotonic clock did not account
-    /// for, when that is at least the threshold.
-    ///
-    /// `None` is ordinary operation. `Some(ms)` means the machine was asleep — or this
-    /// process was not running — for `ms` of wall time, and every deadline the caller
-    /// measured on the monotonic clock was frozen with it.
+    /// Returns elapsed time that the first clock did not account for, if
+    /// the divergence reaches the threshold. Only differences are compared.
     pub fn observe(&mut self, monotonic_ms: u64, wall_ms: u64) -> Option<u64> {
         let monotonic_delta = monotonic_ms.saturating_sub(self.last_monotonic_ms);
         let wall_delta = wall_ms.saturating_sub(self.last_wall_ms);
@@ -237,9 +221,103 @@ impl SuspendDetector {
     }
 }
 
+/// Each process watches independently. In particular, the agent must invalidate
+/// its own lease before handling an IPC frame queued on the other side of sleep.
+#[derive(Debug)]
+pub struct ResumeWatch {
+    detector: SuspendDetector,
+    fallback: Option<SystemClock>,
+}
+
+impl Default for ResumeWatch {
+    fn default() -> Self {
+        if let Some((awake, elapsed)) = uptime_pair() {
+            Self {
+                // Allow for differences of one Windows timer tick at either end.
+                detector: SuspendDetector::new(awake, elapsed, 64),
+                fallback: None,
+            }
+        } else {
+            // Never compare wall time against a sample from the boot clock.
+            let clock = SystemClock::new();
+            Self {
+                detector: SuspendDetector::new(clock.monotonic_ms(), clock.wall_ms(), 2_000),
+                fallback: Some(clock),
+            }
+        }
+    }
+}
+
+impl ResumeWatch {
+    /// Milliseconds asleep, once per observed jump. A missed reading keeps the
+    /// last good baseline rather than silently eating the sleep interval.
+    pub fn observe(&mut self) -> Option<u64> {
+        let (awake, elapsed) = match &self.fallback {
+            Some(clock) => (clock.monotonic_ms(), clock.wall_ms()),
+            None => uptime_pair()?,
+        };
+        self.detector.observe(awake, elapsed)
+    }
+}
+
+// Bracket the measurement so a long preemption between reads cannot itself
+// look like sleep. The next valid sample will still see a real difference.
+fn bracketed(before: u64, elapsed: u64, after: u64) -> Option<(u64, u64)> {
+    (after.checked_sub(before)? <= 16).then_some((after, elapsed))
+}
+
+#[cfg(target_os = "linux")]
+fn uptime_pair() -> Option<(u64, u64)> {
+    bracketed(
+        linux_us(libc::CLOCK_MONOTONIC)? / 1_000,
+        linux_us(libc::CLOCK_BOOTTIME)? / 1_000,
+        linux_us(libc::CLOCK_MONOTONIC)? / 1_000,
+    )
+}
+
+#[cfg(windows)]
+fn uptime_pair() -> Option<(u64, u64)> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount64() -> u64;
+        fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32;
+    }
+    fn awake() -> Option<u64> {
+        let mut ticks = 0;
+        // SAFETY: the output is a valid u64. Units are 100 ns, not QPC ticks.
+        (unsafe { QueryUnbiasedInterruptTime(&mut ticks) } != 0).then_some(ticks / 10_000)
+    }
+    // SAFETY: the process-independent tick counter takes no pointers.
+    bracketed(awake()?, unsafe { GetTickCount64() }, awake()?)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn uptime_pair() -> Option<(u64, u64)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_read_is_not_a_resume_and_does_not_hide_the_next_sleep() {
+        let mut watch = SuspendDetector::new(100, 4_100, 64);
+        assert_eq!(bracketed(105, 4_625, 629), None);
+        let (a, b) = bracketed(630, 4_630, 632).unwrap();
+        assert_eq!(watch.observe(a, b), None);
+        let (a, b) = bracketed(650, 54_650, 652).unwrap();
+        assert_eq!(watch.observe(a, b), Some(50_000));
+        assert_eq!(watch.observe(667, 54_667), None);
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn host_can_compare_awake_and_elapsed_uptime_without_wall_time() {
+        let mut watch = ResumeWatch::default();
+        assert!(watch.fallback.is_none());
+        assert_eq!(watch.observe(), None);
+    }
 
     #[test]
     fn diagnostic_clock_conversion_is_checked_and_not_process_relative() {

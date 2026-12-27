@@ -2243,26 +2243,37 @@ fn a_lease_challenge_ttl_outside_the_documented_range_is_clamped() {
 }
 
 #[test]
-fn restarted_agent_requires_a_fresh_physical_snapshot_before_outgoing_switch() {
-    let mut r = router(LOCAL);
-    r.handle(1, Input::Agent(AgentEvent::AgentLost));
-    r.handle(2, Input::Agent(AgentEvent::AgentReady));
-    let out = r.handle(3, switch(SwitchTrigger::Edge));
-    assert!(out.contains(&notice(Notice::SwitchRefused {
-        trigger: SwitchTrigger::Edge,
-        reason: TransitionRefusal::PhysicalStateUnknown,
-    })));
-    assert!(r.lease().is_idle());
-    r.handle(
-        4,
-        Input::Agent(AgentEvent::PressedState {
-            keys: vec![],
-            buttons: vec![],
-            known: true,
-        }),
-    );
-    r.handle(5, switch(SwitchTrigger::Edge));
-    assert_eq!(r.focus(), FocusState::Preparing);
+fn restart_and_resume_require_a_fresh_physical_snapshot_before_outgoing_switch() {
+    for (stop, start) in [
+        (
+            Input::Agent(AgentEvent::AgentLost),
+            Input::Agent(AgentEvent::AgentReady),
+        ),
+        (
+            Input::Local(LocalInput::SuspendOrLock),
+            Input::Local(LocalInput::Resume),
+        ),
+    ] {
+        let mut r = router(LOCAL);
+        r.handle(1, stop);
+        r.handle(2, start);
+        let out = r.handle(3, switch(SwitchTrigger::Edge));
+        assert!(out.contains(&notice(Notice::SwitchRefused {
+            trigger: SwitchTrigger::Edge,
+            reason: TransitionRefusal::PhysicalStateUnknown,
+        })));
+        assert!(r.lease().is_idle());
+        r.handle(
+            4,
+            Input::Agent(AgentEvent::PressedState {
+                keys: vec![],
+                buttons: vec![],
+                known: true,
+            }),
+        );
+        r.handle(5, switch(SwitchTrigger::Edge));
+        assert_eq!(r.focus(), FocusState::Preparing);
+    }
 }
 
 #[test]

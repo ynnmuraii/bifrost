@@ -1164,6 +1164,16 @@ fn link_review_needs_an_explicit_direct_send_a_live_receipt_and_a_local_decision
     assert!(!op(b, Msg::ResolveLink(prompt)).ok, "one decision only");
     assert!(op(a, offer(item)).ok);
     let receipt = status(b).link_review.unwrap();
+    std::fs::write(b.dry_control_dir().join("resume"), b"").unwrap();
+    b.wait_for(
+        "review expired across sleep",
+        Duration::from_secs(8),
+        |_| status(b).link_review.is_none(),
+    )
+    .unwrap();
+    assert!(!op(b, Msg::ResolveLink(receipt)).ok);
+    assert!(op(a, offer(item)).ok);
+    let receipt = status(b).link_review.unwrap();
     history_operation(b, Msg::ClearClipboardHistory(gui::ClearClipboardHistory {}));
     assert!(!op(b, Msg::ResolveLink(receipt)).ok);
     assert!(op(a, offer(item)).ok);

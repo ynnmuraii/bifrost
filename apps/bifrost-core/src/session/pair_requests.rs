@@ -309,6 +309,14 @@ impl Session {
         }
     }
 
+    pub(super) fn interrupt_pairing(&mut self) {
+        self.cancel_pair_request();
+        self.clear_pair_request("timeout");
+        if let Some(window) = self.pairing.interrupt() {
+            self.pairing_window_closed(window);
+        }
+    }
+
     fn clear_pair_request(&mut self, status: &'static str) {
         if let Some(incoming) = self.pair_requests.incoming.take() {
             let _ = incoming.decisions.try_send(status);

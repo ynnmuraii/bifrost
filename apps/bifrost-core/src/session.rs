@@ -32,7 +32,7 @@ use crate::ctl;
 use crate::ownership_store::OwnershipStore;
 use crate::persistence::{Completion, CompletionError};
 use crate::routing::{self, AgentSignal, Effect};
-use ipc::clock::{Clock, SuspendDetector, SystemClock};
+use ipc::clock::{Clock, ResumeWatch, SuspendDetector, SystemClock};
 
 mod activity;
 mod alignment;
@@ -257,16 +257,6 @@ const IDLE_TICK: Duration = Duration::from_millis(50);
 const RESTART_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
 const RESTART_CIRCUIT_FAILURES: usize = 3;
-/// How much wall time the monotonic clock may fail to account for before the machine is
-/// judged to have been suspended.
-///
-/// `CLOCK_MONOTONIC` ([`Instant`]) is frozen across a suspend while `CLOCK_REALTIME`
-/// (`SystemTime`) is not, so a resume leaves wall time ahead by the length of the sleep.
-/// Two seconds is far above the scheduling jitter that separates the two clocks in
-/// ordinary operation and far below the sleeps that matter; a shorter sleep that goes
-/// unnoticed is harmless, because the frozen monotonic clock leaves the heartbeat's
-/// silence reading unchanged too.
-const SUSPEND_THRESHOLD: Duration = Duration::from_secs(2);
 /// Wall-clock window the restart losses are counted in.
 const RESTART_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 /// How long an open circuit waits before it closes itself and the agent is retried.
@@ -561,11 +551,9 @@ pub struct Session {
     ctl: ctl::Server,
     timers: Timers,
     context: routing::AgentContext,
-    /// The loop's clock: monotonic milliseconds for the FSM and the deadlines, wall
-    /// milliseconds beside them to recognise a suspend.
+    /// Monotonic milliseconds for FSM deadlines, wall time for the restart circuit.
     clock: SystemClock,
-    /// The suspend detector: samples both clocks once per turn.
-    suspend: SuspendDetector,
+    suspend: ResumeWatch,
     ping_nonce: u64,
     node_id: NodeId,
     local_hello: protocol::wire::Hello,
@@ -845,12 +833,6 @@ impl Session {
         let (pairing_events_tx, pairing_events) = mpsc::channel(16);
         let (pending_resolution_tx, pending_resolution_rx) = mpsc::channel(2);
         let gui_events = gui_server.publisher();
-        let clock = SystemClock::new();
-        let suspend = SuspendDetector::new(
-            clock.monotonic_ms(),
-            clock.wall_ms(),
-            SUSPEND_THRESHOLD.as_millis() as u64,
-        );
         let mut session = Session {
             router,
             manager,
@@ -862,8 +844,8 @@ impl Session {
             timers: Timers::default(),
             refusal: None,
             context: routing::AgentContext::default(),
-            clock,
-            suspend,
+            clock: SystemClock::new(),
+            suspend: ResumeWatch::default(),
             ping_nonce: 0,
             node_id,
             backend,
@@ -1286,31 +1268,26 @@ impl Session {
         self.clock.monotonic_ms()
     }
 
-    /// The wall-clock millisecond reading: what `now_ms` cannot account for across a
-    /// suspend is the sleep.
+    /// Losses separated by a long sleep do not count as a crash loop.
     fn wall_ms(&self) -> u64 {
         self.clock.wall_ms()
     }
 
-    /// Recognises a suspend, once per turn and before the step is acted on.
-    ///
-    /// A laptop that slept shows up as wall time having jumped far ahead of the monotonic
-    /// clock. Everything core times on the monotonic clock was frozen with it, so the
-    /// agent heartbeat is re-armed here: the freeze is not the agent's silence, and the
-    /// loss it would otherwise produce is not a failure of the agent. Rule 6 is about
-    /// *core* going quiet, not the machine going to sleep, and the sleep also cancels no
-    /// lease on its own — `docs/05-protocol.md`: «Просыпание после suspend всегда отменяет
-    /// lease», which the agent's own release and the FSM's deadlines carry out.
-    fn observe_clock(&mut self) {
-        let Some(slept_ms) = self.suspend.observe(self.now_ms(), self.wall_ms()) else {
+    /// The agent also releases autonomously. Do not wait for its report before
+    /// retiring an old lease: a buffered renewal may already be readable here.
+    async fn observe_clock(&mut self) {
+        let Some(slept_ms) = self.suspend.observe() else {
             return;
         };
-        tracing::warn!(
+        tracing::info!(
             slept_ms,
-            "the machine was suspended (or this process was not running); re-arming the agent heartbeat"
+            "system resumed; retiring input and checking the local network"
         );
         self.agent.on_resume();
         self.agent_restart_circuit.on_suspend();
+        self.feed(fr::Input::Local(fr::LocalInput::SuspendOrLock))
+            .await;
+        self.feed(fr::Input::Local(fr::LocalInput::Resume)).await;
     }
 
     /// Keep peer silence separate from time core could not service its own loop.
@@ -1354,6 +1331,7 @@ impl Session {
         let mut planned_wake_ms = self.next_deadline(now).max(now);
         let mut next_input_snapshot = now;
         loop {
+            self.observe_clock().await;
             self.observe_loop_wake(&mut planned_wake_ms);
             self.service_clock().await;
             self.service_updates().await;
@@ -1407,7 +1385,7 @@ impl Session {
             };
             // Before the step is acted on: a resume re-arms the agent heartbeat, so the
             // liveness decision below cannot blame the agent for the machine's sleep.
-            self.observe_clock();
+            self.observe_clock().await;
             self.observe_loop_wake(&mut planned_wake_ms);
             let step_started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
             let link_backlog = self.link_events.len();
@@ -1695,6 +1673,20 @@ impl Session {
             }
         }
         let now = self.now_ms();
+        let interrupted = matches!(input, fr::Input::Local(fr::LocalInput::SuspendOrLock));
+        if interrupted {
+            self.disarm_observation();
+            self.pending_edge_guard = None;
+            self.activity.reset(now);
+            self.local_pointer = None;
+            self.keyboard.reset();
+            self.pointer.interrupt();
+            self.discard_clipboard_input();
+            self.reviews.clear();
+            self.files.interrupt();
+            self.interrupt_pairing();
+            self.discovery.rescan();
+        }
         let previous_source = self.remote_input_lease();
         let preparing_peer =
             self.router.lease().source().and_then(|lease| {
@@ -1757,7 +1749,7 @@ impl Session {
                 self.discard_clipboard_input();
             }
         }
-        if let Some(peer) = preparing_peer {
+        if let Some(peer) = preparing_peer.filter(|_| !interrupted) {
             if self.router.focus() == fr::FocusState::Remote {
                 self.transition_retry.success(&peer);
                 self.pending_edge_guard = None;
@@ -4089,7 +4081,13 @@ impl Session {
                 }
                 self.feed(fr::Input::Agent(event)).await;
             }
-            AgentSignal::Local(local) => self.feed(fr::Input::Local(local)).await,
+            AgentSignal::Local(local) => {
+                let resumed = matches!(local, fr::LocalInput::Resume);
+                self.feed(fr::Input::Local(local)).await;
+                if resumed && !self.query_agent_displays().await {
+                    return Ok(());
+                }
+            }
             AgentSignal::Captured(batch) => {
                 let mut diagnostic = CaptureMotionDiagnostics {
                     batch_seq: frame.seq,
@@ -6565,11 +6563,7 @@ mod timer_tests {
         // `on_suspend`; `Session::on_agent_lost` then declines to count the loss. Three
         // such losses must not read as a crash loop.
         let mut clock = ManualClock::new();
-        let mut detector = SuspendDetector::new(
-            clock.monotonic_ms(),
-            clock.wall_ms(),
-            SUSPEND_THRESHOLD.as_millis() as u64,
-        );
+        let mut detector = SuspendDetector::new(clock.monotonic_ms(), clock.wall_ms(), 2_000);
         let mut watch = RestartWatch::new();
         for _ in 0..RESTART_CIRCUIT_FAILURES {
             clock.suspend(130_000);

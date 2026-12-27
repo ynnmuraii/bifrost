@@ -551,6 +551,9 @@ impl<I: Identifiers> FocusRouter<I> {
             LocalInput::Claim { reason } => self.begin_claim(now_ms, reason, out),
             LocalInput::Abandon => self.on_abandon(now_ms, out),
             LocalInput::SuspendOrLock => {
+                // The old physical snapshot is no longer evidence that all
+                // keys were lifted. Only a fresh observer can authorize capture.
+                self.pressed_known = false;
                 self.on_session_end(now_ms, LeaveReason::SuspendOrLock, out)
             }
             LocalInput::Resume => {}

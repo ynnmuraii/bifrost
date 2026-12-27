@@ -298,6 +298,10 @@ impl Coordinator {
                 return false;
             }
             context.locked = locked;
+            if locked {
+                // A GUI heartbeat from before standby cannot keep PTT held.
+                context.gui_seen.clear();
+            }
             true
         });
     }

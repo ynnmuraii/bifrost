@@ -1326,12 +1326,7 @@ impl Session {
             }
             Msg::ClosePairingWindow(_) => {
                 if let Some(window) = self.pairing.close() {
-                    self.publish(Msg::PairingWindow(ipc::PairingWindow {
-                        open: false,
-                        address: String::new(),
-                        seconds_remaining: 0,
-                        attempt_id: window.attempt_id.to_vec(),
-                    }));
+                    self.pairing_window_closed(window);
                 }
                 answer(&out, request_id, Msg::OpResult(ok())).await;
             }
@@ -1659,14 +1654,16 @@ impl Session {
     pub(crate) fn expire_pairing_window(&mut self) {
         self.pairing.expire_ceremonies(self.now_ms());
         if let Some(window) = self.pairing.expire(self.now_ms()) {
-            tracing::info!(address = window.address.as_str(), "pairing window closed");
-            self.publish(Msg::PairingWindow(ipc::PairingWindow {
-                open: false,
-                address: String::new(),
-                seconds_remaining: 0,
-                attempt_id: window.attempt_id.to_vec(),
-            }));
+            self.pairing_window_closed(window);
         }
+    }
+
+    pub(super) fn pairing_window_closed(&self, window: pairing::Window) {
+        tracing::info!(address = window.address.as_str(), "pairing window closed");
+        self.publish(Msg::PairingWindow(ipc::PairingWindow {
+            attempt_id: window.attempt_id.to_vec(),
+            ..Default::default()
+        }));
     }
 
     /// `PairWith`: dial the address the user typed and run the dialer's half.

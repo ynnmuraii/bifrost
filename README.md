@@ -373,6 +373,8 @@ The last adopted owner and the highest observed claim number are saved separatel
 
 If the connection drops during a crossing, control returns here. Paired computers reconnect automatically when the same network is reachable again. Move the pointer in from the edge and cross again. A pointer left at the edge won’t take control on its own.
 
+After waking from sleep, Bifrost releases the previous session’s keys and buttons and checks the displays again. Move across the edge to start a new session. Repeat any pending pairing, file transfer or link request; existing pairings and saved files are unchanged.
+
 The input lease defaults to `timing.lease_ttl_ms = 1000` (allowed range 300–1000 ms). Challenges run every `min(TTL/5, 100 ms)`, or 100 ms by default. This fixed budget accommodates a 500 ms TCP stall when renewals resume in time; it cannot guarantee survival through unlimited loss. There is no grace period or adaptive extension: core and agent deadlines stay anchored to challenge issuance plus TTL. The control-return bound is TTL + 100 ms scheduling allowance (1100 ms by default); repeat guard (150 ms) and agent core-silence timeout (300 ms) are unchanged.
 
 **Keys → Shortcuts by computer** lets you choose a trusted destination and change the physical shortcuts for copy (Ctrl+C or Ctrl+Shift+C), paste (Ctrl+V or Ctrl+Shift+V) and redo (Ctrl+Y or Ctrl+Shift+Z) in either direction. Everything is unchanged by default. Choose only the shortcuts the destination apps expect. A rule applies on the next crossing to that computer. It does not remap local input or other computers, and a conflicting Bifrost hotkey always wins. Releasing Ctrl early or pressing another key ends the mapped chord before that new event.

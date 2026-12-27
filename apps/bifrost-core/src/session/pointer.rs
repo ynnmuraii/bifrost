@@ -91,6 +91,11 @@ impl Pointer {
         self.trial.as_ref().map(|p| p.until)
     }
 
+    pub(super) fn interrupt(&mut self) {
+        self.trial = None;
+        self.invalidate();
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.active = None;
     }
@@ -237,8 +242,7 @@ impl Session {
                 || !self.router.is_owner()
                 || self.link_generations.get(&p.node) != Some(&p.generation)
         }) {
-            self.pointer.trial = None;
-            self.pointer.invalidate();
+            self.pointer.interrupt();
         }
     }
 
@@ -435,7 +439,7 @@ mod tests {
             .into(),
         );
         s.link_generations.insert(node, [4; 16]);
-        for (until, generation) in [(0, [4; 16]), (u64::MAX, [8; 16])] {
+        for (until, generation) in [(0, [4; 16]), (u64::MAX, [8; 16]), (u64::MAX, [4; 16])] {
             s.pointer.trial = Some(Preview {
                 node,
                 profile: fast,
@@ -448,6 +452,12 @@ mod tests {
             s.prepare_pointer(node, [6; 16]);
             let delta = Point::new(-8., 4.);
             assert_eq!(s.pointer.motion(delta, 1.), Point::new(-16., 8.));
+            if generation == [4; 16] && until > 0 {
+                s.feed(focus_router::Input::Local(
+                    focus_router::LocalInput::SuspendOrLock,
+                ))
+                .await;
+            }
             s.service_pointer();
             s.prepare_pointer(node, [6; 16]);
             assert_eq!(s.pointer.motion(delta, 1.), Point::new(-4., 2.));

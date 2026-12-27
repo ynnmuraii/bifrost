@@ -151,6 +151,23 @@ fn files_require_consent_at_both_ends_and_a_fresh_local_decision() {
 }
 
 #[test]
+fn sleep_cancels_an_incoming_offer_without_changing_permissions_or_saving_the_file() {
+    let _guard = common::serial();
+    let h = Harness::start_fault_controls(false, false);
+    let (mut a, mut b) = windows(&h);
+    let path = h.a.root.join("before-sleep.txt");
+    fs::write(&path, b"unconfirmed").unwrap();
+    assert!(send(&mut a, &h.b, &path).ok);
+    let offer = wait(&mut b, Phase::Incoming);
+    fs::write(h.b.dry_control_dir().join("resume"), b"").unwrap();
+    wait(&mut b, Phase::Cancelled);
+    wait(&mut a, Phase::Cancelled);
+    assert!(!decide(&mut b, &offer, Choice::Accept));
+    assert!(a.status().files_enabled && b.status().files_enabled);
+    assert!(!h.b.root.join("state/received").join(offer.name).exists());
+}
+
+#[test]
 fn files_empty_and_multichunk_are_saved_both_ways_even_after_closing_the_window() {
     let _guard = common::serial();
     let h = Harness::start(false, false);

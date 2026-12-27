@@ -499,6 +499,18 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
     result
 }
 
+// Select the next operation first: a machine can suspend inside `select!`.
+// Retire native input before dispatching even a ready IPC frame or a repeat.
+enum Wake {
+    Frame(Result<AgentFrame, ::ipc::IpcError>),
+    File(Option<String>),
+    Keyboard(Option<crate::keyboard::Result>),
+    Clipboard(ClipboardFinished),
+    Guard,
+    PollClipboard,
+    Input(Option<Event>),
+}
+
 /// The normal loop in one place so every exit path releases through the same code.
 #[allow(clippy::too_many_arguments)]
 async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
@@ -563,13 +575,14 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
     let mut last_guard = None;
     let poll_ms = backend::POLL_TICK.as_millis() as u64;
     let mut planned_wake_ms = now_ms(started).saturating_add(poll_ms);
+    let mut sleep = ::ipc::clock::ResumeWatch::default();
 
     loop {
         // Timer service and batch flushing in the preceding turn can stall too.
         let now = now_ms(started);
         rearm_after_loop_stall(watchdog, planned_wake_ms, now);
         planned_wake_ms = now.saturating_add(poll_ms);
-        tokio::select! {
+        let wake = tokio::select! {
             // The IPC arm first: a `Ping` that is already in the link's buffer is
             // answered before this turn services any deadline, and a turn that woke on
             // a frame services the time-services with the clock that frame just reset.
@@ -578,7 +591,51 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
             // services below run once per turn whatever arm won, so the bias cannot
             // starve the deadline (rule 4) either.
             biased;
-            received = link.recv() => {
+            frame = link.recv() => Wake::Frame(frame),
+            path = async { file_job.as_mut().expect("guarded file operation").1.as_mut().await },
+                if file_job.is_some() => Wake::File(path),
+            result = held_lease.keyboard.finished(), if held_lease.keyboard.running() => Wake::Keyboard(result),
+            result = clipboard.finished(), if clipboard.active.is_some() => Wake::Clipboard(result),
+            _ = guard_tick.tick() => Wake::Guard,
+            _ = clipboard_tick.tick() => Wake::PollClipboard,
+            event = backend.next_event() => Wake::Input(event),
+        };
+        if sleep.observe().is_some() || matches!(wake, Wake::Input(Some(Event::Resumed))) {
+            if let Wake::Input(Some(Event::Input(input))) = &wake {
+                // Preserve a physical key-up even when discarding the captured batch.
+                held_lease.physical.apply(input);
+            }
+            handle_backend_event(
+                link,
+                backend,
+                &mut repeat,
+                &mut deadline,
+                &mut self_timeout,
+                Event::Resumed,
+                &mut held_lease,
+                &mut batch,
+                &mut at_edge,
+                &mut activation,
+            )
+            .await?;
+            watchdog.on_frame(now_ms(started));
+            if matches!(
+                wake,
+                Wake::Keyboard(_)
+                    | Wake::Input(Some(
+                        Event::Input(_)
+                            | Event::AtEdge { .. }
+                            | Event::EdgePressure { .. }
+                            | Event::HotkeyPressed { .. }
+                            | Event::LocalTakeover { .. }
+                            | Event::Resumed
+                    ))
+            ) {
+                continue;
+            }
+        }
+        match wake {
+            Wake::Frame(received) => {
                 let frame = match received {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -598,50 +655,88 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                 };
                 if let Msg::DisplayMark(ref mark) = message {
                     marks.submit(mark, backend, &displays, link.sender());
-                } else if let Msg::FileClipboard(command)=message {
-                    let id=command.id;
-                    let work=(id!=0 && !clipboard.native_active && clipboard.active.is_none() && clipboard.inbound.is_none() && clipboard.pending.is_none())
-                        .then(||backend.file_clipboard(command.write_path)).flatten();
-                    if let Some(work)=work {
-                        clipboard.native_active=true;
-                        file_job=Some((id,work));
+                } else if let Msg::FileClipboard(command) = message {
+                    let id = command.id;
+                    let work = (id != 0
+                        && !clipboard.native_active
+                        && clipboard.active.is_none()
+                        && clipboard.inbound.is_none()
+                        && clipboard.pending.is_none())
+                    .then(|| backend.file_clipboard(command.write_path))
+                    .flatten();
+                    if let Some(work) = work {
+                        clipboard.native_active = true;
+                        file_job = Some((id, work));
                     } else {
-                        link.send(Msg::FileClipboardResult(ipc::FileClipboardResult{id,path:None})).await?;
+                        link.send(Msg::FileClipboardResult(ipc::FileClipboardResult {
+                            id,
+                            path: None,
+                        }))
+                        .await?;
                     }
                 } else if let Msg::KeyboardCommand(command) = message {
-                    let receiving=held_lease.receiver && deadline.as_ref().is_some_and(|(due,_)| *due>Instant::now());
+                    let receiving = held_lease.receiver
+                        && deadline
+                            .as_ref()
+                            .is_some_and(|(due, _)| *due > Instant::now());
                     if held_lease.matches(&command.lease_id)
-                        && (receiving || held_lease.source_kind==Some(input_model::CaptureKind::Remote)) {
-                        if let Some(driver)=crate::keyboard::Driver::select(backend,ready) {
-                            held_lease.keyboard.start(driver,command,receiving);
+                        && (receiving
+                            || held_lease.source_kind == Some(input_model::CaptureKind::Remote))
+                    {
+                        if let Some(driver) = crate::keyboard::Driver::select(backend, ready) {
+                            held_lease.keyboard.start(driver, command, receiving);
                         }
                     }
                 } else if let Some(stop) = handle_message(
-                    link, backend, ready, &message, &mut deadline, &mut self_timeout,
-                    &mut held_lease, &mut batch, &mut displays, &mut repeat,
-                    &mut clipboard, dev_capture_injected, &mut injection_metrics, now,
-                ).await? {
+                    link,
+                    backend,
+                    ready,
+                    &message,
+                    &mut deadline,
+                    &mut self_timeout,
+                    &mut held_lease,
+                    &mut batch,
+                    &mut displays,
+                    &mut repeat,
+                    &mut clipboard,
+                    dev_capture_injected,
+                    &mut injection_metrics,
+                    now,
+                )
+                .await?
+                {
                     return Ok(stop);
                 }
             }
-            path=async{file_job.as_mut().expect("guarded file operation").1.as_mut().await}, if file_job.is_some()=>{
-                let (id,_)=file_job.take().expect("completed file operation");
-                clipboard.native_active=false;
-                link.send(Msg::FileClipboardResult(ipc::FileClipboardResult{id,path})).await?;
-                start_clipboard_work(backend,&mut clipboard);
+            Wake::File(path) => {
+                let (id, _) = file_job.take().expect("completed file operation");
+                clipboard.native_active = false;
+                link.send(Msg::FileClipboardResult(ipc::FileClipboardResult {
+                    id,
+                    path,
+                }))
+                .await?;
+                start_clipboard_work(backend, &mut clipboard);
             }
-            completed = held_lease.keyboard.finished(), if held_lease.keyboard.running() => {
-                if let Some(result)=completed {
-                    if let Some(display)=result.different_on {
-                        marks.language(backend, &displays,&display,result.reading.language=="ru",link.sender());
+            Wake::Keyboard(completed) => {
+                if let Some(result) = completed {
+                    if let Some(display) = result.different_on {
+                        marks.language(
+                            backend,
+                            &displays,
+                            &display,
+                            result.reading.language == "ru",
+                            link.sender(),
+                        );
                     }
-                    link.sender().try_cosmetic(Msg::KeyboardReading(result.reading));
+                    link.sender()
+                        .try_cosmetic(Msg::KeyboardReading(result.reading));
                 }
             }
-            finished = clipboard.finished(), if clipboard.active.is_some() => {
+            Wake::Clipboard(finished) => {
                 complete_clipboard_work(link, backend, &mut clipboard, finished).await?;
             }
-            _ = guard_tick.tick() => {
+            Wake::Guard => {
                 let signals = guard_detector.observe();
                 if last_guard.as_ref() != Some(&signals) {
                     link.send(Msg::GameGuardSignals(signals.clone())).await?;
@@ -651,7 +746,7 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
             // ADR-008, agent side: a local copy is *polled*, never waited for, so the
             // deadline and the core-silence watchdog keep running on their own tick
             // while this branch asks the platform whether the user copied something.
-            _ = clipboard_tick.tick() => {
+            Wake::PollClipboard => {
                 if !clipboard.native_active {
                     let change = match backend.poll_dry_clipboard() {
                         Some(change) => Ok(change.map_err(anyhow::Error::msg)?),
@@ -663,12 +758,16 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                         .map_err(anyhow::Error::msg)?;
                 }
             }
-            event = backend.next_event() => {
+            Wake::Input(event) => {
                 let now = now_ms(started);
                 // KVM-036: one repeat per interval, injected like any other key event, so it
                 // travels the same ledger and the same cleanup as the original press.
-                if let Some(engine) = repeat.as_mut().filter(|_| held_lease.receiver
-                    && deadline.as_ref().is_some_and(|(due, id)| Instant::now() < *due && held_lease.matches(id))) {
+                if let Some(engine) = repeat.as_mut().filter(|_| {
+                    held_lease.receiver
+                        && deadline.as_ref().is_some_and(|(due, id)| {
+                            Instant::now() < *due && held_lease.matches(id)
+                        })
+                }) {
                     if let Some(key) = engine.due(now) {
                         let events = [input_model::InputEvent::Key {
                             key,
@@ -681,17 +780,34 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                             "software repeat"
                         );
                         finish_repeat(
-                            link, backend, &mut repeat, &mut deadline, &mut self_timeout,
-                            &mut held_lease, injected,
-                        ).await?;
+                            link,
+                            backend,
+                            &mut repeat,
+                            &mut deadline,
+                            &mut self_timeout,
+                            &mut held_lease,
+                            injected,
+                        )
+                        .await?;
                     }
                 }
-                let event=if held_lease.source_kind==Some(input_model::CaptureKind::Remote) {
-                    drain_ready_motion(event,&mut batch,||backend.try_source_event())
-                } else {event};
+                let event = if held_lease.source_kind == Some(input_model::CaptureKind::Remote) {
+                    drain_ready_motion(event, &mut batch, || backend.try_source_event())
+                } else {
+                    event
+                };
                 if let Some(event) = event {
-                    if !batch.is_empty() && matches!(event,Event::HotkeyPressed{..}) {
-                        flush_captured(link,&mut batch,&mut at_edge,&mut activation,&mut last_capture_batch_log,now,backend.hook_edges()).await?;
+                    if !batch.is_empty() && matches!(event, Event::HotkeyPressed { .. }) {
+                        flush_captured(
+                            link,
+                            &mut batch,
+                            &mut at_edge,
+                            &mut activation,
+                            &mut last_capture_batch_log,
+                            now,
+                            backend.hook_edges(),
+                        )
+                        .await?;
                     }
                     handle_backend_event(
                         link,
@@ -2239,6 +2355,35 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
                 action: action.ipc() as i32,
             }))
             .await?;
+        }
+        Event::Resumed => {
+            // The terminal watermark also fences a Prepare issued before sleep
+            // when no lease had reached this process yet. Never replay that input.
+            batch.clear();
+            *at_edge = false;
+            *pending_activation = None;
+            let lease_id = forget_lease_state(repeat, deadline, self_timeout, held_lease);
+            let released = release_native(backend, false).await?;
+            tracing::info!(
+                keys = released.keys,
+                buttons = released.buttons,
+                "input released after system sleep"
+            );
+            let event = |kind: ipc::SessionEventKind| {
+                Msg::SessionEvent(ipc::SessionEvent { kind: kind as i32 })
+            };
+            link.send(event(ipc::SessionEventKind::SessionEventSuspend))
+                .await?;
+            if let Some(lease_id) = lease_id {
+                link.send(Msg::Released(Released {
+                    lease_id,
+                    keys_released: released.keys,
+                    buttons_released: released.buttons,
+                }))
+                .await?;
+            }
+            link.send(event(ipc::SessionEventKind::SessionEventResume))
+                .await?;
         }
         Event::Emergency => {
             // Never flush pre-emergency input after returning control locally.
@@ -6079,6 +6224,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waking_discards_temporary_capture_and_refuses_a_pre_sleep_prepare_even_with_another_id(
+    ) {
+        let mut h = Harness::new().await;
+        safety_capture(&mut h, 5, ipc::CaptureKind::Temporary).await;
+        assert!(matches!(h.recv().await, Msg::CaptureReady(_)));
+        h.event(Event::AtEdge {
+            barrier_id: Some(1),
+            activation: ipc::PortalActivation::default(),
+        })
+        .await;
+        h.event(Event::Input(input_model::InputEvent::PointerAbsolute(
+            input_model::Position::new(4., 8.),
+        )))
+        .await;
+        assert!(h.at_edge && !h.batch.is_empty() && h.self_timeout.is_some());
+        let stale = ::ipc::clock::host_monotonic_us().unwrap();
+        h.event(Event::Resumed).await;
+        assert!(!h.backend.dry_capture_armed());
+        assert!(h.batch.is_empty() && !h.at_edge && h.activation.is_none());
+        assert!(h.self_timeout.is_none());
+        assert!(
+            matches!(h.recv().await, Msg::SessionEvent(e) if e.kind() == ipc::SessionEventKind::SessionEventSuspend)
+        );
+        assert!(matches!(h.recv().await, Msg::Released(r) if r.lease_id == lease(5)));
+        assert!(
+            matches!(h.recv().await, Msg::SessionEvent(e) if e.kind() == ipc::SessionEventKind::SessionEventResume)
+        );
+        h.send(Msg::PrepareInject(ipc::PrepareInject {
+            lease_id: lease(6),
+            issued_at_us: stale,
+        }))
+        .await;
+        assert!(matches!(h.recv().await, Msg::Error(e) if e.code == "CAPTURE_FAILED"));
+        assert!(h.held.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_wake_release_never_reports_a_safe_resume() {
+        let mut h = Harness::new().await;
+        h.receiver(4).await;
+        h.send(safety_key(4, 1, 4, true)).await;
+        assert!(matches!(h.recv().await, Msg::InjectResult(r) if r.applied_count == 1));
+        h.backend.fail_next_dry_release();
+        assert!(h.try_event(Event::Resumed).await.is_err());
+        assert!(h.held.is_none());
+        assert_eq!(h.backend.dry_input_state().unwrap().0.keys.len(), 1);
+        h.quiet().await;
+    }
+
+    #[tokio::test]
     async fn physical_capture_snapshot_precedes_input_and_blocks_suppression() {
         let mut h = Harness::new().await;
         h.event(Event::Input(input_model::InputEvent::Key {
@@ -6107,7 +6302,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_terminal_release_fences_queued_input_prepare_and_old_controls() {
-        for terminal in 0..4 {
+        for terminal in 0..5 {
             let mut h = Harness::new().await;
             h.receiver(1).await;
             let stale_prepare = Msg::PrepareInject(ipc::PrepareInject {
@@ -6131,6 +6326,19 @@ mod tests {
                     })
                     .await;
                     h.recv().await;
+                }
+                4 => {
+                    h.event(Event::Resumed).await;
+                    assert!(
+                        matches!(h.recv().await, Msg::SessionEvent(e) if e.kind() == ipc::SessionEventKind::SessionEventSuspend)
+                    );
+                    assert!(
+                        matches!(h.recv().await, Msg::Released(r) if r.lease_id == lease(1) && r.keys_released == 1)
+                    );
+                    assert!(
+                        matches!(h.recv().await, Msg::SessionEvent(e) if e.kind() == ipc::SessionEventKind::SessionEventResume)
+                    );
+                    assert_eq!(h.repeat.as_mut().unwrap().due(10_000), None);
                 }
                 _ => {
                     if terminal == 2 {

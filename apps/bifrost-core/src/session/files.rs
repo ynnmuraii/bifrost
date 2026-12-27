@@ -190,10 +190,13 @@ impl Files {
             self.cancel(Phase::Failed, "FILE_NETWORK", None);
         }
     }
-    pub fn disable(&mut self) {
-        self.enabled = false;
+    pub fn interrupt(&mut self) {
         self.end_clipboard(None);
         self.cancel(Phase::Cancelled, "", Some(FileStop::Cancelled));
+    }
+    pub fn disable(&mut self) {
+        self.enabled = false;
+        self.interrupt();
         self.last = None;
     }
     fn finish(&mut self, phase: Phase, error: &str, stop: Option<FileStop>) {

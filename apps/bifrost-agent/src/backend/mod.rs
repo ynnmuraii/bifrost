@@ -89,6 +89,8 @@ pub enum Event {
     /// The emergency combination was recognised; the agent already restored local
     /// control (rule 3).
     Emergency,
+    /// A native clock discontinuity, or its isolated dry-backend equivalent.
+    Resumed,
     HotkeyPressed {
         action: config::HotkeyAction,
         issued_at: Instant,
@@ -849,6 +851,13 @@ impl Backend {
                         dry.write_capture_mode(CaptureKind::Observe);
                         return Some(Event::Emergency);
                     }
+                }
+                if dry
+                    .control_dir
+                    .as_ref()
+                    .is_some_and(|dir| std::fs::remove_file(dir.join("resume")).is_ok())
+                {
+                    return Some(Event::Resumed);
                 }
                 if dry.armed {
                     if let Some(event) = dry.poll_control().await {
