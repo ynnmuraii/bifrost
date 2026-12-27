@@ -984,6 +984,55 @@ fn peer_versions_are_sanitized_without_refusing_handshake_metadata() {
 }
 
 #[test]
+fn only_finite_bound_marks_and_complete_lease_locators_reach_the_receiver() {
+    use transport::convert::{inbound_from_envelope, Inbound};
+    use wire::screen_cue::Body;
+    let envelope = |body| wire::Envelope {
+        payload: Some(wire::envelope::Payload::ScreenCue(wire::ScreenCue {
+            id: 7,
+            body: Some(body),
+        })),
+        connection_id: vec![8; 16],
+        ..Default::default()
+    };
+    let guide = wire::GuideMark {
+        link_id: "desk".into(),
+        revision: 4,
+        author: vec![2; 32],
+        fraction: 0.5,
+    };
+    for body in [
+        Body::Guide(guide.clone()),
+        Body::LocateLeaseId(vec![5; 16]),
+        Body::Submitted(false),
+    ] {
+        let mut frame = envelope(body);
+        assert!(
+            matches!(inbound_from_envelope(&frame),Ok(Inbound::ScreenCue{connection_id,..}) if connection_id==[8;16])
+        );
+        frame.lease_id = vec![7; 16];
+        assert!(inbound_from_envelope(&frame).is_err());
+    }
+    for fraction in [-0.01, 1.1, f64::INFINITY, f64::NAN] {
+        assert!(
+            inbound_from_envelope(&envelope(Body::Guide(wire::GuideMark {
+                fraction,
+                ..guide.clone()
+            })))
+            .is_err()
+        );
+    }
+    assert!(inbound_from_envelope(&envelope(Body::LocateLeaseId(vec![1]))).is_err());
+    assert!(
+        inbound_from_envelope(&envelope(Body::Guide(wire::GuideMark {
+            link_id: "x".repeat(129),
+            ..guide
+        })))
+        .is_err()
+    );
+}
+
+#[test]
 fn workspace_info_is_bounded_and_never_lease_scoped() {
     use transport::convert::{inbound_from_envelope, Inbound};
     use wire::envelope::Payload;

@@ -311,6 +311,7 @@ impl Session {
             features: vec![
                 ipc::GuiFeature::Rename as i32,
                 ipc::GuiFeature::Alignment as i32,
+                ipc::GuiFeature::ScreenCue as i32,
             ],
             role: if self.router.is_owner() {
                 "owner".to_owned()
@@ -1028,6 +1029,8 @@ impl Session {
                 let result = self.export_diagnostics(&export.target_path).await;
                 answer(&out, request_id, Msg::OpResult(result)).await;
             }
+            Msg::ShowGuides(request) => self.show_guides(request_id, out, request).await,
+            Msg::FindCursor(_) => self.find_cursor(Some((request_id, out))).await,
             Msg::TryTransition(request) => {
                 let response = self.start_trial(request_id, connection_id, &out, request);
                 answer(&out, request_id, response).await;

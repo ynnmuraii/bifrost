@@ -1001,6 +1001,63 @@ fn application_version_comparison_is_semantic_not_lexical() {
 }
 
 #[test]
+fn a_screen_mark_is_optional_and_a_negative_receipt_survives_framing() {
+    use prost::Message;
+    let message = wire::Envelope {
+        payload: Some(wire::envelope::Payload::ScreenCue(wire::ScreenCue {
+            id: 1,
+            body: Some(wire::screen_cue::Body::Submitted(false)),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(&message.encode_to_vec()[..2], &[0xea, 3]);
+    assert_eq!(wire::Capability::ScreenCue as i32, 28);
+    round_trip(Channel::InputControl, message);
+    for msg in [
+        ipc::agent_frame::Msg::DisplayMark(ipc::DisplayMark {
+            id: 3,
+            display_id: "panel".into(),
+            edge: ipc::PortalEdge::Right as i32,
+            fraction: 0.2,
+            locate: false,
+        }),
+        ipc::agent_frame::Msg::MarkResult(ipc::MarkResult {
+            id: 3,
+            submitted: false,
+        }),
+    ] {
+        round_trip(
+            Channel::Ipc,
+            ipc::AgentFrame {
+                msg: Some(msg),
+                ..Default::default()
+            },
+        );
+    }
+    for msg in [
+        ipc::gui_frame::Msg::ShowGuides(ipc::ShowGuides {
+            link_id: "desk".into(),
+            from_fraction: 0.1,
+            to_fraction: 0.4,
+            ..Default::default()
+        }),
+        ipc::gui_frame::Msg::FindCursor(ipc::FindCursor {}),
+        ipc::gui_frame::Msg::GuideResult(ipc::GuideResult {
+            local_submitted: false,
+            peer_submitted: true,
+        }),
+    ] {
+        round_trip(
+            Channel::Ipc,
+            ipc::GuiFrame {
+                msg: Some(msg),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
 fn local_trial_features_are_absent_on_old_cores_and_progress_is_correlated() {
     use ipc::gui_frame::Msg;
     use prost::Message;

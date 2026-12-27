@@ -58,6 +58,7 @@ message Envelope {
     Unpaired unpaired = 46; // authenticated sender revokes only its own pairing
     AudioControl audio_control = 59; // bounded auxiliary metadata; never samples
     WorkspaceInfo workspace_info = 60; // own presentation only; bilateral WORKSPACE_INFO
+    ScreenCue screen_cue = 61; // optional bilateral SCREEN_CUE; no text, targets or paths
   }
 }
 
@@ -96,6 +97,7 @@ enum Capability {
   CAPABILITY_AUDIO_REKEY_V1 = 25;
   CAPABILITY_MEDIA_ARTWORK_V1 = 26;
   CAPABILITY_WORKSPACE_INFO = 27;
+  CAPABILITY_SCREEN_CUE = 28;
 }
 
 enum SessionKind {
@@ -182,6 +184,18 @@ message Hello {
 // Replaces only the sender's advertised capability set, not its identity or Hello.
 // The same 64-entry wire bound applies, counting unknown values and duplicates.
 message CapabilitiesChanged { repeated Capability capabilities = 1; }
+
+// Render a fixed, short-lived, noninteractive mark only for the current owner.
+// Both sides resolve the display and edge from the same existing link.
+message GuideMark { string link_id = 1; uint64 revision = 2; bytes author = 3; double fraction = 4; }
+message ScreenCue {
+  uint64 id = 1; // non-zero, scoped to this input connection
+  oneof body {
+    GuideMark guide = 2;
+    bytes locate_lease_id = 3; // current active receiving lease, exactly 16 bytes
+    bool submitted = 4; // receipt from the remote overlay backend
+  }
+}
 
 // No node or address field: only the authenticated sender can describe itself.
 message WorkspaceInfo {

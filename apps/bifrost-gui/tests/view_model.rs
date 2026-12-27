@@ -990,6 +990,51 @@ fn linked_doc(revision: u64) -> protocol::ipc::TopologyDoc {
 }
 
 #[test]
+fn marks_require_current_receipts_and_an_older_core_never_gets_a_new_command() {
+    use bifrost_gui::view_model::alignment::Edit;
+    use protocol::ipc::{GuiFeature, GuideResult};
+    let mut vm = view();
+    vm.on_connected("endpoint");
+    let mut status = status_with("LOCAL");
+    vm.apply(event(Msg::Status(status.clone())));
+    vm.apply(event(Msg::TopologyDoc(linked_doc(7))));
+    vm.local(&Action::Align(Edit::Open("link-0".into())));
+    vm.local(&Action::Align(Edit::ShowGuides));
+    assert!(vm.take_outgoing().is_empty());
+    status.features.push(GuiFeature::ScreenCue as i32);
+    vm.apply(event(Msg::Status(status)));
+    vm.local(&Action::Align(Edit::ShowGuides));
+    let before = vm.take_outgoing().pop().unwrap().0;
+    vm.local(&Action::Align(Edit::Mark(1, 0.28)));
+    vm.local(&Action::Align(Edit::ShowGuides));
+    assert!(
+        vm.take_outgoing().is_empty(),
+        "at most one marker request in flight"
+    );
+    vm.apply(answer(before, Msg::GuideResult(GuideResult::default())));
+    assert!(
+        vm.alignment.as_ref().unwrap().guide_message.is_none(),
+        "late receipt after a drag"
+    );
+    vm.local(&Action::Align(Edit::ShowGuides));
+    let (id, Msg::ShowGuides(request)) = vm.take_outgoing().pop().unwrap() else {
+        panic!("show guides")
+    };
+    assert_eq!(request.to_fraction, 0.28);
+    vm.apply(answer(
+        id,
+        Msg::GuideResult(GuideResult {
+            local_submitted: true,
+            peer_submitted: false,
+        }),
+    ));
+    assert_eq!(
+        vm.alignment.as_ref().unwrap().guide_message,
+        Some(ui_text::Key::GuidePeerUnavailable)
+    );
+}
+
+#[test]
 fn alignment_uses_real_panel_lengths_without_reapplying_dpi_or_editing_the_saved_map() {
     use bifrost_gui::view_model::alignment::{Edit, Phase};
     use protocol::ipc::{TransitionProgress, TrialStage};

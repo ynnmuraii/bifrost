@@ -173,6 +173,12 @@ fn display_details(
                 .wrap(),
         );
     }
+    if node.target
+        && vm.gui_has(protocol::ipc::GuiFeature::ScreenCue)
+        && widgets::small_button(ui, pal, text(lang, Key::FindCursor), !vm.silent).clicked()
+    {
+        actions.push(Action::FindCursor);
+    }
     for value in [&node.os, &node.app_version] {
         if !value.is_empty() {
             widgets::hint(ui, pal, value);

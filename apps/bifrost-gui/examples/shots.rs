@@ -1868,6 +1868,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         features: vec![
             ipc::GuiFeature::Rename as i32,
             ipc::GuiFeature::Alignment as i32,
+            ipc::GuiFeature::ScreenCue as i32,
         ],
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,

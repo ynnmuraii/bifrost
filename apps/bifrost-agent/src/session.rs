@@ -223,6 +223,11 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
                 "no capability advertised: this node stays local"
             );
         }
+        if mode != AgentMode::Recovery as i32 {
+            ready
+                .capabilities
+                .push(::ipc::agent::DISPLAY_MARK.to_owned());
+        }
         link.send(Msg::Ready(ready.to_ipc())).await?;
         if mode == AgentMode::Recovery as i32 {
             // Recovery has no hotkey/clipboard/guard traffic before the native release ACK.
@@ -521,6 +526,7 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
     let mut released_after_silence = false;
     // The node's own display set and its revision (`Hello.displays_revision`).
     let mut displays = crate::displays::DisplaysState::default();
+    let mut marks = crate::cues::Marks::default();
     let mut clipboard_tick = tokio::time::interval(CLIPBOARD_POLL);
     // A slow tick must not queue up: the clipboard is polled, not scheduled.
     clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -564,7 +570,9 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                     send_error(link, "EMPTY_FRAME", "AgentFrame with no message").await?;
                     continue;
                 };
-                if let Some(stop) = handle_message(
+                if let Msg::DisplayMark(mark) = message {
+                    marks.submit(mark, backend, &displays, link.sender());
+                } else if let Some(stop) = handle_message(
                     link, backend, ready, message, &mut deadline, &mut self_timeout,
                     &mut held_lease, &mut batch, &mut displays, &mut repeat,
                     &mut clipboard, dev_capture_injected, &mut injection_metrics, now,

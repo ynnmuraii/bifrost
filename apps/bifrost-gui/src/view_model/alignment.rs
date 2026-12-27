@@ -12,6 +12,7 @@ use super::{node_id_bytes, Outcome, Request, ViewModel};
 pub enum Edit {
     Open(String),
     Mark(usize, f64),
+    ShowGuides,
     Try,
     Adjust,
     Keep,
@@ -54,6 +55,9 @@ pub struct Alignment {
     pub desktop: bool,
     pub phase: Phase,
     pub message: Option<String>,
+    pub guide_message: Option<Key>,
+    pub guide_request: Option<u64>,
+    pub refresh_at: Option<Instant>,
     base: (u64, String),
 }
 
@@ -263,6 +267,9 @@ impl ViewModel {
             base: (self.editor.revision, self.editor.author.clone()),
             phase: Phase::Editing,
             message: None,
+            guide_message: None,
+            guide_request: None,
+            refresh_at: Some(Instant::now()),
         })
     }
 
@@ -285,7 +292,29 @@ impl ViewModel {
                 if let Some(side) = align.sides.get_mut(*index) {
                     side.mark = mark.clamp(side.limits.0, side.limits.1);
                     align.message = None;
+                    // One latest sample per drag interval, plus the final release.
+                    align
+                        .refresh_at
+                        .get_or_insert_with(|| Instant::now() + Duration::from_millis(180));
+                    align.guide_message = None;
                 }
+            }
+            (Edit::ShowGuides, Phase::Editing)
+                if align.guide_request.is_none() && self.gui_has(ipc::GuiFeature::ScreenCue) =>
+            {
+                let id = self.begin_request(Request::ShowGuides, Instant::now());
+                align.guide_request = Some(id);
+                align.refresh_at = None;
+                self.outgoing.push((
+                    id,
+                    Msg::ShowGuides(ipc::ShowGuides {
+                        link_id: align.link.clone(),
+                        revision: align.base.0,
+                        author: node_id_bytes(&align.base.1),
+                        from_fraction: align.sides[0].mark,
+                        to_fraction: align.sides[1].mark,
+                    }),
+                ));
             }
             (Edit::Try, Phase::Editing) => {
                 if let Some(request) = align.trial() {
@@ -319,6 +348,25 @@ impl ViewModel {
             _ => {}
         }
         self.alignment = Some(align);
+    }
+
+    pub(super) fn guides_result(&mut self, id: u64, result: ipc::GuideResult) {
+        let Some(align) = self
+            .alignment
+            .as_mut()
+            .filter(|a| a.guide_request == Some(id))
+        else {
+            return;
+        };
+        align.guide_request = None;
+        if align.refresh_at.is_none() {
+            align.guide_message = match (result.local_submitted, result.peer_submitted) {
+                (true, true) => None,
+                (false, true) => Some(Key::GuideHereUnavailable),
+                (true, false) => Some(Key::GuidePeerUnavailable),
+                (false, false) => Some(Key::GuidesUnavailable),
+            };
+        }
     }
 
     pub(super) fn alignment_progress(&mut self, progress: ipc::TransitionProgress) {
@@ -369,6 +417,7 @@ impl ViewModel {
         }
         align.phase = Phase::Editing;
         align.message = if result.ok {
+            align.refresh_at = Some(Instant::now());
             None
         } else {
             Some(super::failure_text(lang, request, &result.error_code))

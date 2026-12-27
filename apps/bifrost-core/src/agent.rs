@@ -596,6 +596,12 @@ impl Supervisor {
         self.link.is_some()
     }
 
+    pub(crate) fn try_mark(&self, mark: protocol::ipc::DisplayMark) -> bool {
+        self.link
+            .as_ref()
+            .is_some_and(|link| link.sender().try_cosmetic(Msg::DisplayMark(mark)))
+    }
+
     /// Sends one frame.
     pub async fn send(&mut self, message: Msg) -> Result<(), String> {
         if let Msg::SetClipboardText(chunk) = &message {

@@ -38,6 +38,7 @@ mod alignment;
 #[cfg(feature = "audio")]
 mod audio;
 mod clipboard_follow;
+mod cues;
 mod discovery;
 /// The GUI's half of the session: `GuiFrame` requests and the events pushed to the window.
 mod gui;
@@ -638,6 +639,7 @@ pub struct Session {
     /// disabled: a document that breaks «Правила целостности» is never half-applied.
     topology: Option<geometry::Topology>,
     trial: Option<Box<alignment::Trial>>,
+    cues: cues::Cues,
     /// The configured links the last rebuild left out because an endpoint display is not in
     /// any member's manifest. They are not an error: the link comes back on the next rebuild
     /// once the monitor is reported. Only the GUI and the log read this.
@@ -885,6 +887,7 @@ impl Session {
             agent_lost_reported: false,
             topology: None,
             trial: None,
+            cues: cues::Cues::default(),
             inactive_links: Vec::new(),
             topology_error: None,
             display_id_migration: None,
@@ -1482,6 +1485,7 @@ impl Session {
             // And a workspace with no layout at all gets its one default link, once.
             self.publish_default_layout().await;
             self.service_trial();
+            self.service_cues();
             // Once per turn, and only what changed: the GUI's `Status` and, on a new revision,
             // the document its editor works on.
             self.publish_gui_state().await;
@@ -1577,6 +1581,9 @@ impl Session {
         let mut deadline = now_ms.saturating_add(IDLE_TICK.as_millis() as u64);
         if let Some(trial) = &self.trial {
             deadline = deadline.min(trial.until);
+        }
+        if let Some(until) = self.cues.deadline() {
+            deadline = deadline.min(until);
         }
         if let Some(hold) = &self.clipboard_follow.hold {
             deadline = deadline.min(hold.deadline);
@@ -3147,6 +3154,9 @@ impl Session {
                     transport::convert::Inbound::Unpaired(notice) => {
                         self.receive_unpaired(peer, notice).await;
                     }
+                    transport::convert::Inbound::ScreenCue { cue, connection_id } => {
+                        self.receive_cue(peer, connection_id, cue).await;
+                    }
                     transport::convert::Inbound::WorkspaceInfo(info) => {
                         self.peer_workspace.insert(peer, info);
                     }
@@ -3727,6 +3737,10 @@ impl Session {
             return Ok(());
         };
         match &message {
+            Msg::MarkResult(result) => {
+                self.mark_result(*result);
+                return Ok(());
+            }
             Msg::HotkeysResult(result) => {
                 self.on_hotkeys_result(result.clone()).await;
                 return Ok(());
@@ -3822,6 +3836,10 @@ impl Session {
         }
         if let Msg::Ready(ready) = &message {
             self.adopt_agent_capabilities(&ready.capabilities).await;
+            self.cues.agent = ready
+                .capabilities
+                .iter()
+                .any(|name| name == ipc::agent::DISPLAY_MARK);
             let supported = ready
                 .capabilities
                 .iter()
@@ -4606,6 +4624,7 @@ impl Session {
 
     /// Core's half of scenarios S3/S4: report the loss and restart in `RECOVERY`.
     async fn on_agent_lost(&mut self) {
+        self.cues.agent_lost();
         self.portal_policy_generation = None;
         if self.agent_lost_reported {
             return;

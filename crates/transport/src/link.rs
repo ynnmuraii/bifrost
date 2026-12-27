@@ -847,6 +847,11 @@ impl LinkHandle {
         self.admit(self.queue.push(Outbound::AudioControl(message)))
     }
 
+    /// Nonfatal and replaceable, like the short-lived mark itself.
+    pub fn send_screen_cue(&self, cue: wire::ScreenCue) -> Result<(), TransportError> {
+        self.queue.push(Outbound::ScreenCue(cue))
+    }
+
     /// A replaceable presentation snapshot must never abort a working input link.
     pub fn send_workspace_info(&self, info: wire::WorkspaceInfo) -> Result<(), TransportError> {
         if !protocol::valid_display_name(&info.display_name) {
@@ -1723,6 +1728,7 @@ impl LinkState {
                     return Ok(());
                 }
             }
+            Some(wire::envelope::Payload::ScreenCue(_)) if !queue.cue_allowed() => return Ok(()),
             Some(wire::envelope::Payload::WorkspaceInfo(_)) if !queue.workspace_allowed() => {
                 return Ok(());
             }
@@ -2142,6 +2148,12 @@ async fn write_intent<W: AsyncWrite + Unpin>(
                     .map_err(|e| TransportError::Protocol(e.to_string()))?;
                 state.tx_seq += 1;
                 envelope
+            }
+            Outbound::ScreenCue(cue) => {
+                if !queue.cue_allowed() {
+                    return Ok(());
+                }
+                state.envelope(wire::envelope::Payload::ScreenCue(cue))
             }
             Outbound::WorkspaceInfo(info) => {
                 if !queue.workspace_allowed() {

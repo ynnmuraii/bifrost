@@ -281,6 +281,7 @@ pub fn capability_bits(capabilities: Capabilities) -> Vec<i32> {
         wire::Capability::UnpairNotice as i32,
         wire::Capability::ClipboardSession as i32,
         wire::Capability::WorkspaceInfo as i32,
+        wire::Capability::ScreenCue as i32,
     ];
     if capabilities.capture {
         bits.push(wire::Capability::Capture as i32);
@@ -948,6 +949,8 @@ pub fn agent_frame_name(frame: &ipc::agent_frame::Msg) -> &'static str {
         Msg::ClipboardChanged(_) => "ClipboardChanged",
         Msg::ClipboardApplied(_) => "ClipboardApplied",
         Msg::EdgeFx(_) => "EdgeFx",
+        Msg::DisplayMark(_) => "DisplayMark",
+        Msg::MarkResult(_) => "MarkResult",
         Msg::SetEffects(_) => "SetEffects",
         Msg::SetHotkeys(_) => "SetHotkeys",
         Msg::PortalClipboardPolicy(_) => "PortalClipboardPolicy",

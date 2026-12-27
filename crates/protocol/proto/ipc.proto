@@ -35,6 +35,7 @@ message AgentFrame {
     SetEffects set_effects = 25;         // live `[appearance]` update
     SetHotkeys set_hotkeys = 26;         // transactional live shortcut registration
     PortalClipboardPolicy portal_clipboard_policy = 27; // only after PORTAL_CLIPBOARD_POLICY in AgentReady
+    DisplayMark display_mark = 28; // only after DISPLAY_MARK in AgentReady
 
     // agent -> core
     AgentReady ready = 40;
@@ -58,8 +59,12 @@ message AgentFrame {
     GameGuardSignals game_guard_signals = 58;
     ClipboardApplied clipboard_applied = 59;         // sent after validated text reaches the backend
     PhysicalPressed physical_pressed = 60; // physical source admission, never the synthetic recovery ledger
+    MarkResult mark_result = 61;
   }
 }
+
+message DisplayMark { uint64 id = 1; string display_id = 2; PortalEdge edge = 3; double fraction = 4; bool locate = 5; }
+message MarkResult { uint64 id = 1; bool submitted = 2; }
 
 enum AgentMode {
   AGENT_MODE_UNSPECIFIED = 0;
@@ -363,6 +368,9 @@ message GuiFrame {
     TryTransition try_transition = 78;
     FinishTransition finish_transition = 79;
     TransitionProgress transition_progress = 80;
+    ShowGuides show_guides = 81;
+    GuideResult guide_result = 82;
+    FindCursor find_cursor = 83;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -404,7 +412,11 @@ enum GuiFeature {
   GUI_FEATURE_UNSPECIFIED = 0;
   GUI_FEATURE_RENAME = 1;
   GUI_FEATURE_ALIGNMENT = 2;
+  GUI_FEATURE_SCREEN_CUE = 3;
 }
+message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
+message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
+message FindCursor {}
 // A trial adjusts only the two spans of a live bidirectional link. Document order,
 // display-local logical coordinates. The request id identifies this connection's trial.
 message TrialSpan { string display_id = 1; double start = 2; double end = 3; }

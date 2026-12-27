@@ -25,6 +25,9 @@ pub const LAUNCH_TOKEN_LEN: usize = 32;
 /// Local AgentReady capability. Never advertised to a network peer.
 pub const PORTAL_CLIPBOARD_POLICY: &str = "PORTAL_CLIPBOARD_POLICY";
 
+/// Local ability to process a mark and return the actual native submission result.
+pub const DISPLAY_MARK: &str = "DISPLAY_MARK";
+
 /// The EIS sender ended, as opposed to a transient capture deactivation.
 pub const PORTAL_INJECTION_LOST: &str = "PORTAL_INJECTION_LOST";
 

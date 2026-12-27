@@ -19,6 +19,9 @@
 //! hoped to be long enough.
 
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "gui_channel/native_marks.rs"]
+mod native_marks;
 
 use std::time::{Duration, Instant};
 
@@ -314,6 +317,20 @@ fn a_crossing_is_temporary_until_the_same_window_confirms_a_real_round_trip() {
         to: span(link.to.as_ref().unwrap()),
     };
     let finish = |trial_id, keep| Msg::FinishTransition(FinishTransition { trial_id, keep });
+    let marks = ui.request(Msg::ShowGuides(protocol::ipc::ShowGuides {
+        link_id: request.link_id.clone(),
+        revision: doc.revision,
+        author: request.expected_author.clone(),
+        from_fraction: 0.75,
+        to_fraction: 0.25,
+    }));
+    assert!(
+        matches!(marks,Msg::GuideResult(result) if !result.local_submitted && !result.peer_submitted),
+        "dry agents cannot attest to a native window"
+    );
+    assert!(
+        matches!(ui.request(Msg::FindCursor(protocol::ipc::FindCursor{})),Msg::OpResult(r) if !r.ok && r.error_code=="CURSOR_UNAVAILABLE")
+    );
     let mut stale = request.clone();
     stale.expected_revision += 1;
     assert!(

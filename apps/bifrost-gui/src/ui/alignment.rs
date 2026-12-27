@@ -107,9 +107,43 @@ pub(super) fn show(
                     pal.ink
                 },
             );
-            let height = (inset.height() - 225.0).clamp(150.0, 350.0);
+            let guides =
+                align.phase == Phase::Editing && vm.gui_has(protocol::ipc::GuiFeature::ScreenCue);
+            let extra = if guides {
+                if align.guide_message.is_some() {
+                    76.0
+                } else {
+                    32.0
+                }
+            } else {
+                0.0
+            };
+            let height = (inset.height() - 225.0 - extra).clamp(140.0, 350.0);
             draw_pair(page, pal, align, height, actions);
             if align.phase == Phase::Editing {
+                if guides {
+                    let available = can_try && align.guide_request.is_none() && !vm.silent;
+                    let click =
+                        widgets::small_button(page, pal, text(lang, Key::ShowGuides), available)
+                            .clicked();
+                    if available {
+                        if click || align.refresh_at.is_some_and(|at| at <= now) {
+                            actions.push(Action::Align(Edit::ShowGuides));
+                        } else if let Some(at) = align.refresh_at {
+                            page.ctx()
+                                .request_repaint_after(at.saturating_duration_since(now));
+                        }
+                    }
+                    if let Some(reason) = align.guide_message {
+                        widgets::wrapped(
+                            page,
+                            text(lang, reason),
+                            13.0,
+                            fam::sans_medium(),
+                            pal.accent_ink,
+                        );
+                    }
+                }
                 let info = if align.measured {
                     Key::AlignMeasured
                 } else {

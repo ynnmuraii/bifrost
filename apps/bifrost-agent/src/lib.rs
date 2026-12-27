@@ -24,6 +24,7 @@
 
 mod backend;
 mod clipboard_wire;
+mod cues;
 mod displays;
 mod events;
 mod game_guard;

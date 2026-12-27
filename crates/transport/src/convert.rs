@@ -56,6 +56,7 @@ pub(crate) const IMPLEMENTED_CAPABILITIES: &[i32] = &[
     wire::Capability::AudioRekeyV1 as i32,
     wire::Capability::MediaArtworkV1 as i32,
     wire::Capability::WorkspaceInfo as i32,
+    wire::Capability::ScreenCue as i32,
 ];
 
 /// A message that cannot be expressed on the wire.
@@ -390,6 +391,10 @@ pub enum Inbound {
     CapabilitiesChanged(Vec<i32>),
     /// Optional, non-authoritative metadata about this connection's sender.
     WorkspaceInfo(wire::WorkspaceInfo),
+    ScreenCue {
+        cue: wire::ScreenCue,
+        connection_id: [u8; 16],
+    },
     /// A remote update request, resolved against the receiver's trusted release source.
     UpdateRequest(wire::UpdateRequest),
     /// Remote update progress or refusal.
@@ -415,6 +420,22 @@ pub enum Inbound {
         /// The parent connection the channel will be bound to.
         connection_id: [u8; 16],
     },
+}
+
+pub(crate) fn valid_cue(cue: &wire::ScreenCue) -> bool {
+    use wire::screen_cue::Body;
+    cue.id != 0
+        && match cue.body.as_ref() {
+            Some(Body::Guide(guide)) => {
+                (1..=128).contains(&guide.link_id.len())
+                    && guide.revision != 0
+                    && guide.author.len() == 32
+                    && (0.0..=1.0).contains(&guide.fraction)
+            }
+            Some(Body::LocateLeaseId(id)) => id.len() == 16,
+            Some(Body::Submitted(_)) => true,
+            None => false,
+        }
 }
 
 /// Whether a payload belongs to the clipboard channel's vocabulary.
@@ -555,6 +576,20 @@ pub fn inbound_from_envelope(envelope: &wire::Envelope) -> Result<Inbound, Conve
                 return Err(ConvertError::Unsupported("update message carries a lease"));
             }
             Ok(Inbound::UpdateResult(result.clone()))
+        }
+        Some(Payload::ScreenCue(cue)) => {
+            if !envelope.lease_id.is_empty() || !valid_cue(cue) {
+                return Err(ConvertError::Unsupported("invalid visual cue"));
+            }
+            let connection_id = envelope
+                .connection_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| ConvertError::Unsupported("invalid cue connection"))?;
+            Ok(Inbound::ScreenCue {
+                cue: cue.clone(),
+                connection_id,
+            })
         }
         Some(Payload::WorkspaceInfo(info)) => {
             if !envelope.lease_id.is_empty() || !protocol::valid_display_name(&info.display_name) {
@@ -1271,6 +1306,7 @@ pub fn capabilities_from_wire(bits: &[i32]) -> fr::Capabilities {
             | WireCapability::AudioRekeyV1
             | WireCapability::MediaArtworkV1
             | WireCapability::WorkspaceInfo
+            | WireCapability::ScreenCue
             | WireCapability::ClipboardSession => {}
         }
     }

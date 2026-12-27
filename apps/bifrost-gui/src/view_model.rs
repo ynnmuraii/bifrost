@@ -242,6 +242,8 @@ pub enum Request {
     GetStatus,
     /// `GetTopology`.
     GetTopology,
+    ShowGuides,
+    FindCursor,
     TryTransition,
     FinishTransition,
     RenameComputer,
@@ -310,6 +312,8 @@ impl Request {
             Request::Audio(_) => text(lang, Key::AudioSettings),
             Request::GetStatus => text(lang, Key::State),
             Request::GetTopology => text(lang, Key::Layout),
+            Request::FindCursor => text(lang, Key::FindCursor),
+            Request::ShowGuides => text(lang, Key::ShowGuides),
             Request::TryTransition | Request::FinishTransition => text(lang, Key::AlignTransition),
             Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Claim => text(lang, Key::TakeControl),
@@ -1252,6 +1256,10 @@ impl ViewModel {
             .find(|entry| entry.id == id)
             .and_then(|entry| entry.pairing_attempt);
         let request = self.take_inflight(id);
+        if request == Some(Request::ShowGuides) {
+            self.guides_result(id, ipc::GuideResult::default());
+            return;
+        }
         if let Some(request @ (Request::TryTransition | Request::FinishTransition)) = request {
             self.alignment_result(
                 request,
@@ -1540,6 +1548,7 @@ impl ViewModel {
                 }
                 self.audio.accept_artwork(artwork);
             }
+            Msg::GuideResult(result) => self.guides_result(frame.request_id, result),
             Msg::TransitionProgress(progress) => self.alignment_progress(progress),
             Msg::Status(status) => self.apply_status(status),
             Msg::TopologyDoc(doc) => self.apply_topology(doc),
@@ -2009,6 +2018,10 @@ impl ViewModel {
             ));
             return;
         };
+        if request == Request::ShowGuides {
+            self.guides_result(request_id, ipc::GuideResult::default());
+            return;
+        }
         if matches!(request, Request::TryTransition | Request::FinishTransition) {
             self.alignment_result(request, &result);
             return;
@@ -2938,6 +2951,7 @@ pub enum Action {
     /// Ask the core for its state and the document again.
     Refresh,
     Align(alignment::Edit),
+    FindCursor,
     /// Begin, revise or dismiss the inline name editor.
     EditName(Option<String>),
     /// Change this node's public label, not its identity.
@@ -3181,6 +3195,7 @@ impl Action {
                     detail: pid.to_string(),
                 }),
             ),
+            Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
             Action::RenameComputer(name) => (
                 Request::RenameComputer,
                 Msg::RenameComputer(ipc::RenameComputer {
@@ -4482,6 +4497,9 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::PairingResult(_) => "PairingResult",
         Msg::UpdateTopology(_) => "UpdateTopology",
         Msg::SetClipboard(_) => "SetClipboard",
+        Msg::ShowGuides(_) => "ShowGuides",
+        Msg::GuideResult(_) => "GuideResult",
+        Msg::FindCursor(_) => "FindCursor",
         Msg::TryTransition(_) => "TryTransition",
         Msg::FinishTransition(_) => "FinishTransition",
         Msg::TransitionProgress(_) => "TransitionProgress",
@@ -4561,6 +4579,7 @@ fn code_label(lang: Lang, code: &str) -> String {
         "SWITCH_REFUSED" => text(lang, Key::TheSwitchDidNotWork).to_owned(),
         "PORTAL_STORE" => text(lang, Key::ThePortalsDidNotAnswer).to_owned(),
         "AGENT_LOST" => text(lang, Key::TheInputAgentIsGone).to_owned(),
+        "CURSOR_UNAVAILABLE" => text(lang, Key::CursorUnavailable).to_owned(),
         "TRIAL_SPAN" => text(lang, Key::TrialSpan).to_owned(),
         "TRIAL_BUSY" => text(lang, Key::TrialBusy).to_owned(),
         "TRIAL_BLOCKED" => text(lang, Key::TrialBlocked).to_owned(),
@@ -4589,6 +4608,8 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::SetRemoteUpdate => text(lang, Key::AllowRemoteUpdates).to_owned(),
         Request::RegisterUpdateCoordinator => text(lang, Key::TheCoreAnswered).to_owned(),
         Request::SetClipboard => text(lang, Key::TheClipboardWasSwitched).to_owned(),
+        Request::ShowGuides => text(lang, Key::ShowGuides).to_owned(),
+        Request::FindCursor => text(lang, Key::LocatedCursor).to_owned(),
         Request::TryTransition | Request::FinishTransition => {
             text(lang, Key::AlignTransition).to_owned()
         }

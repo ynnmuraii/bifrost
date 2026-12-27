@@ -131,6 +131,11 @@ pub struct DisplaysState {
 }
 
 impl DisplaysState {
+    /// Use the same geometry the core saw. Never guess a default display.
+    pub(crate) fn find(&self, id: &str) -> Option<&RawDisplay> {
+        self.last.iter().find(|display| display.id == id)
+    }
+
     /// The report for `current`, bumping the revision if the set changed.
     pub fn observe(&mut self, current: &[RawDisplay]) -> ipc::DisplaysReport {
         if self.revision == 0 || self.last != current {

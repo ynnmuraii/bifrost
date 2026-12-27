@@ -94,6 +94,11 @@ fn recovery_accepts_only_release_keys_and_shutdown() {
             agent_frame::Msg::ReleaseSession(ReleaseSession::default()),
             agent_frame::Msg::ReleaseKeys(ReleaseKeys::default()),
             agent_frame::Msg::QueryDisplays(QueryDisplays {}),
+            agent_frame::Msg::DisplayMark(protocol::ipc::DisplayMark {
+                id: 1,
+                locate: true,
+                ..Default::default()
+            }),
             agent_frame::Msg::Shutdown(AgentShutdown {}),
             agent_frame::Msg::Ping(Ping { nonce: 1 }),
             agent_frame::Msg::ForgetPortalGrants(ForgetPortalGrants {}),

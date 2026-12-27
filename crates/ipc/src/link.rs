@@ -155,6 +155,14 @@ pub struct AgentSender {
 }
 
 impl AgentSender {
+    /// Optional overlay traffic must never delay an input or watchdog decision.
+    pub fn try_cosmetic(&self, message: agent_frame::Msg) -> bool {
+        matches!(
+            &message,
+            agent_frame::Msg::DisplayMark(_) | agent_frame::Msg::MarkResult(_)
+        ) && self.control.try_send(message).is_ok()
+    }
+
     /// Queue control/input without waiting behind clipboard payload frames.
     pub async fn send(&self, message: agent_frame::Msg) -> Result<(), IpcError> {
         self.control
