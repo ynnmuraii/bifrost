@@ -901,26 +901,6 @@ fn segment_distance(point: Pos2, ends: [Pos2; 2]) -> f32 {
 fn bridge_description(model: &MapModel, link: &MapLink, lang: ui_text::Lang) -> String {
     let a = &model.nodes[link.a];
     let b = &model.nodes[link.b];
-    let endpoints = ui_text::fill(
-        lang,
-        Key::BridgeEndpoints,
-        &[
-            &a.name,
-            &a.mons[link.a_display].num,
-            &b.name,
-            &b.mons[link.b_display].num,
-        ],
-    )
-    .replace(' ', "\u{a0}")
-    .replace("\u{a0}↔\u{a0}", "\n↔\u{a0}");
-    let lengths = ui_text::fill(
-        lang,
-        Key::BridgeLengths,
-        &[
-            &format!("{:.0}", link.a_logical_length),
-            &format!("{:.0}", link.b_logical_length),
-        ],
-    );
     let reason = if link.short_candidate {
         text(lang, Key::BridgeShortCandidate)
     } else if link.disabled {
@@ -928,7 +908,36 @@ fn bridge_description(model: &MapModel, link: &MapLink, lang: ui_text::Lang) -> 
     } else {
         ""
     };
-    format!("{endpoints}\n{lengths}\n{reason}")
+    let mut line = if link.whole_desktop {
+        ui_text::fill(lang, Key::BridgeDesktop, &[&a.name, &b.name])
+    } else {
+        let endpoints = ui_text::fill(
+            lang,
+            Key::BridgeEndpoints,
+            &[
+                &a.name,
+                &a.mons[link.a_display].num,
+                &b.name,
+                &b.mons[link.b_display].num,
+            ],
+        )
+        .replace(' ', "\u{a0}")
+        .replace("\u{a0}↔\u{a0}", "\n↔\u{a0}");
+        let lengths = ui_text::fill(
+            lang,
+            Key::BridgeLengths,
+            &[
+                &format!("{:.0}", link.a_logical_length),
+                &format!("{:.0}", link.b_logical_length),
+            ],
+        );
+        format!("{endpoints}\n{lengths}")
+    };
+    if !reason.is_empty() {
+        line.push('\n');
+        line.push_str(reason);
+    }
+    line
 }
 
 /// Keep transient controls below the map heading and zoom toolbar.
@@ -2299,6 +2308,7 @@ mod transform_tests {
     #[test]
     fn bridge_copy_rounds_pixels_and_keeps_each_endpoint_together() {
         let mut model = owner_layout();
+        model.links[0].whole_desktop = false;
         model.links[0].a_logical_length = 1071.0;
         model.links[0].b_logical_length = 20.0;
         for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
@@ -2307,6 +2317,21 @@ mod transform_tests {
             let endpoints: Vec<_> = description.lines().take(2).collect();
             assert!(endpoints[1].starts_with("↔\u{a0}"));
             assert!(endpoints.iter().all(|line| !line.contains(' ')));
+        }
+    }
+
+    #[test]
+    fn desktop_wide_crossings_show_no_fictitious_zero_length_segments() {
+        let mut model = owner_layout();
+        let link = &mut model.links[0];
+        link.whole_desktop = true;
+        link.a_logical_length = 0.;
+        link.b_logical_length = 0.;
+        link.disabled = true;
+        for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+            let description = bridge_description(&model, &model.links[0], lang);
+            assert!(!description.contains("0 / 0"));
+            assert!(description.contains(text(lang, Key::BridgeDisabled)));
         }
     }
 
