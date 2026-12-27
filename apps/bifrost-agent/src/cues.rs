@@ -64,7 +64,9 @@ impl Plan {
 }
 
 fn report(sender: &AgentSender, id: u64, submitted: bool) {
-    sender.try_cosmetic(Msg::MarkResult(MarkResult { id, submitted }));
+    if id != 0 {
+        sender.try_cosmetic(Msg::MarkResult(MarkResult { id, submitted }));
+    }
 }
 
 impl Marks {
@@ -78,6 +80,42 @@ impl Marks {
         let Some(plan) = Plan::new(command, backend, displays) else {
             return report(&sender, command.id, false);
         };
+        self.enqueue(
+            command.id,
+            plan,
+            sender,
+            if command.locate { 900 } else { 4000 },
+        );
+    }
+
+    pub fn language(
+        &mut self,
+        backend: &Backend,
+        displays: &DisplaysState,
+        display: &str,
+        russian: bool,
+        sender: AgentSender,
+    ) {
+        let Some(d) = displays.find(display) else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        if matches!(backend, Backend::Wayland(_)) {
+            let rect = d.logical.map(|v| v.round() as i32);
+            if let Some(mark) = Marker::language([rect[2], rect[3]], 1., russian) {
+                self.enqueue(0, Plan::Layer(mark, rect), sender, 900);
+            }
+            return;
+        }
+        let _ = backend;
+        if let Some([x, y, w, h]) = d.native {
+            if let Some(mark) = Marker::language([w, h], d.scale, russian) {
+                self.enqueue(0, Plan::Native(mark, [x, y]), sender, 900);
+            }
+        }
+    }
+
+    fn enqueue(&mut self, id: u64, plan: Plan, sender: AgentSender, ttl_ms: u64) {
         if self.0.is_none() {
             let (tx, rx) = mpsc::sync_channel(1);
             if std::thread::Builder::new()
@@ -85,13 +123,13 @@ impl Marks {
                 .spawn(move || worker(rx))
                 .is_err()
             {
-                return report(&sender, command.id, false);
+                return report(&sender, id, false);
             }
             self.0 = Some(tx);
         }
-        let ttl = Duration::from_millis(if command.locate { 900 } else { 4000 });
+        let ttl = Duration::from_millis(ttl_ms);
         let job = Job {
-            id: command.id,
+            id,
             sender,
             plan,
             until: Instant::now() + ttl,

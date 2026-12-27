@@ -119,6 +119,10 @@ pub enum Outbound {
     /// Coalesced, non-critical live label and sharing status.
     WorkspaceInfo(protocol::wire::WorkspaceInfo),
     ScreenCue(protocol::wire::ScreenCue),
+    Keyboard {
+        lease: [u8; 16],
+        hint: protocol::wire::KeyboardHint,
+    },
     /// Remote update control: guaranteed, never coalesced or dropped.
     UpdateRequest(protocol::wire::UpdateRequest),
     /// Remote update progress: guaranteed, never coalesced or dropped.
@@ -158,6 +162,7 @@ impl Outbound {
             | Outbound::CapabilitiesChanged(_)
             | Outbound::WorkspaceInfo(_)
             | Outbound::ScreenCue(_)
+            | Outbound::Keyboard { .. }
             | Outbound::UpdateRequest(_)
             | Outbound::UpdateResult(_)
             | Outbound::ClipboardApplied(_)
@@ -176,6 +181,7 @@ impl Outbound {
             | Outbound::CapabilitiesChanged(_)
             | Outbound::WorkspaceInfo(_)
             | Outbound::ScreenCue(_)
+            | Outbound::Keyboard { .. }
             | Outbound::UpdateRequest(_)
             | Outbound::UpdateResult(_)
             | Outbound::ClipboardApplied(_)
@@ -284,6 +290,8 @@ struct QueueState {
     remote_workspace: bool,
     local_cue: bool,
     remote_cue: bool,
+    local_keyboard: bool,
+    remote_keyboard: bool,
     local_focus: bool,
     remote_focus: bool,
     local_mic: bool,
@@ -303,6 +311,15 @@ struct QueueState {
 impl QueueState {
     fn cue_allowed(&self) -> bool {
         self.ready && !self.closed && !self.refusing && self.local_cue && self.remote_cue
+    }
+
+    fn keyboard_allowed(&self) -> bool {
+        self.ready && !self.closed && !self.refusing && self.local_keyboard && self.remote_keyboard
+    }
+
+    fn purge_keyboard(&mut self) {
+        self.auxiliary
+            .retain(|(_, intent)| !matches!(intent, Intent::Outbound(Outbound::Keyboard { .. })));
     }
 
     fn purge_cues(&mut self) {
@@ -425,6 +442,8 @@ impl InputQueue {
                 remote_workspace: false,
                 local_cue: false,
                 remote_cue: false,
+                local_keyboard: false,
+                remote_keyboard: false,
                 local_focus: false,
                 remote_focus: false,
                 local_mic: false,
@@ -449,6 +468,11 @@ impl InputQueue {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.local_workspace =
             capabilities.contains(&(protocol::wire::Capability::WorkspaceInfo as i32));
+        state.local_keyboard =
+            capabilities.contains(&(protocol::wire::Capability::KeyboardHint as i32));
+        if !state.local_keyboard {
+            state.purge_keyboard();
+        }
         state.local_cue = capabilities.contains(&(protocol::wire::Capability::ScreenCue as i32));
         if !state.local_cue {
             state.purge_cues();
@@ -481,6 +505,7 @@ impl InputQueue {
             protocol::wire::Capability::MediaArtworkV1 as i32,
             protocol::wire::Capability::WorkspaceInfo as i32,
             protocol::wire::Capability::ScreenCue as i32,
+            protocol::wire::Capability::KeyboardHint as i32,
         ] {
             // A withdrawal admitted while this write was in flight wins immediately.
             if capabilities.contains(&cap)
@@ -501,6 +526,8 @@ impl InputQueue {
                     state.local_rekey = true;
                 } else if cap == protocol::wire::Capability::MediaSeekV1 as i32 {
                     state.local_seek = true;
+                } else if cap == protocol::wire::Capability::KeyboardHint as i32 {
+                    state.local_keyboard = true;
                 } else if cap == protocol::wire::Capability::ScreenCue as i32 {
                     state.local_cue = true;
                 } else if cap == protocol::wire::Capability::WorkspaceInfo as i32 {
@@ -518,6 +545,11 @@ impl InputQueue {
             capabilities.contains(&(protocol::wire::Capability::WorkspaceInfo as i32));
         if !state.remote_workspace {
             state.purge_workspace();
+        }
+        state.remote_keyboard =
+            capabilities.contains(&(protocol::wire::Capability::KeyboardHint as i32));
+        if !state.remote_keyboard {
+            state.purge_keyboard();
         }
         state.remote_cue = capabilities.contains(&(protocol::wire::Capability::ScreenCue as i32));
         if !state.remote_cue {
@@ -538,6 +570,13 @@ impl InputQueue {
         state.remote_artwork =
             capabilities.contains(&(protocol::wire::Capability::MediaArtworkV1 as i32));
         state.purge_audio();
+    }
+
+    pub fn keyboard_allowed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keyboard_allowed()
     }
 
     pub fn cue_allowed(&self) -> bool {
@@ -784,6 +823,17 @@ impl InputQueue {
         if state.closed || state.refusing {
             return Err(crate::TransportError::LinkClosed);
         }
+        if let Outbound::Keyboard { lease, hint } = &item {
+            if !state.keyboard_allowed()
+                || *lease == [0; 16]
+                || !protocol::valid_keyboard_hint(hint)
+            {
+                return Err(crate::TransportError::Protocol(
+                    "invalid or unnegotiated keyboard hint".into(),
+                ));
+            }
+            state.purge_keyboard();
+        }
         if let Outbound::ScreenCue(cue) = &item {
             if !state.cue_allowed() || !crate::convert::valid_cue(cue) {
                 return Err(crate::TransportError::Protocol(
@@ -922,7 +972,10 @@ impl InputQueue {
         } else {
             if !matches!(
                 &item,
-                Outbound::AudioControl(_) | Outbound::WorkspaceInfo(_) | Outbound::ScreenCue(_)
+                Outbound::AudioControl(_)
+                    | Outbound::WorkspaceInfo(_)
+                    | Outbound::ScreenCue(_)
+                    | Outbound::Keyboard { .. }
             ) && state
                 .auxiliary
                 .iter()
@@ -933,6 +986,7 @@ impl InputQueue {
                             Outbound::AudioControl(_)
                                 | Outbound::WorkspaceInfo(_)
                                 | Outbound::ScreenCue(_)
+                                | Outbound::Keyboard { .. }
                         )
                     )
                 })
@@ -944,6 +998,10 @@ impl InputQueue {
                 ));
             }
             if let Outbound::CapabilitiesChanged(capabilities) = &item {
+                if !capabilities.contains(&(protocol::wire::Capability::KeyboardHint as i32)) {
+                    state.local_keyboard = false;
+                    state.purge_keyboard();
+                }
                 if !capabilities.contains(&(protocol::wire::Capability::ScreenCue as i32)) {
                     state.local_cue = false;
                     state.purge_cues();
@@ -1134,6 +1192,41 @@ mod tests {
 
     const CONNECTION: [u8; 16] = [1; 16];
     const LEASE: [u8; 16] = [2; 16];
+
+    #[test]
+    fn keyboard_hints_are_optional_replaceable_and_cancelled_by_either_end() {
+        let q = InputQueue::new(4);
+        let caps = [wire::Capability::KeyboardHint as i32];
+        let hint = |lease| Outbound::Keyboard {
+            lease,
+            hint: wire::KeyboardHint {
+                intent: wire::KeyboardIntent::Compare as i32,
+                language: "en".into(),
+                locks: None,
+            },
+        };
+        q.ready(false);
+        q.set_local_capabilities(&caps);
+        assert!(q.push(hint(LEASE)).is_err());
+        q.set_remote_capabilities(&caps);
+        q.push(hint(LEASE)).unwrap();
+        q.push(hint([7; 16])).unwrap();
+        assert!(
+            matches!(q.pop(),Some(Intent::Outbound(Outbound::Keyboard{lease,..})) if lease==[7;16])
+        );
+        assert!(q.pop().is_none());
+        q.push(hint(LEASE)).unwrap();
+        q.set_remote_capabilities(&[]);
+        assert!(q.pop().is_none());
+        q.set_remote_capabilities(&caps);
+        q.push(hint(LEASE)).unwrap();
+        q.push(Outbound::CapabilitiesChanged(Vec::new())).unwrap();
+        assert!(matches!(
+            q.pop(),
+            Some(Intent::Outbound(Outbound::CapabilitiesChanged(_)))
+        ));
+        assert!(q.pop().is_none() && q.push(hint(LEASE)).is_err());
+    }
 
     #[test]
     fn screen_cue_bursts_never_consume_control_slots_or_survive_permission_loss() {

@@ -984,6 +984,42 @@ fn peer_versions_are_sanitized_without_refusing_handshake_metadata() {
 }
 
 #[test]
+fn keyboard_hints_are_lease_scoped_and_never_allow_text_or_blind_lock_toggles() {
+    use transport::convert::{inbound_from_envelope, Inbound};
+    use wire::KeyboardIntent::*;
+    let decode = |lease: &[u8], intent: i32, language: &str, locks| {
+        inbound_from_envelope(&wire::Envelope {
+            connection_id: CONNECTION.to_vec(),
+            lease_id: lease.to_vec(),
+            payload: Some(wire::envelope::Payload::KeyboardHint(wire::KeyboardHint {
+                intent,
+                language: language.into(),
+                locks,
+            })),
+            ..Default::default()
+        })
+    };
+    assert!(matches!(
+        decode(&LEASE, Align as i32, "ru", Some(3)),
+        Ok(Inbound::Keyboard { lease: LEASE, .. })
+    ));
+    for id in [&[][..], &LEASE[..15], &EMPTY_LEASE] {
+        assert!(decode(id, Compare as i32, "en", None).is_err());
+    }
+    for (intent, lang, locks) in [
+        (0, "ru", None),
+        (42, "en", None),
+        (Compare as i32, "EN", None),
+        (Align as i32, "arbitrary", None),
+        (Actual as i32, "ru", Some(1)),
+        (Compare as i32, "ru", Some(3)),
+        (Align as i32, "ru", Some(4)),
+    ] {
+        assert!(decode(&LEASE, intent, lang, locks).is_err());
+    }
+}
+
+#[test]
 fn only_finite_bound_marks_and_complete_lease_locators_reach_the_receiver() {
     use transport::convert::{inbound_from_envelope, Inbound};
     use wire::screen_cue::Body;

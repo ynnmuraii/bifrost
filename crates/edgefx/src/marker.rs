@@ -11,6 +11,7 @@ const ORANGE: u32 = 0xff000000 | ACCENT;
 enum Shape {
     Guide { edge: Edge, along: i32 },
     Locator,
+    Language { russian: bool },
 }
 
 /// Coordinates are relative to the selected output, already in its drawing units.
@@ -64,6 +65,24 @@ impl Marker {
             },
             origin: swap([x, y]),
             size: swap([w, h]).map(|n| n as u32),
+            unit,
+        })
+    }
+
+    /// A top-centred badge, away from the point where a pointer just arrived.
+    pub fn language(size: [i32; 2], scale: f64, russian: bool) -> Option<Self> {
+        if !(0.25..=8.).contains(&scale) {
+            return None;
+        }
+        let unit = (scale.round() as i32).clamp(1, 4);
+        let (w, h) = (58 * unit, 34 * unit);
+        if size[0] < w || size[1] < h + 12 * unit {
+            return None;
+        }
+        Some(Self {
+            shape: Shape::Language { russian },
+            origin: [(size[0] - w) / 2, 12 * unit],
+            size: [w as u32, h as u32],
             unit,
         })
     }
@@ -129,6 +148,33 @@ impl Marker {
                 line(7, 5, 15, WHITE);
                 line(8, 3, 14, ORANGE);
             }
+            Shape::Language { russian } => {
+                // Two small monospaced glyphs. No platform font or window focus needed.
+                let letters = if russian {
+                    [[30, 17, 17, 30, 20, 18, 17], [17, 17, 17, 17, 17, 17, 14]]
+                // RU
+                } else {
+                    [[31, 16, 16, 30, 16, 16, 31], [17, 25, 25, 21, 19, 19, 17]]
+                    // EN
+                };
+                bar(0, 0, 58 * u, 34 * u, BLACK);
+                bar(0, 31 * u, 58 * u, 3 * u, ORANGE);
+                for (i, glyph) in letters.iter().enumerate() {
+                    for (row, bits) in glyph.iter().enumerate() {
+                        for col in 0..5 {
+                            if bits & (16 >> col) != 0 {
+                                bar(
+                                    (11 + i as i32 * 21 + col * 3) * u,
+                                    (5 + row as i32 * 3) * u,
+                                    3 * u,
+                                    3 * u,
+                                    WHITE,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             Shape::Locator => {
                 for (offset, thick, color) in [(0, 9, BLACK), (1, 7, WHITE), (3, 3, ORANGE)] {
                     for reverse_x in [false, true] {
@@ -188,6 +234,21 @@ mod tests {
         }
         assert!(Marker::guide(size, Edge::Left, f64::NAN, 1.0).is_none());
         assert!(Marker::guide([1, 1], Edge::Left, 0.5, 1.0).is_none());
+    }
+
+    #[test]
+    fn language_badge_stays_on_the_selected_screen_and_the_two_glyphs_differ() {
+        assert!(Marker::language([40, 40], 1., false).is_none());
+        let render = |ru| {
+            let m = Marker::language([900, 480], 2., ru).unwrap();
+            let [w, h] = m.size();
+            assert_eq!(m.origin()[0] * 2 + w as i32, 900);
+            let mut pixels = vec![0; (w * h) as usize];
+            m.draw(&mut pixels);
+            assert!(pixels.contains(&WHITE) && pixels.contains(&ORANGE));
+            pixels
+        };
+        assert_ne!(render(false), render(true));
     }
 
     #[test]

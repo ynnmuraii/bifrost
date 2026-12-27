@@ -795,6 +795,7 @@ async fn run_async(
         config.input.follow_activity,
         config.input.takeover_threshold_px,
     );
+    session.set_keyboard_source(config.input.keyboard_mode, config.input.share_locks);
     session.set_pointer_source(config.input.pointer_profiles);
     session.set_edge_source(config.input.edge_dwell_ms, config.input.edge_rules);
     session.set_update_policy(config.update.allow_remote_request);

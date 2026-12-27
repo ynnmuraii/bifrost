@@ -686,6 +686,34 @@ fn activity_transfers_control_in_both_directions_only_when_explicitly_enabled() 
 }
 
 #[test]
+fn unavailable_keyboard_backend_never_enables_shared_language_or_locks() {
+    let _guard = common::serial();
+    let h = Harness::start(false, false);
+    h.wait_linked();
+    let mut ui = Window::open(&gui_endpoint_of(&h.a.root));
+    for (mode, locks, ok) in [
+        ("other", false, false),
+        ("indicate", false, false),
+        ("independent", true, false),
+        ("share", true, false),
+        ("independent", false, true),
+    ] {
+        let result = ui.request(gui_frame::Msg::SetKeyboard(
+            protocol::ipc::KeyboardPreference {
+                mode: mode.into(),
+                locks,
+            },
+        ));
+        assert!(matches!(result,gui_frame::Msg::OpResult(r) if r.ok==ok));
+        let status = ui.status();
+        assert!(!status.keyboard_available && !status.keyboard_locks_available);
+        let current = status.keyboard.unwrap();
+        assert_eq!(current.mode, "independent");
+        assert!(!current.locks);
+    }
+}
+
+#[test]
 fn activity_does_not_override_receiver_only_or_disabled_detection() {
     let _guard = common::serial();
     let (h, ()) = Harness::start_with(false, false, |root, _| {

@@ -37,6 +37,7 @@ message AgentFrame {
     PortalClipboardPolicy portal_clipboard_policy = 27; // only after PORTAL_CLIPBOARD_POLICY in AgentReady
     DisplayMark display_mark = 28; // only after DISPLAY_MARK in AgentReady
     WatchActivity watch_activity = 29; // only after WATCH_ACTIVITY in AgentReady
+    KeyboardCommand keyboard_command = 30; // only after KEYBOARD_LANGUAGE in AgentReady
 
     // agent -> core
     AgentReady ready = 40;
@@ -62,6 +63,7 @@ message AgentFrame {
     PhysicalPressed physical_pressed = 60; // physical source admission, never the synthetic recovery ledger
     MarkResult mark_result = 61;
     LocalActivity local_activity = 62;
+    KeyboardReading keyboard_reading = 63;
   }
 }
 
@@ -70,6 +72,14 @@ message MarkResult { uint64 id = 1; bool submitted = 2; }
 // An idle follower reports one gesture per generation, without keys or positions.
 message WatchActivity { uint64 generation = 1; uint32 threshold_px = 2; } // zero generation stops
 message LocalActivity { uint64 generation = 1; uint64 observed_us = 2; } // host monotonic; 0 = refused
+message KeyboardCommand {
+  bytes lease_id = 1;
+  uint64 deadline_us = 2;
+  bifrost.v1.KeyboardHint hint = 3; // absent: sample the source; present: receiver operation
+  string display_id = 4; // local entry display for a brief indicator
+  bool read_locks = 5; // source only
+}
+message KeyboardReading { bytes lease_id = 1; string language = 2; optional uint32 locks = 3; }
 
 enum AgentMode {
   AGENT_MODE_UNSPECIFIED = 0;
@@ -388,6 +398,7 @@ message GuiFrame {
     SearchClipboardHistory search_clipboard_history = 89;
     ClipboardMatches clipboard_matches = 90;
     SetActivityOwnership set_activity_ownership = 91;
+    KeyboardPreference set_keyboard = 92;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -438,6 +449,7 @@ enum GuiFeature {
   GUI_FEATURE_PAUSE_CLIPBOARD = 9;
   GUI_FEATURE_HISTORY_SEARCH = 10;
   GUI_FEATURE_ACTIVITY_OWNERSHIP = 11;
+  GUI_FEATURE_KEYBOARD = 12;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -470,6 +482,7 @@ message EdgePolicy {
 }
 message SetEdgeRule { string link_id = 1; uint64 revision = 2; bytes author = 3; EdgePolicy policy = 4; }
 message SetActivityOwnership { bool enabled = 1; }
+message KeyboardPreference { string mode = 1; bool locks = 2; } // independent, indicate, share
 
 message PauseEdges { uint32 minutes = 1; } // 5, 15, 30; 0 resumes. No config edits.
 message PauseClipboard { uint32 minutes = 1; } // 5, 15, 30; 0 resumes an existing pause only
@@ -596,6 +609,9 @@ message Status {
   optional uint32 clipboard_pause_minutes = 52; // absent if not paused, 0 when resume failed
   bool follow_activity = 53; // local preference, never a permission to own
   bool activity_available = 54;
+  KeyboardPreference keyboard = 55;
+  bool keyboard_available = 56;
+  bool keyboard_locks_available = 57;
 }
 message PendingUnpairNotice {
   string node_id = 1;

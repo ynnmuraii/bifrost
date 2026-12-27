@@ -1989,7 +1989,13 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::PauseClipboard as i32,
             ipc::GuiFeature::HistorySearch as i32,
             ipc::GuiFeature::ActivityOwnership as i32,
+            ipc::GuiFeature::Keyboard as i32,
         ],
+        keyboard: Some(ipc::KeyboardPreference {
+            mode: "independent".into(),
+            locks: false,
+        }),
+        keyboard_available: true,
         activity_available: true,
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,

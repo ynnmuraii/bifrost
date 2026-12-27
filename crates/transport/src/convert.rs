@@ -57,6 +57,7 @@ pub(crate) const IMPLEMENTED_CAPABILITIES: &[i32] = &[
     wire::Capability::MediaArtworkV1 as i32,
     wire::Capability::WorkspaceInfo as i32,
     wire::Capability::ScreenCue as i32,
+    wire::Capability::KeyboardHint as i32,
 ];
 
 /// A message that cannot be expressed on the wire.
@@ -391,6 +392,10 @@ pub enum Inbound {
     CapabilitiesChanged(Vec<i32>),
     /// Optional, non-authoritative metadata about this connection's sender.
     WorkspaceInfo(wire::WorkspaceInfo),
+    Keyboard {
+        lease: [u8; 16],
+        hint: wire::KeyboardHint,
+    },
     ScreenCue {
         cue: wire::ScreenCue,
         connection_id: [u8; 16],
@@ -576,6 +581,18 @@ pub fn inbound_from_envelope(envelope: &wire::Envelope) -> Result<Inbound, Conve
                 return Err(ConvertError::Unsupported("update message carries a lease"));
             }
             Ok(Inbound::UpdateResult(result.clone()))
+        }
+        Some(Payload::KeyboardHint(hint)) => {
+            let lease = lease_id_of(envelope)?
+                .filter(|id| *id != [0; 16])
+                .ok_or(ConvertError::Unsupported("missing keyboard lease"))?;
+            if !protocol::valid_keyboard_hint(hint) {
+                return Err(ConvertError::Unsupported("invalid keyboard hint"));
+            }
+            Ok(Inbound::Keyboard {
+                lease,
+                hint: hint.clone(),
+            })
         }
         Some(Payload::ScreenCue(cue)) => {
             if !envelope.lease_id.is_empty() || !valid_cue(cue) {
@@ -1307,6 +1324,7 @@ pub fn capabilities_from_wire(bits: &[i32]) -> fr::Capabilities {
             | WireCapability::MediaArtworkV1
             | WireCapability::WorkspaceInfo
             | WireCapability::ScreenCue
+            | WireCapability::KeyboardHint
             | WireCapability::ClipboardSession => {}
         }
     }

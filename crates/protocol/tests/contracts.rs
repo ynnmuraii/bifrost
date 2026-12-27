@@ -1168,6 +1168,63 @@ fn local_history_search_returns_ids_only_and_needs_a_capable_service() {
 }
 
 #[test]
+fn keyboard_hints_and_affirmative_preferences_are_absent_on_old_peers() {
+    use prost::Message;
+    assert_eq!(wire::Capability::KeyboardHint as i32, 29);
+    let hint = wire::KeyboardHint {
+        intent: wire::KeyboardIntent::Align as i32,
+        language: "ru".into(),
+        locks: Some(0),
+    };
+    let data = wire::Envelope {
+        payload: Some(wire::envelope::Payload::KeyboardHint(hint.clone())),
+        ..Default::default()
+    };
+    assert_eq!(&data.encode_to_vec()[..2], &[0xf2, 3]);
+    round_trip(
+        Channel::InputControl,
+        wire::Envelope {
+            lease_id: vec![8; 16],
+            ..data
+        },
+    );
+    let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
+    assert!(old.keyboard.is_none() && !old.keyboard_available && !old.keyboard_locks_available);
+    round_trip(
+        Channel::Ipc,
+        ipc::GuiFrame {
+            msg: Some(ipc::gui_frame::Msg::SetKeyboard(ipc::KeyboardPreference {
+                mode: "share".into(),
+                locks: true,
+            })),
+            ..Default::default()
+        },
+    );
+    for msg in [
+        ipc::agent_frame::Msg::KeyboardCommand(ipc::KeyboardCommand {
+            hint: Some(hint),
+            lease_id: vec![8; 16],
+            deadline_us: 9,
+            display_id: "main".into(),
+            read_locks: false,
+        }),
+        ipc::agent_frame::Msg::KeyboardReading(ipc::KeyboardReading {
+            lease_id: vec![8; 16],
+            language: "en".into(),
+            locks: Some(0),
+        }),
+    ] {
+        round_trip(
+            Channel::Ipc,
+            ipc::AgentFrame {
+                msg: Some(msg),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
 fn activity_ownership_has_no_implicit_authority_from_an_old_gui_or_agent() {
     use prost::Message;
     let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();

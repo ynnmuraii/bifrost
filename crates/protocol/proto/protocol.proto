@@ -59,6 +59,7 @@ message Envelope {
     AudioControl audio_control = 59; // bounded auxiliary metadata; never samples
     WorkspaceInfo workspace_info = 60; // own presentation only; bilateral WORKSPACE_INFO
     ScreenCue screen_cue = 61; // optional bilateral SCREEN_CUE; no text, targets or paths
+    KeyboardHint keyboard_hint = 62; // optional bilateral KEYBOARD_HINT, active lease only
   }
 }
 
@@ -98,6 +99,7 @@ enum Capability {
   CAPABILITY_MEDIA_ARTWORK_V1 = 26;
   CAPABILITY_WORKSPACE_INFO = 27;
   CAPABILITY_SCREEN_CUE = 28;
+  CAPABILITY_KEYBOARD_HINT = 29;
 }
 
 enum SessionKind {
@@ -195,6 +197,19 @@ message ScreenCue {
     bytes locate_lease_id = 3; // current active receiving lease, exactly 16 bytes
     bool submitted = 4; // receipt from the remote overlay backend
   }
+}
+
+// One offer after commit and a receiver observation. Never carries text input.
+enum KeyboardIntent {
+  KEYBOARD_INTENT_UNSPECIFIED = 0;
+  KEYBOARD_INTENT_COMPARE = 1;
+  KEYBOARD_INTENT_ALIGN = 2;
+  KEYBOARD_INTENT_ACTUAL = 3;
+}
+message KeyboardHint {
+  KeyboardIntent intent = 1;
+  string language = 2; // "en" or "ru" only
+  optional uint32 locks = 3; // ALIGN only: bit 0 Caps Lock, bit 1 Num Lock
 }
 
 // No node or address field: only the authenticated sender can describe itself.

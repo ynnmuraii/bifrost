@@ -121,6 +121,17 @@ pub fn is_valid_app_version(value: &str) -> bool {
     value.len() <= 32 && semver::Version::parse(value).is_ok()
 }
 
+/// No arbitrary labels, key data or unassigned lock bits are accepted.
+pub fn valid_keyboard_hint(hint: &wire::KeyboardHint) -> bool {
+    use wire::KeyboardIntent;
+    matches!(hint.language.as_str(), "en" | "ru")
+        && match hint.intent() {
+            KeyboardIntent::Compare | KeyboardIntent::Actual => hint.locks.is_none(),
+            KeyboardIntent::Align => hint.locks.is_none_or(|bits| bits <= 3),
+            KeyboardIntent::Unspecified => false,
+        }
+}
+
 /// Local edits and authenticated live labels must survive discovery and pairing unchanged.
 /// Do not silently truncate or strip a hidden character from an entered name.
 pub fn valid_display_name(name: &str) -> bool {

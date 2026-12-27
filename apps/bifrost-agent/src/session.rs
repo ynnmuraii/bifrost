@@ -61,6 +61,7 @@ struct HeldLease {
     retired_ids: VecDeque<[u8; 16]>,
     physical: input_model::PressedState,
     activity: Option<crate::activity::Watch>,
+    keyboard: crate::keyboard::Operation,
 }
 
 impl HeldLease {
@@ -77,6 +78,7 @@ impl HeldLease {
     fn take(&mut self) -> Option<Vec<u8>> {
         self.cancel_switch();
         self.activity = None;
+        self.keyboard = Default::default();
         self.source_kind = None;
         self.receiver = false;
         self.last_seq = 0;
@@ -232,6 +234,9 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
             ready
                 .capabilities
                 .push(::ipc::agent::DISPLAY_MARK.to_owned());
+            if let Some(driver) = crate::keyboard::Driver::select(&backend, &ready) {
+                driver.advertise(&mut ready);
+            }
             if mode == AgentMode::Normal as i32
                 && attach.takeover_detection != ipc::TakeoverDetection::Off as i32
                 && (args.dry_inject
@@ -583,18 +588,34 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                 let now = now_ms(started);
                 watchdog.on_frame(now);
                 released_after_silence = false;
-                let Some(message) = frame.msg.as_ref() else {
+                let Some(message) = frame.msg else {
                     send_error(link, "EMPTY_FRAME", "AgentFrame with no message").await?;
                     continue;
                 };
-                if let Msg::DisplayMark(mark) = message {
+                if let Msg::DisplayMark(ref mark) = message {
                     marks.submit(mark, backend, &displays, link.sender());
+                } else if let Msg::KeyboardCommand(command) = message {
+                    let receiving=held_lease.receiver && deadline.as_ref().is_some_and(|(due,_)| *due>Instant::now());
+                    if held_lease.matches(&command.lease_id)
+                        && (receiving || held_lease.source_kind==Some(input_model::CaptureKind::Remote)) {
+                        if let Some(driver)=crate::keyboard::Driver::select(backend,ready) {
+                            held_lease.keyboard.start(driver,command,receiving);
+                        }
+                    }
                 } else if let Some(stop) = handle_message(
-                    link, backend, ready, message, &mut deadline, &mut self_timeout,
+                    link, backend, ready, &message, &mut deadline, &mut self_timeout,
                     &mut held_lease, &mut batch, &mut displays, &mut repeat,
                     &mut clipboard, dev_capture_injected, &mut injection_metrics, now,
                 ).await? {
                     return Ok(stop);
+                }
+            }
+            completed = held_lease.keyboard.finished(), if held_lease.keyboard.running() => {
+                if let Some(result)=completed {
+                    if let Some(display)=result.different_on {
+                        marks.language(backend, &displays,&display,result.reading.language=="ru",link.sender());
+                    }
+                    link.sender().try_cosmetic(Msg::KeyboardReading(result.reading));
                 }
             }
             finished = clipboard.finished(), if clipboard.active.is_some() => {
@@ -1137,6 +1158,14 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                 )
                 .await?;
                 return Ok(None);
+            }
+            if events.iter().any(|e| {
+                matches!(
+                    e,
+                    input_model::InputEvent::Key { .. } | input_model::InputEvent::Button { .. }
+                )
+            }) {
+                held_lease.keyboard.stop();
             }
             held_lease.last_seq = inject.input_batch_seq;
             let inject_started = Instant::now();

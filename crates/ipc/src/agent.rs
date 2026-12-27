@@ -31,6 +31,11 @@ pub const DISPLAY_MARK: &str = "DISPLAY_MARK";
 /// Can distinguish local physical activity from our own injected input.
 pub const WATCH_ACTIVITY: &str = "WATCH_ACTIVITY";
 
+/// Can inspect the active keyboard language. Changing it still needs local consent.
+pub const KEYBOARD_LANGUAGE: &str = "KEYBOARD_LANGUAGE";
+/// Can inspect and directly request a verified Caps/Num modifier state.
+pub const KEYBOARD_LOCKS: &str = "KEYBOARD_LOCKS";
+
 /// The EIS sender ended, as opposed to a transient capture deactivation.
 pub const PORTAL_INJECTION_LOST: &str = "PORTAL_INJECTION_LOST";
 

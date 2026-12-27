@@ -94,6 +94,7 @@ fn recovery_accepts_only_release_keys_and_shutdown() {
             agent_frame::Msg::ReleaseSession(ReleaseSession::default()),
             agent_frame::Msg::ReleaseKeys(ReleaseKeys::default()),
             agent_frame::Msg::QueryDisplays(QueryDisplays {}),
+            agent_frame::Msg::KeyboardCommand(protocol::ipc::KeyboardCommand::default()),
             agent_frame::Msg::WatchActivity(protocol::ipc::WatchActivity {
                 generation: 1,
                 threshold_px: 12,

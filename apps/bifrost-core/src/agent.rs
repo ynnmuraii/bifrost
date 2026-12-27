@@ -597,6 +597,12 @@ impl Supervisor {
         self.link.is_some()
     }
 
+    pub(crate) fn try_keyboard(&self, command: protocol::ipc::KeyboardCommand) -> bool {
+        self.link
+            .as_ref()
+            .is_some_and(|link| link.sender().try_cosmetic(Msg::KeyboardCommand(command)))
+    }
+
     pub(crate) fn try_mark(&self, mark: protocol::ipc::DisplayMark) -> bool {
         self.link
             .as_ref()

@@ -331,7 +331,11 @@ impl Session {
                 ipc::GuiFeature::PauseClipboard as i32,
                 ipc::GuiFeature::HistorySearch as i32,
                 ipc::GuiFeature::ActivityOwnership as i32,
+                ipc::GuiFeature::Keyboard as i32,
             ],
+            keyboard: Some(self.keyboard.preference()),
+            keyboard_available: self.keyboard.available,
+            keyboard_locks_available: self.keyboard.locks_available,
             follow_activity: self.activity.enabled,
             activity_available: self.activity_available(),
             role: if self.router.is_owner() {
@@ -902,6 +906,20 @@ impl Session {
                 );
             }
             Msg::SetPointer(request) => self.set_pointer(request_id, connection_id, out, request),
+            Msg::SetKeyboard(pref) => match self.keyboard.edit(&pref) {
+                Some(edit) => self.save_preference(request_id, out, edit),
+                None => {
+                    answer(
+                        &out,
+                        request_id,
+                        Msg::OpResult(ipc::OpResult {
+                            ok: false,
+                            error_code: "KEYBOARD_UNAVAILABLE".into(),
+                        }),
+                    )
+                    .await
+                }
+            },
             Msg::SetActivityOwnership(request) => {
                 if request.enabled && !self.activity_available() {
                     answer(

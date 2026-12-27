@@ -840,6 +840,19 @@ impl LinkHandle {
         self.admit(self.queue.push(Outbound::AudioControl(message)))
     }
 
+    /// The new lease never waits for a layout operation, even under pressure.
+    pub fn send_keyboard(
+        &self,
+        lease: [u8; 16],
+        hint: wire::KeyboardHint,
+    ) -> Result<(), TransportError> {
+        self.queue.push(Outbound::Keyboard { lease, hint })
+    }
+
+    pub fn supports_keyboard(&self) -> bool {
+        self.queue.keyboard_allowed()
+    }
+
     /// Nonfatal and replaceable, like the short-lived mark itself.
     pub fn send_screen_cue(&self, cue: wire::ScreenCue) -> Result<(), TransportError> {
         self.queue.push(Outbound::ScreenCue(cue))
@@ -1722,6 +1735,7 @@ impl LinkState {
                     return Ok(());
                 }
             }
+            Some(wire::envelope::Payload::KeyboardHint(_)) if !queue.keyboard_allowed() => return Ok(()),
             Some(wire::envelope::Payload::ScreenCue(_)) if !queue.cue_allowed() => return Ok(()),
             Some(wire::envelope::Payload::WorkspaceInfo(_)) if !queue.workspace_allowed() => {
                 return Ok(());
@@ -2141,6 +2155,14 @@ async fn write_intent<W: AsyncWrite + Unpin>(
                     .to_envelope(state.tx_seq, &state.connection_id)
                     .map_err(|e| TransportError::Protocol(e.to_string()))?;
                 state.tx_seq += 1;
+                envelope
+            }
+            Outbound::Keyboard { lease, hint } => {
+                if !queue.keyboard_allowed() {
+                    return Ok(());
+                }
+                let mut envelope = state.envelope(wire::envelope::Payload::KeyboardHint(hint));
+                envelope.lease_id = lease.to_vec();
                 envelope
             }
             Outbound::ScreenCue(cue) => {

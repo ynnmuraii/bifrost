@@ -45,6 +45,7 @@ mod edges;
 /// The GUI's half of the session: `GuiFrame` requests and the events pushed to the window.
 mod gui;
 pub(crate) mod hotkeys;
+mod keyboard;
 mod pair_requests;
 /// The pairing window and its ceremonies (ALPN `pair/1` on the link listener).
 mod pairing;
@@ -765,6 +766,7 @@ pub struct Session {
     portal_state: String,
     /// The receiver's active keyboard layout while a lease is remote (`ActiveLayout`).
     active_layout: String,
+    keyboard: keyboard::Keyboard,
     /// The last pairing refusal, for `Status.last_error_code`.
     pairing_error: Option<String>,
     /// Latest authenticated remote removal, replayed to the GUI with a deduplication id.
@@ -953,6 +955,7 @@ impl Session {
             capabilities,
             portal_state: String::new(),
             active_layout: String::new(),
+            keyboard: keyboard::Keyboard::default(),
             last_agent_inject_log: None,
             last_input_flow_log: None,
             pairing_error: None,
@@ -1686,6 +1689,9 @@ impl Session {
         if self.trial.is_some() {
             self.observe_trial_input(&input, now);
         }
+        if self.router.lease().receiver().is_none() {
+            self.keyboard.entry(&input);
+        }
         let phase = self.router.focus();
         match &input {
             fr::Input::Local(fr::LocalInput::Emergency | fr::LocalInput::SuspendOrLock) => {
@@ -1733,6 +1739,9 @@ impl Session {
         }
         // Boxed: `apply` reaches `feed` again through the agent-loss path.
         Box::pin(self.apply(outputs)).await;
+        if phase != self.router.focus() {
+            self.keyboard_crossing().await;
+        }
         #[cfg(feature = "audio")]
         if let Some(audio) = &self.audio {
             audio.focus(committed_audio_focus(&self.router, self.node_id));
@@ -2304,15 +2313,20 @@ impl Session {
                 );
             }
             LayoutMessage::ActiveLayout(layout) => {
-                // The receiver's keyboard layout, for the GUI («печать идёт на <ПК>, раскладка
-                // <xx>»); nothing in the input path depends on it.
-                tracing::info!(
-                    peer = %from,
-                    layout_id = layout.layout_id.as_str(),
-                    revision = layout.layout_revision,
-                    "receiver layout"
-                );
-                self.active_layout = layout.layout_id.clone();
+                // Legacy observations can label only their own active receiver.
+                // Never use this unscoped label to change a local keyboard.
+                if self.router.is_owner()
+                    && self
+                        .remote_input_lease()
+                        .is_some_and(|(peer, _)| peer == from)
+                    && (1..=64).contains(&layout.layout_id.len())
+                    && layout
+                        .layout_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_().".contains(&b))
+                {
+                    self.active_layout = layout.layout_id;
+                }
             }
         }
     }
@@ -3215,6 +3229,9 @@ impl Session {
                     transport::convert::Inbound::Unpaired(notice) => {
                         self.receive_unpaired(peer, notice).await;
                     }
+                    transport::convert::Inbound::Keyboard { lease, hint } => {
+                        self.receive_keyboard(peer, lease, hint)
+                    }
                     transport::convert::Inbound::ScreenCue { cue, connection_id } => {
                         self.receive_cue(peer, connection_id, cue).await;
                     }
@@ -3480,6 +3497,7 @@ impl Session {
     }
 
     async fn publish_local_hello(&mut self) {
+        self.keyboard.publish(&mut self.local_hello.capabilities);
         #[cfg(feature = "audio")]
         if let Some(audio) = &mut self.audio {
             audio
@@ -3798,6 +3816,10 @@ impl Session {
             return Ok(());
         };
         match &message {
+            Msg::KeyboardReading(reading) => {
+                self.keyboard_reading(reading).await;
+                return Ok(());
+            }
             Msg::LocalActivity(report) => {
                 self.on_activity(report).await;
                 return Ok(());
@@ -3908,6 +3930,14 @@ impl Session {
             }
         }
         if let Msg::Ready(ready) = &message {
+            self.keyboard.available = ready
+                .capabilities
+                .iter()
+                .any(|name| name == ipc::agent::KEYBOARD_LANGUAGE);
+            self.keyboard.locks_available = ready
+                .capabilities
+                .iter()
+                .any(|name| name == ipc::agent::KEYBOARD_LOCKS);
             self.adopt_agent_capabilities(&ready.capabilities).await;
             self.activity.supported = ready
                 .capabilities
@@ -4835,6 +4865,13 @@ impl Session {
         self.game_guard_logged = false;
         self.fail_clipboard_applies().await;
         self.agent_lost_reported = true;
+        self.keyboard.reset();
+        self.active_layout.clear();
+        if self.keyboard.available {
+            self.keyboard.available = false;
+            self.keyboard.locks_available = false;
+            self.publish_local_hello().await;
+        }
         if self.capabilities.image_clipboard {
             let capabilities: Vec<String> = self
                 .capabilities

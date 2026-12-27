@@ -109,6 +109,15 @@ closed_enum! {
 }
 
 closed_enum! {
+    /// Local participation in keyboard language hints at handoff.
+    pub enum KeyboardMode {
+        Independent => "independent",
+        Indicate => "indicate",
+        Share => "share",
+    } default Independent
+}
+
+closed_enum! {
     /// `input.repeat_mode`: which side generates keyboard auto-repeat.
     pub enum RepeatMode {
         ReceiverNative => "receiver_native",
@@ -1007,6 +1016,10 @@ pub struct InputConfig {
     /// Ask for ownership on fresh local activity, never grant it implicitly.
     #[serde(default)]
     pub follow_activity: bool,
+    #[serde(default)]
+    pub keyboard_mode: KeyboardMode,
+    #[serde(default)]
+    pub share_locks: bool,
     /// Which side generates auto-repeat.
     #[serde(default)]
     pub repeat_mode: RepeatMode,
@@ -1030,6 +1043,8 @@ impl Default for InputConfig {
             edge_hysteresis_px: default_edge_hysteresis_px(),
             takeover_threshold_px: default_takeover_threshold_px(),
             follow_activity: false,
+            keyboard_mode: KeyboardMode::Independent,
+            share_locks: false,
             repeat_mode: RepeatMode::default(),
             require_emergency_hotkey: true,
             takeover_detection: TakeoverDetection::default(),

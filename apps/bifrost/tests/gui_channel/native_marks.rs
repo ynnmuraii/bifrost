@@ -49,6 +49,22 @@ fn two_isolated_x_servers_confirm_guides_without_a_lease_then_find_the_active_po
     h.wait_linked();
     h.a.stop();
     h.b.stop();
+    let languages = var("BIFROST_X11_LANGUAGE_MATRIX").as_deref() == Ok("paired");
+    if languages {
+        for (display, auth, groups) in [
+            (&primary, var("XAUTHORITY").unwrap(), "ru,us"),
+            (&secondary, var("BIFROST_SECOND_XAUTH").unwrap(), "us,ru"),
+        ] {
+            assert!(display.starts_with(':') && std::path::Path::new(&auth).is_file());
+            assert!(Command::new("setxkbmap")
+                .env("DISPLAY", display)
+                .env("XAUTHORITY", auth)
+                .args(["-layout", groups])
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
     let mut first = start(&h.a, &primary, &var("XAUTHORITY").unwrap());
     let mut second = start(&h.b, &secondary, &var("BIFROST_SECOND_XAUTH").unwrap());
     // A restarted source can remember its id while its new claim is still pending.
@@ -172,6 +188,54 @@ fn two_isolated_x_servers_confirm_guides_without_a_lease_then_find_the_active_po
     find(&mut left);
     assert_eq!(left.status().active_peer_node_id, h.b.id);
     h.return_to_local();
+    if languages {
+        let set = |ui: &mut Window, mode: &str, locks| {
+            let pref = ipc::KeyboardPreference {
+                mode: mode.into(),
+                locks,
+            };
+            let reply = ui.request(Msg::SetKeyboard(pref.clone()));
+            assert!(matches!(reply,Msg::OpResult(ref r) if r.ok), "{reply:?}");
+            assert_eq!(ui.status().keyboard, Some(pref));
+        };
+        for ui in [&mut left, &mut right] {
+            let status = ui.status();
+            assert!(status.keyboard_available && status.keyboard_locks_available);
+            assert_eq!(status.keyboard.unwrap().mode, "independent");
+            assert!(status.active_layout.is_empty());
+            assert!(
+                matches!(ui.request(Msg::SetKeyboard(ipc::KeyboardPreference{mode:"indicate".into(),locks:true})), Msg::OpResult(r) if !r.ok)
+            );
+        }
+        // Both X servers start at group zero but list their physical layouts
+        // in opposite order. Mirroring the group index would fail this test.
+        for (source, receiver, expected) in [
+            ("indicate", "share", "en"),
+            ("share", "indicate", "en"),
+            ("share", "share", "ru"),
+        ] {
+            set(&mut left, source, source == "share");
+            set(&mut right, receiver, receiver == "share");
+            h.a.switch(&h.b.id).unwrap();
+            h.b.wait_for("keyboard target active", super::DEADLINE, |s| {
+                s.focus == "Remote"
+            })
+            .unwrap();
+            if left.status().active_layout != expected {
+                left.wait_event("receiver keyboard readback", |m| match m {
+                    Msg::Status(s) if s.focus == "REMOTE" && s.active_layout == expected => {
+                        Some(())
+                    }
+                    _ => None,
+                });
+            }
+            assert_eq!(left.status().active_layout, expected);
+            h.return_to_local();
+            assert!(left.status().active_layout.is_empty());
+        }
+        set(&mut right, "independent", false);
+        assert!(!right.status().keyboard.unwrap().locks);
+    }
     h.a.ctl("quit").unwrap();
     h.b.ctl("quit").unwrap();
     assert!(first.0.wait().unwrap().success());

@@ -155,11 +155,14 @@ pub struct AgentSender {
 }
 
 impl AgentSender {
-    /// Optional overlay traffic must never delay an input or watchdog decision.
+    /// Optional desktop feedback must never delay an input or watchdog decision.
     pub fn try_cosmetic(&self, message: agent_frame::Msg) -> bool {
         matches!(
             &message,
-            agent_frame::Msg::DisplayMark(_) | agent_frame::Msg::MarkResult(_)
+            agent_frame::Msg::DisplayMark(_)
+                | agent_frame::Msg::MarkResult(_)
+                | agent_frame::Msg::KeyboardCommand(_)
+                | agent_frame::Msg::KeyboardReading(_)
         ) && self.control.try_send(message).is_ok()
     }
 

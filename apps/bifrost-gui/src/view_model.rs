@@ -25,7 +25,7 @@
 /// ever happens in drawing code. `StopCore` asks the core to stop itself, so it also works for
 /// a service started elsewhere; only a timed-out request may use the pid this window started.
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ::ipc::transport::Endpoint;
@@ -253,6 +253,7 @@ pub enum Request {
     Pointer(ipc::PointerOperation),
     EdgeRule,
     ActivityOwnership,
+    Keyboard,
     PauseEdges,
     PauseClipboard,
     QuitDesktop,
@@ -330,6 +331,7 @@ impl Request {
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
             Request::ActivityOwnership => text(lang, Key::ActivitySource),
+            Request::Keyboard => text(lang, Key::InputLanguage),
             Request::PauseEdges => text(lang, Key::PauseCrossings),
             Request::PauseClipboard => text(lang, Key::PauseClipboard),
             Request::QuitDesktop => text(lang, Key::QuitDesktop),
@@ -461,8 +463,6 @@ pub struct LocalConfig {
     pub discovery_enabled: bool,
     /// `[pairing].accept_requests`, until core publishes authoritative status.
     pub accept_pairing_requests: bool,
-    /// `Paths::config_file()`, so a user can be told which file is being shown.
-    pub config_file: PathBuf,
     /// `Paths::state_dir()`, where `ExportDiagnostics` writes.
     pub state_dir: PathBuf,
     /// The directories the window resolved, when it resolved them.
@@ -489,7 +489,6 @@ impl Default for LocalConfig {
             automatic_lan: false,
             discovery_enabled: true,
             accept_pairing_requests: true,
-            config_file: PathBuf::new(),
             state_dir: PathBuf::new(),
             paths: None,
             config_was_missing: false,
@@ -504,7 +503,6 @@ impl LocalConfig {
         let lang = Lang::from_system();
         let file = paths.config_file();
         let mut config = LocalConfig {
-            config_file: file.clone(),
             state_dir: paths.state_dir().to_path_buf(),
             paths: Some(paths.clone()),
             ..LocalConfig::default()
@@ -2202,7 +2200,8 @@ impl ViewModel {
             // A toggle shows its own state; a sentence under it says nothing new.
             if !matches!(
                 request,
-                Request::ActivityOwnership
+                Request::Keyboard
+                    | Request::ActivityOwnership
                     | Request::PauseEdges
                     | Request::PauseClipboard
                     | Request::QuitDesktop
@@ -2259,6 +2258,7 @@ impl ViewModel {
                         .push((id, Msg::GetClipboardHistory(ipc::GetClipboardHistory {})));
                 }
                 Request::SetClipboardPolicy
+                | Request::Keyboard
                 | Request::ActivityOwnership
                 | Request::PauseEdges
                 | Request::PauseClipboard
@@ -2729,18 +2729,6 @@ impl ViewModel {
         ))
     }
 
-    /// «Открыть файл настроек»: `config.toml` in the system's editor; a failure is a toast.
-    pub fn open_config_file(&mut self) {
-        let lang = self.look.language;
-        if let Err(why) = open_in_editor(&self.config.config_file) {
-            self.set_outcome(Outcome::failed(fill(
-                lang,
-                Key::CouldNotOpenTheSettingsFile,
-                &[&short_error(&why)],
-            )));
-        }
-    }
-
     /// Appends a line to the window's log.
     pub fn push_log(&mut self, line: impl Into<String>) {
         self.log.push_back(line.into());
@@ -3134,6 +3122,7 @@ pub enum Action {
     RenameComputer(String),
     SetEdgeRule(ipc::SetEdgeRule),
     SetActivityOwnership(bool),
+    SetKeyboard(ipc::KeyboardPreference),
     PauseEdges(u32),
     PauseClipboard(u32),
     QuitDesktop,
@@ -3299,8 +3288,6 @@ pub enum Action {
     /// A drag was cut short (focus lost, the pointer left the window): nothing is saved and the
     /// computer goes back.
     CancelDrag,
-    /// Open `config.toml` in the system's default editor.
-    OpenConfigFile,
     /// The line of «Подключиться по адресу».
     SetAddress(String),
     /// Open or close the fingerprints under the code (ADR-010).
@@ -3391,6 +3378,7 @@ impl Action {
             ),
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
             Action::SetEdgeRule(edit) => (Request::EdgeRule, Msg::SetEdgeRule(edit.clone())),
+            Action::SetKeyboard(pref) => (Request::Keyboard, Msg::SetKeyboard(pref.clone())),
             Action::SetActivityOwnership(enabled) => (
                 Request::ActivityOwnership,
                 Msg::SetActivityOwnership(ipc::SetActivityOwnership { enabled: *enabled }),
@@ -3741,7 +3729,6 @@ impl Bridge {
                 }
                 Err(error) => self.view.settings.autostart_error = Some(error.to_string()),
             },
-            Action::OpenConfigFile => self.view.open_config_file(),
             // «Применить» has already written the file above (`local`), and a saved address
             // is not in use until the core that reads it is the fresh one.
             Action::ApplyLanAddress
@@ -4388,30 +4375,6 @@ fn own_program() -> PathBuf {
     })
 }
 
-/// Opens `file` in the system's default editor: `explorer` on Windows, `xdg-open` on Linux.
-pub fn open_in_editor(file: &Path) -> Result<(), String> {
-    let lang = Lang::from_system();
-    if file.as_os_str().is_empty() || !file.exists() {
-        return Err(text(lang, Key::TheSettingsFileWasNotFound).to_owned());
-    }
-    let opener = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let mut child = std::process::Command::new(opener)
-        .arg(file)
-        .spawn()
-        .map_err(|error| format!("{opener}: {error}"))?;
-    // Reaped on a thread of its own: the editor outlives the click, the zombie must not.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
 /// Stops the core process this window started, by the pid [`StartedCore`] names.
 ///
 /// Windows has no signals, so it is `taskkill /PID <pid> /F` — the documented way to stop a
@@ -4785,6 +4748,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::SetPointer(_) => "SetPointer",
         Msg::SetEdgeRule(_) => "SetEdgeRule",
         Msg::SetActivityOwnership(_) => "SetActivityOwnership",
+        Msg::SetKeyboard(_) => "SetKeyboard",
         Msg::QuitDesktop(_) => "QuitDesktop",
         Msg::PauseEdges(_) => "PauseEdges",
         Msg::PauseClipboard(_) => "PauseClipboard",
@@ -4913,7 +4877,8 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::CheckCrossing => request.label(lang).to_owned(),
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
-        Request::ActivityOwnership
+        Request::Keyboard
+        | Request::ActivityOwnership
         | Request::PauseEdges
         | Request::PauseClipboard
         | Request::QuitDesktop => request.label(lang).to_owned(),
@@ -4959,6 +4924,9 @@ fn failure_text(lang: Lang, request: Request, code: &str) -> String {
             if matches!(code, "AGENT_UNAVAILABLE" | "CLIPBOARD_DISABLED") =>
         {
             text(lang, Key::ThisSystemCannotCarryTheClipboard).into()
+        }
+        Request::Keyboard if code == "KEYBOARD_UNAVAILABLE" => {
+            text(lang, Key::LanguageUnavailable).to_owned()
         }
         Request::ActivityOwnership if code == "ACTIVITY_UNAVAILABLE" => {
             text(lang, Key::ActivityBlocked).to_owned()

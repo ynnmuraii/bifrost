@@ -29,6 +29,7 @@ mod cues;
 mod displays;
 mod events;
 mod game_guard;
+mod keyboard;
 mod launch;
 pub mod netguard;
 mod repeat;

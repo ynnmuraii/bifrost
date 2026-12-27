@@ -279,30 +279,16 @@ fn draw_contents(
                 .layout(Layout::top_down(Align::Min)),
         );
         foot.set_clip_rect(footer_rect.intersect(reveal).intersect(full));
-        footer(&mut foot, pal, |ui| match modal {
-            Modal::Pairs => {
-                act(
-                    ui,
-                    pal,
-                    text(lang, Key::OpenThePairingWindow2),
-                    Kind::Hot,
-                    vm.connection.is_connected(),
-                    actions,
-                    || Action::StartPairing { window_s: 120 },
-                );
-            }
-            Modal::Keys => {
-                act(
-                    ui,
-                    pal,
-                    text(lang, Key::OpenTheSettingsFile),
-                    Kind::Solid,
-                    true,
-                    actions,
-                    || Action::OpenConfigFile,
-                );
-            }
-            Modal::Clip | Modal::Diag | Modal::Settings | Modal::Appearance | Modal::Audio => {}
+        footer(&mut foot, pal, |ui| {
+            act(
+                ui,
+                pal,
+                text(lang, Key::OpenThePairingWindow2),
+                Kind::Hot,
+                vm.connection.is_connected(),
+                actions,
+                || Action::StartPairing { window_s: 120 },
+            );
         });
     }
     let measured = header_h + used.content_size.y + foot_h;
@@ -313,9 +299,8 @@ fn draw_contents(
     relabel
 }
 
-/// Whether a dialog has a footer: only the two whose footer carries an action of their own.
 fn has_footer(modal: Modal) -> bool {
-    matches!(modal, Modal::Pairs | Modal::Keys)
+    modal == Modal::Pairs
 }
 
 /// Keep the same icon and label as the section's launcher.
@@ -755,6 +740,78 @@ fn pairs_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Ve
     }
 }
 
+fn keyboard_language(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
+    use protocol::ipc::{GuiFeature, KeyboardPreference};
+    let Some(status) = vm
+        .status
+        .as_ref()
+        .filter(|_| vm.gui_has(GuiFeature::Keyboard))
+    else {
+        return;
+    };
+    let Some(pref) = status.keyboard.as_ref() else {
+        return;
+    };
+    let lang = vm.look.language;
+    settings_row(ui, pal, text(lang, Key::InputLanguage), false, |ui| {
+        let modes = ["independent", "indicate", "share"];
+        let current = modes.iter().position(|m| *m == pref.mode).unwrap_or(0);
+        if status.keyboard_available {
+            ui.add_enabled_ui(vm.connection.is_connected(), |ui| {
+                if let Some(i) = widgets::seg(
+                    ui,
+                    pal,
+                    &[
+                        text(lang, Key::SeparateLanguages),
+                        text(lang, Key::IndicateLanguage),
+                        text(lang, Key::ShareLanguage),
+                    ],
+                    current,
+                ) {
+                    actions.push(Action::SetKeyboard(KeyboardPreference {
+                        mode: modes[i].into(),
+                        locks: false,
+                    }));
+                }
+                if current == 2 && (status.keyboard_locks_available || pref.locks) {
+                    let mut locks = pref.locks;
+                    if ui
+                        .checkbox(&mut locks, text(lang, Key::ShareLockState))
+                        .changed()
+                    {
+                        actions.push(Action::SetKeyboard(KeyboardPreference {
+                            mode: pref.mode.clone(),
+                            locks,
+                        }));
+                    }
+                }
+            });
+        } else if current != 0
+            && widgets::button(
+                ui,
+                pal,
+                text(lang, Key::SeparateLanguages),
+                Kind::Plain,
+                vm.connection.is_connected(),
+            )
+            .clicked()
+        {
+            actions.push(Action::SetKeyboard(KeyboardPreference {
+                mode: modes[0].into(),
+                locks: false,
+            }));
+        }
+        let help = match current {
+            _ if !status.keyboard_available => Key::LanguageUnavailable,
+            1 => Key::IndicateLanguageHelp,
+            2 if status.backend == "platform-wayland" => Key::KwinLanguageHelp,
+            2 => Key::ShareLanguageHelp,
+            _ => Key::SeparateLanguagesHelp,
+        };
+        widgets::hint(ui, pal, text(lang, help));
+    });
+}
+
 fn keys_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
     use crate::view_model::hotkeys::{self, Editor, ROWS};
     let lang = vm.look.language;
@@ -793,6 +850,7 @@ fn keys_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
             );
         });
     }
+    keyboard_language(ui, pal, vm, actions);
     let id = egui::Id::new("hotkey-editor");
     let mut editor = ui
         .ctx()

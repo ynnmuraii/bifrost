@@ -1402,6 +1402,40 @@ fn settings_version_is_a_padded_bottom_row_in_both_languages_and_themes() {
 }
 
 #[test]
+fn keyboard_preferences_are_local_and_sharing_never_enables_locks_by_default() {
+    use ui_text::{text, Key};
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        vm.local(&Action::ToggleModal(Modal::Keys));
+        let mut h = Harness::new();
+        let frame = h.settle(&vm, false);
+        assert!(!shows(&frame, text(lang, Key::ShareLockState)));
+        let at = text_position(&mut h, &vm, text(lang, Key::ShareLanguage));
+        let request = protocol::ipc::KeyboardPreference {
+            mode: "share".into(),
+            locks: false,
+        };
+        assert_eq!(
+            h.frame(&vm, false, SIZE, click_at(at)).output.actions,
+            vec![Action::SetKeyboard(request.clone())]
+        );
+        let status = vm.status.as_mut().unwrap();
+        status.keyboard = Some(request);
+        status.keyboard_locks_available = true;
+        assert!(shows(
+            &h.settle(&vm, false),
+            text(lang, Key::ShareLockState)
+        ));
+        vm.status.as_mut().unwrap().keyboard_available = false;
+        let frame = h.settle(&vm, false);
+        assert!(shows(&frame, text(lang, Key::LanguageUnavailable)));
+        assert!(!shows(&frame, text(lang, Key::ShareLockState)));
+    }
+}
+
+#[test]
 fn activity_mode_needs_a_capable_source_and_an_explicit_action() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         let mut vm = connected();
@@ -1782,13 +1816,7 @@ fn every_modal_shows_its_own_real_data() {
         (
             Modal::Keys,
             // The emergency chord is the one `Status` carries, key by key.
-            &[
-                "Клавиши",
-                "АВАРИЙНАЯ",
-                "F12",
-                "Shift",
-                "Открыть файл настроек",
-            ],
+            &["Клавиши", "АВАРИЙНАЯ", "F12", "Shift", "ЯЗЫК ВВОДА"],
         ),
         (Modal::Clip, &["Буфер обмена", "Включён", "Только текст"]),
         (
