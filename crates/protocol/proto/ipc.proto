@@ -399,6 +399,9 @@ message GuiFrame {
     ClipboardMatches clipboard_matches = 90;
     SetActivityOwnership set_activity_ownership = 91;
     KeyboardPreference set_keyboard = 92;
+    SetFiles set_files = 93;
+    SendFile send_file = 94;
+    FileDecision file_decision = 95;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -450,6 +453,7 @@ enum GuiFeature {
   GUI_FEATURE_HISTORY_SEARCH = 10;
   GUI_FEATURE_ACTIVITY_OWNERSHIP = 11;
   GUI_FEATURE_KEYBOARD = 12;
+  GUI_FEATURE_FILES = 13;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -483,6 +487,42 @@ message EdgePolicy {
 message SetEdgeRule { string link_id = 1; uint64 revision = 2; bytes author = 3; EdgePolicy policy = 4; }
 message SetActivityOwnership { bool enabled = 1; }
 message KeyboardPreference { string mode = 1; bool locks = 2; } // independent, indicate, share
+message SetFiles { bool enabled = 1; }
+message SendFile { bytes peer_node_id = 1; string path = 2; } // local absolute UTF-8 path only
+message FileDecision { bytes handle = 1; FileChoice choice = 2; }
+enum FileChoice {
+  FILE_CHOICE_UNSPECIFIED = 0;
+  FILE_CHOICE_ACCEPT = 1;
+  FILE_CHOICE_DECLINE = 2;
+  FILE_CHOICE_CANCEL = 3;
+  FILE_CHOICE_DISMISS = 4;
+}
+enum FilePhase {
+  FILE_PHASE_UNSPECIFIED = 0;
+  FILE_PHASE_PREPARING = 1;
+  FILE_PHASE_OFFERED = 2;
+  FILE_PHASE_INCOMING = 3;
+  FILE_PHASE_OPENING = 4;
+  FILE_PHASE_SENDING = 5;
+  FILE_PHASE_RECEIVING = 6;
+  FILE_PHASE_CONFIRMING = 7;
+  FILE_PHASE_SENT = 8;
+  FILE_PHASE_SAVED = 9;
+  FILE_PHASE_DECLINED = 10;
+  FILE_PHASE_CANCELLED = 11;
+  FILE_PHASE_FAILED = 12;
+  FILE_PHASE_UNKNOWN = 13;
+}
+message FileTransfer {
+  bytes handle = 1; // generated locally, not the sender's offer ID
+  string peer_node_id = 2;
+  bool incoming = 3;
+  string name = 4;
+  uint64 size = 5;
+  uint64 processed = 6;
+  FilePhase phase = 7;
+  string error_code = 8;
+}
 
 message PauseEdges { uint32 minutes = 1; } // 5, 15, 30; 0 resumes. No config edits.
 message PauseClipboard { uint32 minutes = 1; } // 5, 15, 30; 0 resumes an existing pause only
@@ -612,6 +652,8 @@ message Status {
   KeyboardPreference keyboard = 55;
   bool keyboard_available = 56;
   bool keyboard_locks_available = 57;
+  bool files_enabled = 58;
+  FileTransfer file_transfer = 59;
 }
 message PendingUnpairNotice {
   string node_id = 1;
@@ -640,6 +682,7 @@ message MemberStatus {
   optional bool clipboard_enabled = 9; // live report, never a permission grant
   PointerProfile pointer_profile = 10; // last saved, independent of temporary trials
   uint32 pointer_trial_s = 11;
+  bool files_enabled = 12; // peer has opted in on this connection only
 }
 
 // Source-local observations only; never sent over the network.

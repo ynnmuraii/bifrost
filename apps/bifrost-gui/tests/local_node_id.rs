@@ -37,6 +37,7 @@ fn a_third_node_mesh_names_this_computer_from_the_local_id() {
         clipboard_enabled: None,
         pointer_profile: None,
         pointer_trial_s: 0,
+        files_enabled: false,
         node_id: OWNER.to_owned(),
         display_name: "htpc".to_owned(),
         online: true,

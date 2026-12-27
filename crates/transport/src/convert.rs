@@ -58,6 +58,7 @@ pub(crate) const IMPLEMENTED_CAPABILITIES: &[i32] = &[
     wire::Capability::WorkspaceInfo as i32,
     wire::Capability::ScreenCue as i32,
     wire::Capability::KeyboardHint as i32,
+    wire::Capability::FileTransfer as i32,
 ];
 
 /// A message that cannot be expressed on the wire.
@@ -392,6 +393,10 @@ pub enum Inbound {
     CapabilitiesChanged(Vec<i32>),
     /// Optional, non-authoritative metadata about this connection's sender.
     WorkspaceInfo(wire::WorkspaceInfo),
+    FileControl {
+        connection_id: [u8; 16],
+        control: wire::FileControl,
+    },
     Keyboard {
         lease: [u8; 16],
         hint: wire::KeyboardHint,
@@ -581,6 +586,20 @@ pub fn inbound_from_envelope(envelope: &wire::Envelope) -> Result<Inbound, Conve
                 return Err(ConvertError::Unsupported("update message carries a lease"));
             }
             Ok(Inbound::UpdateResult(result.clone()))
+        }
+        Some(Payload::FileControl(control)) => {
+            if !envelope.lease_id.is_empty() || !protocol::files::valid_control(control) {
+                return Err(ConvertError::Unsupported("invalid file metadata"));
+            }
+            let connection_id = envelope
+                .connection_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| ConvertError::Unsupported("invalid file connection"))?;
+            Ok(Inbound::FileControl {
+                connection_id,
+                control: control.clone(),
+            })
         }
         Some(Payload::KeyboardHint(hint)) => {
             let lease = lease_id_of(envelope)?
@@ -1325,6 +1344,7 @@ pub fn capabilities_from_wire(bits: &[i32]) -> fr::Capabilities {
             | WireCapability::WorkspaceInfo
             | WireCapability::ScreenCue
             | WireCapability::KeyboardHint
+            | WireCapability::FileTransfer
             | WireCapability::ClipboardSession => {}
         }
     }

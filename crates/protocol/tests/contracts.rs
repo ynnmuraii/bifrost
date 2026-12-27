@@ -236,6 +236,47 @@ fn framing_prefix_boundaries_on_every_channel() {
 }
 
 #[test]
+fn file_controls_do_not_grant_authority_to_an_old_peer_or_an_old_window() {
+    use prost::Message;
+    assert_eq!(wire::Capability::FileTransfer as i32, 30);
+    let old = ipc::Status::decode([0x28, 1].as_slice()).unwrap();
+    assert!(old.clipboard_enabled && !old.files_enabled && old.file_transfer.is_none());
+    let offer = wire::FileControl {
+        offer_id: vec![6; 16],
+        body: Some(wire::file_control::Body::Offer(wire::FileOffer {
+            name: "notes.txt".into(),
+            size: 32,
+            sha256: vec![2; 32],
+        })),
+    };
+    let envelope = wire::Envelope {
+        payload: Some(wire::envelope::Payload::FileControl(offer)),
+        ..Default::default()
+    };
+    assert_eq!(&envelope.encode_to_vec()[..2], &[0xfa, 3]);
+    round_trip(Channel::InputControl, envelope);
+    for msg in [
+        ipc::gui_frame::Msg::SetFiles(ipc::SetFiles { enabled: true }),
+        ipc::gui_frame::Msg::SendFile(ipc::SendFile {
+            peer_node_id: vec![3; 32],
+            path: "/in/test.txt".into(),
+        }),
+        ipc::gui_frame::Msg::FileDecision(ipc::FileDecision {
+            handle: vec![5; 16],
+            choice: ipc::FileChoice::Accept as i32,
+        }),
+    ] {
+        round_trip(
+            Channel::Ipc,
+            ipc::GuiFrame {
+                msg: Some(msg),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
 fn file_frames_carry_data_only_on_the_bounded_data_channel() {
     use wire::file_frame::Body;
     for body in [

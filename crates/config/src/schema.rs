@@ -203,6 +203,17 @@ impl Edge {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileConfig {
+    pub enabled: bool,
+}
+impl FileConfig {
+    fn is_default(&self) -> bool {
+        !self.enabled
+    }
+}
+
 /// The whole `config.toml` (`config_version = 2`).
 ///
 /// Unknown keys are rejected at any depth (`deny_unknown_fields`), and every
@@ -240,6 +251,9 @@ pub struct Config {
     /// `[clipboard]`.
     #[serde(default)]
     pub clipboard: ClipboardConfig,
+    /// File transfer has its own consent, independent of clipboard and pairing.
+    #[serde(default, skip_serializing_if = "FileConfig::is_default")]
+    pub files: FileConfig,
     /// Explicit opt-in audio preferences; omitted until configured.
     #[serde(default, skip_serializing_if = "crate::audio::AudioConfig::is_default")]
     pub audio: crate::audio::AudioConfig,
@@ -276,6 +290,7 @@ impl Default for Config {
             timing: TimingConfig::default(),
             input: InputConfig::default(),
             clipboard: ClipboardConfig::default(),
+            files: FileConfig::default(),
             audio: crate::audio::AudioConfig::default(),
             ui: UiConfig::default(),
             appearance: AppearanceConfig::default(),

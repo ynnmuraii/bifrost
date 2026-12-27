@@ -2,6 +2,20 @@
 //! rules on both systems: a valid offer stays unambiguous in either direction.
 use crate::{wire, MAX_FILE_BYTES};
 
+pub fn valid_control(c: &wire::FileControl) -> bool {
+    use wire::file_control::Body;
+    c.offer_id.len() == 16
+        && c.offer_id.iter().any(|b| *b != 0)
+        && match c.body.as_ref() {
+            Some(Body::Offer(offer)) => valid_offer(offer),
+            Some(Body::Grant(grant)) => valid_grant(grant),
+            Some(Body::Stop(status)) => {
+                wire::FileStop::try_from(*status).is_ok_and(|s| s != wire::FileStop::Unspecified)
+            }
+            None => false,
+        }
+}
+
 pub fn valid_name(name: &str) -> bool {
     if !(1..=180).contains(&name.len())
         || name.starts_with(['.', ' '])

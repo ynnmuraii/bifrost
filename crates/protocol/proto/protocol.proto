@@ -60,6 +60,7 @@ message Envelope {
     WorkspaceInfo workspace_info = 60; // own presentation only; bilateral WORKSPACE_INFO
     ScreenCue screen_cue = 61; // optional bilateral SCREEN_CUE; no text, targets or paths
     KeyboardHint keyboard_hint = 62; // optional bilateral KEYBOARD_HINT, active lease only
+    FileControl file_control = 63; // FILE_TRANSFER opt-in on both peers, metadata only
   }
 }
 
@@ -100,6 +101,7 @@ enum Capability {
   CAPABILITY_WORKSPACE_INFO = 27;
   CAPABILITY_SCREEN_CUE = 28;
   CAPABILITY_KEYBOARD_HINT = 29;
+  CAPABILITY_FILE_TRANSFER = 30;
 }
 
 enum SessionKind {
@@ -197,6 +199,21 @@ message ScreenCue {
     bytes locate_lease_id = 3; // current active receiving lease, exactly 16 bytes
     bool submitted = 4; // receipt from the remote overlay backend
   }
+}
+
+enum FileStop {
+  FILE_STOP_UNSPECIFIED = 0;
+  FILE_STOP_DECLINED = 1;
+  FILE_STOP_CANCELLED = 2;
+  FILE_STOP_FAILED = 3;
+  FILE_STOP_BUSY = 4;
+  FILE_STOP_EXISTS = 5;
+  FILE_STOP_LIMIT = 6;
+  FILE_STOP_CHANGED = 7;
+}
+message FileControl {
+  bytes offer_id = 1; // 16 new random bytes, scoped to this peer and connection
+  oneof body { FileOffer offer = 2; FileGrant grant = 3; FileStop stop = 4; }
 }
 
 // A fresh, short-lived, pinned TLS channel. No file data on the input link.

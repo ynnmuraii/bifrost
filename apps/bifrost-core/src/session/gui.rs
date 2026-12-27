@@ -292,6 +292,7 @@ impl Session {
                         .and_then(|info| info.clipboard_enabled),
                     pointer_profile: Some(self.pointer.saved(record.node_id).into()),
                     pointer_trial_s: self.pointer.remaining(record.node_id, self.now_ms()),
+                    files_enabled: connected && self.files.available(&record.node_id),
                     is_owner: owner == Some(record.node_id),
                     link_state: if connected { "READY" } else { "OFFLINE" }.to_owned(),
                     app_version: self
@@ -332,7 +333,10 @@ impl Session {
                 ipc::GuiFeature::HistorySearch as i32,
                 ipc::GuiFeature::ActivityOwnership as i32,
                 ipc::GuiFeature::Keyboard as i32,
+                ipc::GuiFeature::Files as i32,
             ],
+            files_enabled: self.files.enabled,
+            file_transfer: self.files.report(),
             keyboard: Some(self.keyboard.preference()),
             keyboard_available: self.keyboard.available,
             keyboard_locks_available: self.keyboard.locks_available,
@@ -906,6 +910,29 @@ impl Session {
                 );
             }
             Msg::SetPointer(request) => self.set_pointer(request_id, connection_id, out, request),
+            Msg::SetFiles(set) => {
+                if !set.enabled && request_id != 0 && self.pending_preference.is_none() {
+                    self.files.disable();
+                    self.publish_local_hello().await;
+                }
+                self.save_preference(request_id, out, super::workspace::Edit::Files(set.enabled));
+            }
+            Msg::SendFile(_) | Msg::FileDecision(_) => {
+                let result = match message {
+                    Msg::SendFile(send) if request_id != 0 => self.offer_file(send),
+                    Msg::FileDecision(decision) if request_id != 0 => self.file_decision(decision),
+                    _ => Err("BAD_REQUEST"),
+                };
+                answer(
+                    &out,
+                    request_id,
+                    Msg::OpResult(ipc::OpResult {
+                        ok: result.is_ok(),
+                        error_code: result.err().unwrap_or_default().into(),
+                    }),
+                )
+                .await;
+            }
             Msg::SetKeyboard(pref) => match self.keyboard.edit(&pref) {
                 Some(edit) => self.save_preference(request_id, out, edit),
                 None => {
@@ -1966,6 +1993,7 @@ impl Session {
         if node == self.node_id {
             return bad_request();
         }
+        self.files.lost_permission(node);
         #[cfg(feature = "audio")]
         if let Some(audio) = &self.audio {
             audio.revoke(node);
@@ -2006,6 +2034,7 @@ impl Session {
 
     /// Both removal paths share the same trust and stale-layout tombstones.
     async fn forget_peer(&mut self, node: NodeId) -> ipc::OpResult {
+        self.files.lost_permission(node);
         #[cfg(feature = "audio")]
         if let Some(audio) = &self.audio {
             audio.revoke(node);

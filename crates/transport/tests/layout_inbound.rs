@@ -30,6 +30,7 @@ fn round_trip(message: &LayoutMessage) -> LayoutMessage {
         Inbound::WorkspaceInfo(_) => panic!("expected layout, got workspace info"),
         Inbound::ScreenCue { .. } => panic!("expected layout, got screen cue"),
         Inbound::Keyboard { .. } => panic!("expected layout, got keyboard hint"),
+        Inbound::FileControl { .. } => panic!("expected layout, got file metadata"),
         Inbound::UpdateRequest(other) => panic!("expected layout, got update request: {other:?}"),
         Inbound::UpdateResult(other) => panic!("expected layout, got update result: {other:?}"),
         Inbound::ClipboardApplied(other) => panic!("expected layout, got clipboard ack: {other:?}"),

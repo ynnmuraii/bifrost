@@ -840,6 +840,16 @@ impl LinkHandle {
         self.admit(self.queue.push(Outbound::AudioControl(message)))
     }
 
+    pub fn send_file_control(&self, control: wire::FileControl) -> Result<(), TransportError> {
+        self.queue.push(Outbound::FileControl(control))
+    }
+    pub fn peer_files_enabled(&self) -> bool {
+        self.queue.peer_files()
+    }
+    pub fn files_allowed(&self) -> bool {
+        self.queue.files_allowed()
+    }
+
     /// The new lease never waits for a layout operation, even under pressure.
     pub fn send_keyboard(
         &self,
@@ -1735,6 +1745,7 @@ impl LinkState {
                     return Ok(());
                 }
             }
+            Some(wire::envelope::Payload::FileControl(_)) if !queue.files_allowed()=>return Ok(()),
             Some(wire::envelope::Payload::KeyboardHint(_)) if !queue.keyboard_allowed() => return Ok(()),
             Some(wire::envelope::Payload::ScreenCue(_)) if !queue.cue_allowed() => return Ok(()),
             Some(wire::envelope::Payload::WorkspaceInfo(_)) if !queue.workspace_allowed() => {
@@ -2156,6 +2167,12 @@ async fn write_intent<W: AsyncWrite + Unpin>(
                     .map_err(|e| TransportError::Protocol(e.to_string()))?;
                 state.tx_seq += 1;
                 envelope
+            }
+            Outbound::FileControl(control) => {
+                if !queue.files_allowed() {
+                    return Ok(());
+                }
+                state.envelope(wire::envelope::Payload::FileControl(control))
             }
             Outbound::Keyboard { lease, hint } => {
                 if !queue.keyboard_allowed() {

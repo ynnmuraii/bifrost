@@ -21,6 +21,8 @@
 mod common;
 #[path = "gui_channel/edge_rules.rs"]
 mod edge_rules;
+#[path = "gui_channel/files.rs"]
+mod files;
 #[cfg(target_os = "linux")]
 #[path = "gui_channel/native_marks.rs"]
 mod native_marks;
@@ -662,7 +664,7 @@ fn activity_transfers_control_in_both_directions_only_when_explicitly_enabled() 
     assert!(a.status().activity_available && b.status().activity_available);
     enable(&mut b, true);
     assert!(
-        config::Config::load(&h.b.root.join("config/config.toml"))
+        config::Config::load(h.b.root.join("config/config.toml"))
             .unwrap()
             .input
             .follow_activity

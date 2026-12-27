@@ -74,6 +74,9 @@ mode = "auto"                       # auto | always | off; Wayland: ручной
 block_apps = []                      # до 64 exe basename/WM_CLASS, до 128 bytes, без путей
 allow_apps = []                      # приоритет над block_apps в auto
 
+[files]
+enabled = false                      # только с согласия на обоих компьютерах и подтверждением каждого файла
+
 [clipboard]
 enabled = false                      # opt-in на обеих сторонах; на Wayland доступен только пока жива портальная сессия
 # Метки секретов всегда запрещают передачу. Старый skip_secret_marked не даёт разрешений.

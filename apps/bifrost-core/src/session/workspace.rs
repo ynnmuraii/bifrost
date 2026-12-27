@@ -12,6 +12,7 @@ pub(super) enum Edit {
     Pointer(NodeId, config::PointerProfile),
     Edge(Box<config::edge::Rule>),
     Activity(bool),
+    Files(bool),
     Keyboard(config::KeyboardMode, bool),
 }
 
@@ -20,6 +21,7 @@ impl Edit {
         match self {
             Self::Rename(name) => config.node.display_name.clone_from(name),
             Self::Activity(enabled) => config.input.follow_activity = *enabled,
+            Self::Files(enabled) => config.files.enabled = *enabled,
             Self::Keyboard(mode, locks) => {
                 config.input.keyboard_mode = *mode;
                 config.input.share_locks = *locks;
@@ -67,9 +69,11 @@ impl Session {
             let path = self.paths.config_file();
             let error = match &edit {
                 Edit::Rename(_) => "RENAME_WRITE",
-                Edit::Pointer(..) | Edit::Edge(_) | Edit::Activity(_) | Edit::Keyboard(..) => {
-                    "CONFIG_SAVE_FAILED"
-                }
+                Edit::Pointer(..)
+                | Edit::Edge(_)
+                | Edit::Activity(_)
+                | Edit::Keyboard(..)
+                | Edit::Files(_) => "CONFIG_SAVE_FAILED",
             };
             // FileLock can take several seconds. Keep servicing the link during the save.
             let save = tokio::task::spawn_blocking(move || {
@@ -109,6 +113,14 @@ impl Session {
             }
             Some(Edit::Pointer(peer, profile)) => self.pointer.applied(peer, profile),
             Some(Edit::Edge(rule)) => self.edge_saved(*rule),
+            Some(Edit::Files(enabled)) => {
+                if enabled {
+                    self.files.enabled = true;
+                } else {
+                    self.files.disable();
+                }
+                self.publish_local_hello().await;
+            }
             Some(Edit::Keyboard(mode, locks)) => {
                 self.set_keyboard_source(mode, locks);
                 self.publish_local_hello().await;

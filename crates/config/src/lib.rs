@@ -96,8 +96,8 @@ pub use save::{backup_path, save_atomic, save_atomic_with, SaveOptions};
 pub use schema::{
     AppearanceConfig, Backend, BridgeDecision, BridgeEndpointConfig, BridgeRuleConfig,
     ClipboardConfig, ClipboardRoutingPolicy, ClipboardTransfer, Config, DiscoveryConfig,
-    DisplayConfig, DisplayMapConfig, Edge, EndpointConfig, InputConfig, KeyboardMode, Language,
-    LinkConfig, LogConfig, LogLevel, MapConfig, NetworkConfig, NodeConfig, PairingConfig,
+    DisplayConfig, DisplayMapConfig, Edge, EndpointConfig, FileConfig, InputConfig, KeyboardMode,
+    Language, LinkConfig, LogConfig, LogLevel, MapConfig, NetworkConfig, NodeConfig, PairingConfig,
     PeerConfig, PlatformConfig, PointerProfile, RepeatMode, SizeMode, TakeoverDetection,
     TimingConfig, TopologyConfig, UiConfig, WorkspaceConfig,
 };

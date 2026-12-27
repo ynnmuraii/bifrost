@@ -42,6 +42,7 @@ mod clipboard_follow;
 mod cues;
 mod discovery;
 mod edges;
+mod files;
 /// The GUI's half of the session: `GuiFrame` requests and the events pushed to the window.
 mod gui;
 pub(crate) mod hotkeys;
@@ -767,6 +768,7 @@ pub struct Session {
     /// The receiver's active keyboard layout while a lease is remote (`ActiveLayout`).
     active_layout: String,
     keyboard: keyboard::Keyboard,
+    files: files::Files,
     /// The last pairing refusal, for `Status.last_error_code`.
     pairing_error: Option<String>,
     /// Latest authenticated remote removal, replayed to the GUI with a deduplication id.
@@ -956,6 +958,7 @@ impl Session {
             portal_state: String::new(),
             active_layout: String::new(),
             keyboard: keyboard::Keyboard::default(),
+            files: files::Files::default(),
             last_agent_inject_log: None,
             last_input_flow_log: None,
             pairing_error: None,
@@ -1513,6 +1516,9 @@ impl Session {
             self.service_cues();
             self.service_pointer();
             self.service_edge().await;
+            if self.files.busy() {
+                self.service_files().await;
+            }
             if self.clipboard_pause.is_some() {
                 self.service_clipboard_pause(self.now_ms()).await;
             }
@@ -1544,6 +1550,7 @@ impl Session {
     /// session teardown after this await. Restarters must wait for process/listener exit.
     pub(crate) async fn shutdown_agent(&mut self) {
         self.stopping = true;
+        self.files.disable();
         #[cfg(feature = "audio")]
         if let Some(mut audio) = self.audio.take() {
             audio.shutdown().await;
@@ -3065,6 +3072,12 @@ impl Session {
                     return;
                 }
                 self.link_generations.insert(peer, generation);
+                if let Some(link) = self.manager.handle(&peer).await.filter(|h| {
+                    h.auxiliary_secret()
+                        .is_some_and(|s| s.binding().generation == generation)
+                }) {
+                    self.files.link_up(peer, remote.ip(), link);
+                }
                 self.peer_workspace.remove(&peer);
                 self.send_workspace_info(peer).await;
                 self.peer_rejected_since.remove(&peer);
@@ -3229,6 +3242,10 @@ impl Session {
                     transport::convert::Inbound::Unpaired(notice) => {
                         self.receive_unpaired(peer, notice).await;
                     }
+                    transport::convert::Inbound::FileControl {
+                        connection_id,
+                        control,
+                    } => self.file_control(peer, connection_id, control),
                     transport::convert::Inbound::Keyboard { lease, hint } => {
                         self.receive_keyboard(peer, lease, hint)
                     }
@@ -3287,6 +3304,11 @@ impl Session {
                         self.on_layout(peer, message).await;
                     }
                     transport::convert::Inbound::CapabilitiesChanged(capabilities) => {
+                        if !capabilities
+                            .contains(&(protocol::wire::Capability::FileTransfer as i32))
+                        {
+                            self.files.lost_permission(peer);
+                        }
                         if !capabilities
                             .contains(&(protocol::wire::Capability::WorkspaceInfo as i32))
                         {
@@ -3407,6 +3429,7 @@ impl Session {
                     audio.link_down(peer, generation);
                 }
                 self.link_generations.remove(&peer);
+                self.files.link_down(peer);
                 if let Some(info) = self.peer_workspace.get_mut(&peer) {
                     info.clipboard_enabled = None;
                 }
@@ -3498,6 +3521,7 @@ impl Session {
 
     async fn publish_local_hello(&mut self) {
         self.keyboard.publish(&mut self.local_hello.capabilities);
+        self.files.publish(&mut self.local_hello.capabilities);
         #[cfg(feature = "audio")]
         if let Some(audio) = &mut self.audio {
             audio

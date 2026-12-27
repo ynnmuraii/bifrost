@@ -654,6 +654,7 @@ dependencies = [
  "image",
  "input-model",
  "ipc",
+ "libc",
  "logging",
  "platform-probe",
  "protocol",

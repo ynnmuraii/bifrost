@@ -119,6 +119,7 @@ pub enum Outbound {
     /// Coalesced, non-critical live label and sharing status.
     WorkspaceInfo(protocol::wire::WorkspaceInfo),
     ScreenCue(protocol::wire::ScreenCue),
+    FileControl(protocol::wire::FileControl),
     Keyboard {
         lease: [u8; 16],
         hint: protocol::wire::KeyboardHint,
@@ -162,6 +163,7 @@ impl Outbound {
             | Outbound::CapabilitiesChanged(_)
             | Outbound::WorkspaceInfo(_)
             | Outbound::ScreenCue(_)
+            | Outbound::FileControl(_)
             | Outbound::Keyboard { .. }
             | Outbound::UpdateRequest(_)
             | Outbound::UpdateResult(_)
@@ -181,6 +183,7 @@ impl Outbound {
             | Outbound::CapabilitiesChanged(_)
             | Outbound::WorkspaceInfo(_)
             | Outbound::ScreenCue(_)
+            | Outbound::FileControl(_)
             | Outbound::Keyboard { .. }
             | Outbound::UpdateRequest(_)
             | Outbound::UpdateResult(_)
@@ -292,6 +295,8 @@ struct QueueState {
     remote_cue: bool,
     local_keyboard: bool,
     remote_keyboard: bool,
+    local_files: bool,
+    remote_files: bool,
     local_focus: bool,
     remote_focus: bool,
     local_mic: bool,
@@ -311,6 +316,14 @@ struct QueueState {
 impl QueueState {
     fn cue_allowed(&self) -> bool {
         self.ready && !self.closed && !self.refusing && self.local_cue && self.remote_cue
+    }
+
+    fn files_allowed(&self) -> bool {
+        self.ready && !self.closed && !self.refusing && self.local_files && self.remote_files
+    }
+    fn purge_files(&mut self) {
+        self.auxiliary
+            .retain(|(_, intent)| !matches!(intent, Intent::Outbound(Outbound::FileControl(_))));
     }
 
     fn keyboard_allowed(&self) -> bool {
@@ -444,6 +457,8 @@ impl InputQueue {
                 remote_cue: false,
                 local_keyboard: false,
                 remote_keyboard: false,
+                local_files: false,
+                remote_files: false,
                 local_focus: false,
                 remote_focus: false,
                 local_mic: false,
@@ -468,6 +483,11 @@ impl InputQueue {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.local_workspace =
             capabilities.contains(&(protocol::wire::Capability::WorkspaceInfo as i32));
+        state.local_files =
+            capabilities.contains(&(protocol::wire::Capability::FileTransfer as i32));
+        if !state.local_files {
+            state.purge_files();
+        }
         state.local_keyboard =
             capabilities.contains(&(protocol::wire::Capability::KeyboardHint as i32));
         if !state.local_keyboard {
@@ -506,6 +526,7 @@ impl InputQueue {
             protocol::wire::Capability::WorkspaceInfo as i32,
             protocol::wire::Capability::ScreenCue as i32,
             protocol::wire::Capability::KeyboardHint as i32,
+            protocol::wire::Capability::FileTransfer as i32,
         ] {
             // A withdrawal admitted while this write was in flight wins immediately.
             if capabilities.contains(&cap)
@@ -526,6 +547,8 @@ impl InputQueue {
                     state.local_rekey = true;
                 } else if cap == protocol::wire::Capability::MediaSeekV1 as i32 {
                     state.local_seek = true;
+                } else if cap == protocol::wire::Capability::FileTransfer as i32 {
+                    state.local_files = true;
                 } else if cap == protocol::wire::Capability::KeyboardHint as i32 {
                     state.local_keyboard = true;
                 } else if cap == protocol::wire::Capability::ScreenCue as i32 {
@@ -545,6 +568,11 @@ impl InputQueue {
             capabilities.contains(&(protocol::wire::Capability::WorkspaceInfo as i32));
         if !state.remote_workspace {
             state.purge_workspace();
+        }
+        state.remote_files =
+            capabilities.contains(&(protocol::wire::Capability::FileTransfer as i32));
+        if !state.remote_files {
+            state.purge_files();
         }
         state.remote_keyboard =
             capabilities.contains(&(protocol::wire::Capability::KeyboardHint as i32));
@@ -570,6 +598,19 @@ impl InputQueue {
         state.remote_artwork =
             capabilities.contains(&(protocol::wire::Capability::MediaArtworkV1 as i32));
         state.purge_audio();
+    }
+
+    pub fn files_allowed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .files_allowed()
+    }
+    pub fn peer_files(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remote_files
     }
 
     pub fn keyboard_allowed(&self) -> bool {
@@ -823,6 +864,21 @@ impl InputQueue {
         if state.closed || state.refusing {
             return Err(crate::TransportError::LinkClosed);
         }
+        if let Outbound::FileControl(control) = &item {
+            if !state.files_allowed()
+                || !protocol::files::valid_control(control)
+                || state
+                    .auxiliary
+                    .iter()
+                    .filter(|(_, i)| matches!(i, Intent::Outbound(Outbound::FileControl(_))))
+                    .count()
+                    >= 4
+            {
+                return Err(crate::TransportError::Protocol(
+                    "file control not admitted".into(),
+                ));
+            }
+        }
         if let Outbound::Keyboard { lease, hint } = &item {
             if !state.keyboard_allowed()
                 || *lease == [0; 16]
@@ -976,6 +1032,7 @@ impl InputQueue {
                     | Outbound::WorkspaceInfo(_)
                     | Outbound::ScreenCue(_)
                     | Outbound::Keyboard { .. }
+                    | Outbound::FileControl(_)
             ) && state
                 .auxiliary
                 .iter()
@@ -987,6 +1044,7 @@ impl InputQueue {
                                 | Outbound::WorkspaceInfo(_)
                                 | Outbound::ScreenCue(_)
                                 | Outbound::Keyboard { .. }
+                                | Outbound::FileControl(_)
                         )
                     )
                 })
@@ -998,6 +1056,10 @@ impl InputQueue {
                 ));
             }
             if let Outbound::CapabilitiesChanged(capabilities) = &item {
+                if !capabilities.contains(&(protocol::wire::Capability::FileTransfer as i32)) {
+                    state.local_files = false;
+                    state.purge_files();
+                }
                 if !capabilities.contains(&(protocol::wire::Capability::KeyboardHint as i32)) {
                     state.local_keyboard = false;
                     state.purge_keyboard();
@@ -1192,6 +1254,41 @@ mod tests {
 
     const CONNECTION: [u8; 16] = [1; 16];
     const LEASE: [u8; 16] = [2; 16];
+
+    #[test]
+    fn file_control_requires_both_options_and_never_uses_an_input_slot() {
+        let q = InputQueue::new(4);
+        let caps = [wire::Capability::FileTransfer as i32];
+        let meta = || {
+            Outbound::FileControl(wire::FileControl {
+                offer_id: vec![2; 16],
+                body: Some(wire::file_control::Body::Stop(
+                    wire::FileStop::Cancelled as i32,
+                )),
+            })
+        };
+        q.ready(false);
+        q.set_remote_capabilities(&caps);
+        assert!(q.push(meta()).is_err());
+        q.set_local_capabilities(&caps);
+        for _ in 0..4 {
+            q.push(meta()).unwrap();
+        }
+        assert!(q.push(meta()).is_err());
+        for _ in 0..16 {
+            q.push(Outbound::CapabilitiesChanged(caps.to_vec()))
+                .unwrap();
+        }
+        q.set_remote_capabilities(&[]);
+        for _ in 0..16 {
+            assert!(matches!(
+                q.pop(),
+                Some(Intent::Outbound(Outbound::CapabilitiesChanged(_)))
+            ));
+        }
+        assert!(q.pop().is_none());
+        assert!(q.push(meta()).is_err());
+    }
 
     #[test]
     fn keyboard_hints_are_optional_replaceable_and_cancelled_by_either_end() {

@@ -984,6 +984,50 @@ fn peer_versions_are_sanitized_without_refusing_handshake_metadata() {
 }
 
 #[test]
+fn file_controls_bind_to_a_parent_but_never_an_input_lease() {
+    use transport::convert::{inbound_from_envelope, Inbound};
+    use wire::file_control::Body;
+    let frame = |id: Vec<u8>, body| wire::Envelope {
+        connection_id: CONNECTION.to_vec(),
+        payload: Some(wire::envelope::Payload::FileControl(wire::FileControl {
+            offer_id: id,
+            body,
+        })),
+        ..Default::default()
+    };
+    let valid = Some(Body::Stop(wire::FileStop::Declined as i32));
+    let mut envelope = frame(vec![1; 16], valid.clone());
+    assert!(matches!(
+        inbound_from_envelope(&envelope),
+        Ok(Inbound::FileControl {
+            connection_id: CONNECTION,
+            ..
+        })
+    ));
+    envelope.lease_id = LEASE.to_vec();
+    assert!(inbound_from_envelope(&envelope).is_err());
+    for id in [vec![0; 16], vec![], vec![3; 17]] {
+        assert!(inbound_from_envelope(&frame(id, valid.clone())).is_err());
+    }
+    for bad in [
+        None,
+        Some(Body::Stop(0)),
+        Some(Body::Stop(999)),
+        Some(Body::Offer(wire::FileOffer {
+            name: "../a".into(),
+            size: 5,
+            sha256: vec![7; 32],
+        })),
+        Some(Body::Grant(wire::FileGrant {
+            port: 1024,
+            nonce: Vec::new(),
+        })),
+    ] {
+        assert!(inbound_from_envelope(&frame(vec![2; 16], bad)).is_err());
+    }
+}
+
+#[test]
 fn keyboard_hints_are_lease_scoped_and_never_allow_text_or_blind_lock_toggles() {
     use transport::convert::{inbound_from_envelope, Inbound};
     use wire::KeyboardIntent::*;
