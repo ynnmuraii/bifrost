@@ -60,6 +60,7 @@ struct HeldLease {
     // Match the router's bounded recent-ID fence; issuance still rejects older queued epochs.
     retired_ids: VecDeque<[u8; 16]>,
     physical: input_model::PressedState,
+    activity: Option<crate::activity::Watch>,
 }
 
 impl HeldLease {
@@ -75,6 +76,7 @@ impl HeldLease {
     }
     fn take(&mut self) -> Option<Vec<u8>> {
         self.cancel_switch();
+        self.activity = None;
         self.source_kind = None;
         self.receiver = false;
         self.last_seq = 0;
@@ -230,6 +232,16 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
             ready
                 .capabilities
                 .push(::ipc::agent::DISPLAY_MARK.to_owned());
+            if mode == AgentMode::Normal as i32
+                && attach.takeover_detection != ipc::TakeoverDetection::Off as i32
+                && (args.dry_inject
+                    || (ready.backend.has_receiver_takeover
+                        && matches!(ready.platform.as_str(), "platform-win" | "platform-x11")))
+            {
+                ready
+                    .capabilities
+                    .push(::ipc::agent::WATCH_ACTIVITY.to_owned());
+            }
         }
         link.send(Msg::Ready(ready.to_ipc())).await?;
         if mode == AgentMode::Recovery as i32 {
@@ -757,6 +769,16 @@ async fn service_timers<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn stop_activity(backend: &mut Backend, held: &mut HeldLease) -> anyhow::Result<()> {
+    if held.activity.take().is_some() {
+        backend
+            .end_capture(false, false)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
 async fn expire_temporary_capture<S: AsyncRead + AsyncWrite + Unpin>(
     link: &mut AgentSplit<S>,
     backend: &mut Backend,
@@ -863,6 +885,33 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
         Msg::Ping(ping) => {
             link.send(Msg::Pong(Pong { nonce: ping.nonce })).await?;
         }
+        Msg::WatchActivity(request) => {
+            if request.generation == 0 {
+                stop_activity(backend, held_lease).await?;
+            } else if held_lease.is_none()
+                && ready
+                    .capabilities
+                    .iter()
+                    .any(|c| c == ::ipc::agent::WATCH_ACTIVITY)
+                && backend
+                    .begin_capture(input_model::CaptureKind::Observe, false)
+                    .await
+                    .is_ok()
+            {
+                // The previous owner's queued position cannot seed a follower's gesture.
+                batch.clear();
+                held_lease.activity = Some(crate::activity::Watch::new(
+                    request.generation,
+                    request.threshold_px,
+                ));
+            } else {
+                link.send(Msg::LocalActivity(ipc::LocalActivity {
+                    generation: request.generation,
+                    observed_us: 0,
+                }))
+                .await?;
+            }
+        }
         Msg::SetHotkeys(set) => {
             held_lease.cancel_switch();
             if let Some(result) = install_hotkeys(backend, &set.bindings).await {
@@ -951,6 +1000,7 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
             } else {
                 None
             };
+            held_lease.activity = None;
             match backend
                 .begin_capture(kind, dev_capture_injected && begin.dev_capture_injected)
                 .await
@@ -1039,6 +1089,7 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                 .await?;
                 return Ok(None);
             }
+            stop_activity(backend, held_lease).await?;
             match backend.prepare_inject().await {
                 // `ipc.proto` has no dedicated "ready to receive" reply, and the FSM's
                 // `AgentEvent::Ready` is documented as «агент ответил `PrepareInject`»,
@@ -2035,6 +2086,24 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
     match event {
         Event::Input(input) => {
             held_lease.physical.apply(&input);
+            if let Some(watch) = &mut held_lease.activity {
+                if watch.generation != 0
+                    && watch.observe(input, Instant::now())
+                    && backend
+                        .physical_pressed(&held_lease.physical)
+                        .is_some_and(|p| p.is_empty())
+                {
+                    // A generation emits once. Keep consuming locally until core
+                    // replaces this watch or explicitly stops it.
+                    let generation = std::mem::take(&mut watch.generation);
+                    link.send(Msg::LocalActivity(ipc::LocalActivity {
+                        generation,
+                        observed_us: monotonic_us(),
+                    }))
+                    .await?;
+                }
+                return Ok(());
+            }
             if matches!(
                 input,
                 input_model::InputEvent::Key { .. } | input_model::InputEvent::Button { .. }
@@ -2049,7 +2118,7 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
         Event::EdgePressure { dx, dy } => {
             // Observe is intentionally outside a lease. Neither a preparing
             // nor a committed source may replay an old boundary hint.
-            if held_lease.is_none() && !held_lease.receiver {
+            if held_lease.is_none() && !held_lease.receiver && held_lease.activity.is_none() {
                 batch.push(ipc::LocalEvent {
                     monotonic_us: monotonic_us(),
                     ev: Some(ipc::local_event::Ev::Pressure(ipc::EdgePressure { dx, dy })),
@@ -6217,6 +6286,54 @@ mod tests {
         assert!(deadline_at(original, Some(10_500_000), 10_500_000).is_none());
         assert!(deadline_at(issue, None, 10_500_000).is_none());
         assert!(deadline_at(issue, Some(10_000_000), u64::MAX).is_none());
+    }
+
+    #[tokio::test]
+    async fn activity_is_one_bit_after_release_and_no_events_are_forwarded_while_following() {
+        use input_model::{
+            HidKey, InputEvent,
+            KeyState::{Down, Up},
+        };
+        let mut h = Harness::new().await;
+        let arm = |generation| {
+            Msg::WatchActivity(ipc::WatchActivity {
+                generation,
+                threshold_px: 12,
+            })
+        };
+        h.send(arm(1)).await;
+        assert!(matches!(h.recv().await,Msg::LocalActivity(r) if r.observed_us==0));
+        h.ready
+            .capabilities
+            .push(::ipc::agent::WATCH_ACTIVITY.into());
+        h.send(arm(2)).await;
+        let key = |usage, state| {
+            Event::Input(InputEvent::Key {
+                key: HidKey::keyboard(usage),
+                state,
+            })
+        };
+        for (usage, state) in [(0xe0, Down), (4, Down), (4, Up), (0xe0, Up), (4, Down)] {
+            h.event(key(usage, state)).await;
+        }
+        h.event(Event::EdgePressure { dx: 8., dy: 0. }).await;
+        h.quiet().await;
+        h.event(key(4, Up)).await;
+        assert!(
+            matches!(h.recv().await,Msg::LocalActivity(r) if r.generation==2 && r.observed_us!=0)
+        );
+        h.event(key(5, Down)).await;
+        h.event(key(5, Up)).await;
+        h.quiet().await;
+        assert!(h.batch.is_empty());
+        h.prepare(9).await;
+        assert!(h.held.activity.is_none());
+        h.send(arm(3)).await;
+        assert!(
+            matches!(h.recv().await,Msg::LocalActivity(r) if r.generation==3 && r.observed_us==0)
+        );
+        h.send(arm(0)).await;
+        assert!(h.held.matches(&lease(9)) && h.held.receiver);
     }
 
     async fn safety_physical_key(h: &mut Harness, usage: u16, state: input_model::KeyState) {

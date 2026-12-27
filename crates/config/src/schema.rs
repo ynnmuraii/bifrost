@@ -1004,6 +1004,9 @@ pub struct InputConfig {
     /// Physical movement on the receiver that ends a lease, in logical units.
     #[serde(default = "default_takeover_threshold_px")]
     pub takeover_threshold_px: u32,
+    /// Ask for ownership on fresh local activity, never grant it implicitly.
+    #[serde(default)]
+    pub follow_activity: bool,
     /// Which side generates auto-repeat.
     #[serde(default)]
     pub repeat_mode: RepeatMode,
@@ -1026,6 +1029,7 @@ impl Default for InputConfig {
             edge_rules: Vec::new(),
             edge_hysteresis_px: default_edge_hysteresis_px(),
             takeover_threshold_px: default_takeover_threshold_px(),
+            follow_activity: false,
             repeat_mode: RepeatMode::default(),
             require_emergency_hotkey: true,
             takeover_detection: TakeoverDetection::default(),

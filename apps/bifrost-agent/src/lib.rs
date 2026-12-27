@@ -22,6 +22,7 @@
 //! what lets the end-to-end transition be exercised without a human at the
 //! keyboard (see `docs/work/e2-slice-procedure.md`).
 
+mod activity;
 mod backend;
 mod clipboard_wire;
 mod cues;

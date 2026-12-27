@@ -34,6 +34,7 @@ use crate::persistence::{Completion, CompletionError};
 use crate::routing::{self, AgentSignal, Effect};
 use ipc::clock::{Clock, SuspendDetector, SystemClock};
 
+mod activity;
 mod alignment;
 #[cfg(feature = "audio")]
 mod audio;
@@ -702,6 +703,7 @@ pub struct Session {
     /// re-arms it on the next tick while input is still ours, so the next crossing starts
     /// without a core restart.
     observe_armed: bool,
+    activity: activity::Activity,
     /// Development-only permission to capture externally injected Windows input.
     dev_capture_injected: bool,
     /// The clipboard endpoint, when `[clipboard].enabled`: the policy, the offers and the
@@ -920,6 +922,7 @@ impl Session {
             remote_node: None,
             pending_target: None,
             observe_armed: false,
+            activity: activity::Activity::default(),
             dev_capture_injected,
             clipboard,
             clipboard_events,
@@ -1474,6 +1477,7 @@ impl Session {
                 }
 
                 Step::Tick => {
+                    self.sync_activity().await;
                     self.arm_observation().await;
                     self.clipboard_on_focus().await;
                     self.service_clipboard_follow(false).await;
@@ -3794,6 +3798,10 @@ impl Session {
             return Ok(());
         };
         match &message {
+            Msg::LocalActivity(report) => {
+                self.on_activity(report).await;
+                return Ok(());
+            }
             Msg::MarkResult(result) => {
                 self.mark_result(*result);
                 return Ok(());
@@ -3853,6 +3861,11 @@ impl Session {
         ) {
             self.disarm_observation();
             if matches!(&message, Msg::Emergency(_) | Msg::LocalInput(_))
+                || matches!(&message, Msg::Error(e) if matches!(e.code.as_str(), "CAPTURE_FAILED" | "QUEUE_OVERFLOW"))
+            {
+                self.activity.reset(self.now_ms());
+            }
+            if matches!(&message, Msg::Emergency(_) | Msg::LocalInput(_))
                 || matches!(&message, Msg::Error(error) if matches!(error.code.as_str(),
                     "CAPTURE_FAILED" | "QUEUE_OVERFLOW" | "PORTAL_SESSION_LOST" | ipc::agent::PORTAL_INJECTION_LOST | "INJECTION_FAILED" | "AGENT_LOST"))
             {
@@ -3896,6 +3909,10 @@ impl Session {
         }
         if let Msg::Ready(ready) = &message {
             self.adopt_agent_capabilities(&ready.capabilities).await;
+            self.activity.supported = ready
+                .capabilities
+                .iter()
+                .any(|name| name == ipc::agent::WATCH_ACTIVITY);
             self.cues.agent = ready
                 .capabilities
                 .iter()
@@ -4789,6 +4806,8 @@ impl Session {
     /// Core's half of scenarios S3/S4: report the loss and restart in `RECOVERY`.
     async fn on_agent_lost(&mut self) {
         self.cues.agent_lost();
+        self.activity.supported = false;
+        self.activity.reset(self.now_ms());
         self.portal_policy_generation = None;
         if self.agent_lost_reported {
             return;

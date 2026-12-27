@@ -28,6 +28,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Pause clipboard sharing from the window or tray. Use local history during the pause and resume without changing saved permissions.
 - Search the full text or computer name in clipboard history with Ctrl+F. Pick a match with the arrows and copy it with Enter. Transfer failures now give a next step rather than raw service messages.
 - Open Quick clipboard from the tray or a shortcut without opening the main window. On Windows and X11 it opens near the pointer. Wayland chooses the position.
+- Opt in under Keys to take control with the keyboard, mouse or touchpad on a connected Windows or X11 computer. Switching stays manual by default.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -54,6 +55,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Передачу через буфер можно приостановить из окна или трея. Местная история доступна и во время паузы, сохранённые разрешения не меняются.
 - В истории буфера Ctrl+F ищет по всему тексту и имени компьютера. Стрелки выбирают запись, Enter копирует. При сбое передачи окно подсказывает, что делать.
 - «Быстрый буфер» открывает историю из трея или сочетанием клавиш без главного окна. В Windows и X11 панель появляется у указателя, в Wayland позицию выбирает система.
+- В Windows и X11 можно передавать управление компьютеру, за клавиатурой, мышью или тачпадом которого вы работаете. Режим включается отдельно в «Клавишах».
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

@@ -28,6 +28,9 @@ pub const PORTAL_CLIPBOARD_POLICY: &str = "PORTAL_CLIPBOARD_POLICY";
 /// Local ability to process a mark and return the actual native submission result.
 pub const DISPLAY_MARK: &str = "DISPLAY_MARK";
 
+/// Can distinguish local physical activity from our own injected input.
+pub const WATCH_ACTIVITY: &str = "WATCH_ACTIVITY";
+
 /// The EIS sender ended, as opposed to a transient capture deactivation.
 pub const PORTAL_INJECTION_LOST: &str = "PORTAL_INJECTION_LOST";
 

@@ -1402,6 +1402,43 @@ fn settings_version_is_a_padded_bottom_row_in_both_languages_and_themes() {
 }
 
 #[test]
+fn activity_mode_needs_a_capable_source_and_an_explicit_action() {
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        vm.local(&Action::ToggleModal(Modal::Keys));
+        let mut h = Harness::new();
+        h.settle(&vm, false);
+        let label = ui_text::text(lang, ui_text::Key::ActivityAuto);
+        let pos = text_position(&mut h, &vm, label);
+        let frame = h.frame(&vm, false, SIZE, click_at(pos));
+        assert_eq!(
+            frame.output.actions,
+            vec![Action::SetActivityOwnership(true)]
+        );
+        vm.status.as_mut().unwrap().activity_available = false;
+        let frame = h.settle(&vm, false);
+        assert!(!frame.texts.iter().any(|(s, _)| s == label));
+        assert!(frame
+            .texts
+            .iter()
+            .any(|(s, _)| s == ui_text::text(lang, ui_text::Key::ActivityBlocked)));
+        vm.status.as_mut().unwrap().follow_activity = true;
+        h.settle(&vm, false);
+        let pos = text_position(
+            &mut h,
+            &vm,
+            ui_text::text(lang, ui_text::Key::ActivityManual),
+        );
+        assert_eq!(
+            h.frame(&vm, false, SIZE, click_at(pos)).output.actions,
+            vec![Action::SetActivityOwnership(false)]
+        );
+    }
+}
+
+#[test]
 fn resume_crossings_is_available_without_altering_game_mode() {
     for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
         let mut vm = connected();

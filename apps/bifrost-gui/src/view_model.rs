@@ -252,6 +252,7 @@ pub enum Request {
     RenameComputer,
     Pointer(ipc::PointerOperation),
     EdgeRule,
+    ActivityOwnership,
     PauseEdges,
     PauseClipboard,
     QuitDesktop,
@@ -328,6 +329,7 @@ impl Request {
             Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
+            Request::ActivityOwnership => text(lang, Key::ActivitySource),
             Request::PauseEdges => text(lang, Key::PauseCrossings),
             Request::PauseClipboard => text(lang, Key::PauseClipboard),
             Request::QuitDesktop => text(lang, Key::QuitDesktop),
@@ -2200,7 +2202,8 @@ impl ViewModel {
             // A toggle shows its own state; a sentence under it says nothing new.
             if !matches!(
                 request,
-                Request::PauseEdges
+                Request::ActivityOwnership
+                    | Request::PauseEdges
                     | Request::PauseClipboard
                     | Request::QuitDesktop
                     | Request::SetClipboard
@@ -2256,6 +2259,7 @@ impl ViewModel {
                         .push((id, Msg::GetClipboardHistory(ipc::GetClipboardHistory {})));
                 }
                 Request::SetClipboardPolicy
+                | Request::ActivityOwnership
                 | Request::PauseEdges
                 | Request::PauseClipboard
                 | Request::SetClipboardImages
@@ -3129,6 +3133,7 @@ pub enum Action {
     /// Change this node's public label, not its identity.
     RenameComputer(String),
     SetEdgeRule(ipc::SetEdgeRule),
+    SetActivityOwnership(bool),
     PauseEdges(u32),
     PauseClipboard(u32),
     QuitDesktop,
@@ -3386,6 +3391,10 @@ impl Action {
             ),
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
             Action::SetEdgeRule(edit) => (Request::EdgeRule, Msg::SetEdgeRule(edit.clone())),
+            Action::SetActivityOwnership(enabled) => (
+                Request::ActivityOwnership,
+                Msg::SetActivityOwnership(ipc::SetActivityOwnership { enabled: *enabled }),
+            ),
             Action::PauseClipboard(minutes) => (
                 Request::PauseClipboard,
                 Msg::PauseClipboard(ipc::PauseClipboard { minutes: *minutes }),
@@ -4775,6 +4784,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::RenameComputer(_) => "RenameComputer",
         Msg::SetPointer(_) => "SetPointer",
         Msg::SetEdgeRule(_) => "SetEdgeRule",
+        Msg::SetActivityOwnership(_) => "SetActivityOwnership",
         Msg::QuitDesktop(_) => "QuitDesktop",
         Msg::PauseEdges(_) => "PauseEdges",
         Msg::PauseClipboard(_) => "PauseClipboard",
@@ -4903,9 +4913,10 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::CheckCrossing => request.label(lang).to_owned(),
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
-        Request::PauseEdges | Request::PauseClipboard | Request::QuitDesktop => {
-            request.label(lang).to_owned()
-        }
+        Request::ActivityOwnership
+        | Request::PauseEdges
+        | Request::PauseClipboard
+        | Request::QuitDesktop => request.label(lang).to_owned(),
         Request::Pointer(op) => text(
             lang,
             match op {
@@ -4948,6 +4959,9 @@ fn failure_text(lang: Lang, request: Request, code: &str) -> String {
             if matches!(code, "AGENT_UNAVAILABLE" | "CLIPBOARD_DISABLED") =>
         {
             text(lang, Key::ThisSystemCannotCarryTheClipboard).into()
+        }
+        Request::ActivityOwnership if code == "ACTIVITY_UNAVAILABLE" => {
+            text(lang, Key::ActivityBlocked).to_owned()
         }
         Request::EdgeRule if code == "LAYOUT_CONFLICT" => text(lang, Key::EdgeStale).to_owned(),
         Request::UpdateTopology if code == "LAYOUT_CONFLICT" => {

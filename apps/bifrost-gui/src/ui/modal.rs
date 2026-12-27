@@ -758,6 +758,41 @@ fn pairs_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Ve
 fn keys_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
     use crate::view_model::hotkeys::{self, Editor, ROWS};
     let lang = vm.look.language;
+    if let Some(status) = vm
+        .status
+        .as_ref()
+        .filter(|_| vm.gui_has(protocol::ipc::GuiFeature::ActivityOwnership))
+    {
+        row(ui, pal, text(lang, Key::ActivitySource), false, |ui| {
+            if status.activity_available || status.follow_activity {
+                ui.add_enabled_ui(vm.connection.is_connected(), |ui| {
+                    if let Some(index) = widgets::seg(
+                        ui,
+                        pal,
+                        &[
+                            text(lang, Key::ActivityManual),
+                            text(lang, Key::ActivityAuto),
+                        ],
+                        usize::from(status.follow_activity),
+                    ) {
+                        actions.push(Action::SetActivityOwnership(index == 1));
+                    }
+                });
+            }
+            widgets::hint(
+                ui,
+                pal,
+                text(
+                    lang,
+                    if status.activity_available {
+                        Key::ActivityHelp
+                    } else {
+                        Key::ActivityBlocked
+                    },
+                ),
+            );
+        });
+    }
     let id = egui::Id::new("hotkey-editor");
     let mut editor = ui
         .ctx()

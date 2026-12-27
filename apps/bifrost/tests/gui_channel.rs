@@ -629,6 +629,82 @@ fn linked_cores_share_agent_displays_with_the_gui_without_a_layout() {
     }
 }
 
+#[test]
+fn activity_transfers_control_in_both_directions_only_when_explicitly_enabled() {
+    let _guard = common::serial();
+    let (h, ()) = Harness::start_with(false, true, |a, b| {
+        for root in [a, b] {
+            std::fs::create_dir_all(root.join("run/control-dry")).unwrap();
+        }
+        let path = b.join("config/config.toml");
+        let mut config = config::Config::load(&path).unwrap();
+        config.node.can_own = true;
+        config.save(&path).unwrap();
+    });
+    h.wait_linked();
+    let mut a = Window::open(&gui_endpoint_of(&h.a.root));
+    let mut b = Window::open(&gui_endpoint_of(&h.b.root));
+    let enable = |window: &mut Window, enabled| {
+        assert!(
+            matches!(window.request(gui_frame::Msg::SetActivityOwnership(protocol::ipc::SetActivityOwnership{enabled})),gui_frame::Msg::OpResult(r) if r.ok)
+        );
+        assert_eq!(window.status().follow_activity, enabled);
+    };
+    let wait_owner = |id: &str| {
+        for node in [&h.a, &h.b] {
+            node.wait_for("same owner and no lease", DEADLINE, |s| {
+                s.owner == id && s.is_idle()
+            })
+            .unwrap();
+        }
+    };
+    assert!(!a.status().follow_activity && !b.status().follow_activity);
+    assert!(a.status().activity_available && b.status().activity_available);
+    enable(&mut b, true);
+    assert!(
+        config::Config::load(&h.b.root.join("config/config.toml"))
+            .unwrap()
+            .input
+            .follow_activity
+    );
+    h.b.hold_dry_pointer(360., 480.);
+    h.b.hold_dry_pointer(359., 481.);
+    wait_owner(&h.a.id);
+    h.b.hold_dry_pointer(390., 481.);
+    h.b.hold_dry_pointer(410., 481.);
+    wait_owner(&h.b.id);
+    assert!(b.status().is_owner && !a.status().is_owner);
+    enable(&mut b, false);
+    enable(&mut a, true);
+    h.a.hold_dry_pointer(1500., 400.);
+    h.a.hold_dry_pointer(1510., 401.);
+    h.a.hold_dry_pointer(1540., 402.);
+    h.a.hold_dry_pointer(1560., 403.);
+    wait_owner(&h.a.id);
+    assert!(a.status().is_owner && !b.status().is_owner);
+    assert!(!b.status().follow_activity);
+}
+
+#[test]
+fn activity_does_not_override_receiver_only_or_disabled_detection() {
+    let _guard = common::serial();
+    let (h, ()) = Harness::start_with(false, false, |root, _| {
+        let path = root.join("config/config.toml");
+        let mut config = config::Config::load(&path).unwrap();
+        config.input.takeover_detection = config::TakeoverDetection::Off;
+        config.save(&path).unwrap();
+    });
+    h.wait_linked();
+    for node in [&h.a, &h.b] {
+        let mut ui = Window::open(&gui_endpoint_of(&node.root));
+        assert!(!ui.status().activity_available);
+        assert!(
+            matches!(ui.request(gui_frame::Msg::SetActivityOwnership(protocol::ipc::SetActivityOwnership{enabled:true})),gui_frame::Msg::OpResult(r) if !r.ok && r.error_code=="ACTIVITY_UNAVAILABLE")
+        );
+        assert!(!ui.status().follow_activity);
+    }
+}
+
 /// The ownership buttons: `AbandonOwnership` gives it up, `ClaimOwnership` takes it back.
 ///
 /// The claim runs the FSM's own exchange (`OwnerClaim`, then the grant or the self-grant after

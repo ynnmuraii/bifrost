@@ -1168,6 +1168,47 @@ fn local_history_search_returns_ids_only_and_needs_a_capable_service() {
 }
 
 #[test]
+fn activity_ownership_has_no_implicit_authority_from_an_old_gui_or_agent() {
+    use prost::Message;
+    let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
+    assert!(!old.activity_available && !old.follow_activity);
+    assert!(!old
+        .features
+        .contains(&(ipc::GuiFeature::ActivityOwnership as i32)));
+    let command = ipc::GuiFrame {
+        msg: Some(ipc::gui_frame::Msg::SetActivityOwnership(
+            ipc::SetActivityOwnership { enabled: true },
+        )),
+        ..Default::default()
+    };
+    assert_eq!(&command.encode_to_vec()[..2], &[0xda, 5]);
+    round_trip(Channel::Ipc, command);
+    for (tag, msg) in [
+        (
+            [0xea, 1],
+            ipc::agent_frame::Msg::WatchActivity(ipc::WatchActivity {
+                generation: 9,
+                threshold_px: 12,
+            }),
+        ),
+        (
+            [0xf2, 3],
+            ipc::agent_frame::Msg::LocalActivity(ipc::LocalActivity {
+                generation: 9,
+                observed_us: 10,
+            }),
+        ),
+    ] {
+        let frame = ipc::AgentFrame {
+            msg: Some(msg),
+            ..Default::default()
+        };
+        assert_eq!(&frame.encode_to_vec()[..2], &tag);
+        round_trip(Channel::Ipc, frame);
+    }
+}
+
+#[test]
 fn desktop_control_ipc_keeps_legacy_shutdown_separate_and_pause_off_by_default() {
     use ipc::gui_frame::Msg;
     use prost::Message;

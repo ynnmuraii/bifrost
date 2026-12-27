@@ -330,7 +330,10 @@ impl Session {
                 ipc::GuiFeature::HistoryAck as i32,
                 ipc::GuiFeature::PauseClipboard as i32,
                 ipc::GuiFeature::HistorySearch as i32,
+                ipc::GuiFeature::ActivityOwnership as i32,
             ],
+            follow_activity: self.activity.enabled,
+            activity_available: self.activity_available(),
             role: if self.router.is_owner() {
                 "owner".to_owned()
             } else {
@@ -899,6 +902,25 @@ impl Session {
                 );
             }
             Msg::SetPointer(request) => self.set_pointer(request_id, connection_id, out, request),
+            Msg::SetActivityOwnership(request) => {
+                if request.enabled && !self.activity_available() {
+                    answer(
+                        &out,
+                        request_id,
+                        Msg::OpResult(ipc::OpResult {
+                            ok: false,
+                            error_code: "ACTIVITY_UNAVAILABLE".into(),
+                        }),
+                    )
+                    .await;
+                } else {
+                    self.save_preference(
+                        request_id,
+                        out,
+                        super::workspace::Edit::Activity(request.enabled),
+                    );
+                }
+            }
             Msg::SetEdgeRule(request) => match self.edge_edit(&request) {
                 Ok(edit) => self.save_preference(request_id, out, edit),
                 Err(code) => {
