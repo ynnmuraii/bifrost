@@ -114,8 +114,8 @@ pub fn classify_names(names: &[&str], history_allowed_zero: bool) -> Vec<Marker>
 
 #[cfg(windows)]
 pub use windows_impl::{
-    read_clipboard, write_clipboard, write_clipboard_sequence, write_content_sequence, Change,
-    Clipboard, ClipboardError,
+    read_clipboard, read_file, write_clipboard, write_clipboard_sequence, write_content_sequence,
+    write_file, Change, Clipboard, ClipboardError,
 };
 
 #[cfg(windows)]
@@ -607,6 +607,46 @@ mod windows_impl {
     const CF_UNICODETEXT: u32 = 13;
     const CF_DIB: u32 = 8;
     const CF_DIBV5: u32 = 17;
+    const CF_HDROP: u32 = 15;
+
+    /// Explicit copy from Explorer. Never treat a file path as clipboard text.
+    pub fn read_file() -> Result<String, ClipboardError> {
+        let _open = open_clipboard()?;
+        let available = |format| unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+        let history = register(CAN_INCLUDE_IN_HISTORY)?;
+        if available(register(EXCLUDE_FROM_MONITOR)?)
+            || available(register(VIEWER_IGNORE)?)
+            || (available(history) && read_dword(history)?.is_none_or(|value| value == 0))
+        {
+            return Err(ClipboardError::Content(clipboard::ClipboardError::Secret));
+        }
+        let effect = register("Preferred DropEffect")?;
+        if !available(CF_HDROP)
+            || (available(effect) && read_dword(effect)?.is_none_or(|v| v & 3 != 1))
+        {
+            return Err(ClipboardError::Content(clipboard::ClipboardError::Invalid));
+        }
+        with_global_bytes(CF_HDROP, clipboard::files::read_hdrop)
+    }
+
+    /// Two eager native formats, so the file can be pasted after the GUI closes.
+    pub fn write_file(path: &str) -> Result<(), ClipboardError> {
+        let effect = register("Preferred DropEffect")?;
+        let bytes = clipboard::files::hdrop(path).map_err(ClipboardError::Content)?;
+        let list = GlobalBlock::new(&bytes)?;
+        let copy = GlobalBlock::new(&1u32.to_le_bytes())?;
+        let owner = WriteOwner::new()?;
+        let _open = open_clipboard_for(Some(owner.0))?;
+        // SAFETY: this thread has exclusive ownership and both blocks are ready.
+        unsafe { EmptyClipboard() }.map_err(|_| ClipboardError::Gone)?;
+        if let Err(error) = list.publish(CF_HDROP).and_then(|_| copy.publish(effect)) {
+            unsafe {
+                let _ = EmptyClipboard();
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
 
     enum ReadSnapshot {
         Ready(Snapshot),
@@ -619,6 +659,12 @@ mod windows_impl {
 
     /// Reads marker metadata before choosing or copying any image representation.
     fn read_open_clipboard(sequence: u32) -> Result<ReadSnapshot, ClipboardError> {
+        // CF_HDROP may coexist with a plain path. Never retain or broadcast that path.
+        if unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_ok() {
+            return Err(ClipboardError::Content(
+                clipboard::ClipboardError::Superseded,
+            ));
+        }
         let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok();
 
         let mut names: Vec<String> = Vec::new();

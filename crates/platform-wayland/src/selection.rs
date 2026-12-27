@@ -53,6 +53,16 @@ pub const TEXT_ONLY_IMAGE_REFUSAL: &str =
     "CLIPBOARD_UNSUPPORTED: this clipboard route carries text only; PNG images are \
      Windows/X11/KDE data-control only";
 
+/// A file manager may also offer the path as plain text. The text route
+/// must not export it when only clipboard sharing is enabled.
+pub fn has_file_list(mimes: &[String]) -> bool {
+    mimes.iter().any(|m| {
+        clipboard::files::FILE_TYPES
+            .iter()
+            .any(|f| m.eq_ignore_ascii_case(f))
+    })
+}
+
 /// The MIME type to ask a selection for: [`TEXT_MIME`], else the best fallback.
 ///
 /// `None`: this selection offers no supported text MIME; PNG is chosen separately.
@@ -210,6 +220,15 @@ mod tests {
 
     fn mimes(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn file_list_formats_have_priority_over_implicit_text_or_png_fallbacks() {
+        for format in clipboard::files::FILE_TYPES {
+            assert!(has_file_list(&mimes(&[IMAGE_MIME, TEXT_MIME, format])));
+        }
+        assert!(has_file_list(&mimes(&["TEXT/URI-LIST", TEXT_MIME])));
+        assert!(!has_file_list(&mimes(&[TEXT_MIME, "text/html"])));
     }
 
     #[test]

@@ -489,6 +489,17 @@ impl Stream0 {
     /// A marked reading is **not** read either: the payload never crosses the portal pipe, so a
     /// password the portal cannot identify stays on the source's side of it.
     async fn read_selection(&mut self, mimes: &[String]) {
+        if crate::selection::has_file_list(mimes) {
+            let mut gate = self.reads.lock().expect("portal read gate");
+            if let Some((generation, _)) = gate.begin(false) {
+                gate.publish(
+                    generation,
+                    false,
+                    Err(clipboard::ClipboardError::Superseded),
+                );
+            }
+            return;
+        }
         let Some(mime) = text_only_mime_of(mimes) else {
             return;
         };

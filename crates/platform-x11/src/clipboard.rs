@@ -283,6 +283,7 @@ mod x11_impl {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
+    use clipboard::files::{self, Selection};
     use clipboard::{ClipboardContent, Marker};
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xfixes::{self, ConnectionExt as _, SelectionEventMask};
@@ -420,6 +421,8 @@ mod x11_impl {
     enum Command {
         Read(ReadReply, u64),
         Set(ClipboardContent, SetReply),
+        ReadFile(Sender<Option<String>>, u64),
+        SetFile(Selection, SetReply),
         Shutdown,
     }
 
@@ -434,6 +437,7 @@ mod x11_impl {
         png: Atom,
         incr: Atom,
         kde_hint: Atom,
+        files: [Atom; 4],
         /// Where a text reply is asked for.
         read_property: Atom,
         /// Where the KDE hint reply is asked for.
@@ -455,6 +459,7 @@ mod x11_impl {
     struct State {
         /// The payload we last published; shared with any active INCR transfer.
         owned: Option<Arc<ClipboardContent>>,
+        file: Option<Selection>,
         /// The time we acquired ownership, answered as `TIMESTAMP`.
         ownership_time: Timestamp,
         /// The `INCR` transfer currently in flight, if any.
@@ -544,6 +549,12 @@ mod x11_impl {
                 png: intern(&conn, IMAGE_TARGET_NAMES[2])?,
                 incr: intern(&conn, "INCR")?,
                 kde_hint: intern(&conn, KDE_PASSWORD_HINT)?,
+                files: [
+                    intern(&conn, files::URI)?,
+                    intern(&conn, files::GNOME)?,
+                    intern(&conn, files::CUT)?,
+                    intern(&conn, files::PORTAL)?,
+                ],
                 read_property: intern(&conn, "BIFROST_CLIPBOARD_SELECTION")?,
                 hint_property: intern(&conn, "BIFROST_CLIPBOARD_KDE_HINT")?,
                 time_property: intern(&conn, "BIFROST_CLIPBOARD_TIME")?,
@@ -620,6 +631,27 @@ mod x11_impl {
             self.start_set(content)?.recv().map_err(|_| gone())?
         }
 
+        pub fn begin_read_file(&self) -> Result<Receiver<Option<String>>, ClipboardError> {
+            let (tx, rx) = mpsc::channel();
+            let operation = self
+                .generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            self.send(Command::ReadFile(tx, operation))?;
+            Ok(rx)
+        }
+
+        pub fn begin_set_file(
+            &self,
+            path: &str,
+        ) -> Result<Receiver<Result<(), ClipboardError>>, ClipboardError> {
+            let file = Selection::new(path).ok_or(clipboard::ClipboardError::Invalid)?;
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel();
+            self.send(Command::SetFile(file, tx))?;
+            Ok(rx)
+        }
+
         /// Enqueues an owned write; only the returned receiver waits for native confirmation.
         pub fn start_set(
             &self,
@@ -692,6 +724,7 @@ mod x11_impl {
     ) {
         let mut state = State {
             owned: None,
+            file: None,
             ownership_time: 0,
             active: None,
             operation: generation.load(Ordering::SeqCst),
@@ -726,6 +759,20 @@ mod x11_impl {
                 Ok(Command::Read(reply, operation)) => {
                     state.operation = operation;
                     let result = read_selection(&mut conn, window, &atoms, &mut state, &changes);
+                    let _ = reply.send(result);
+                }
+                Ok(Command::ReadFile(reply, operation)) => {
+                    state.operation = operation;
+                    let result = read_file(&mut conn, window, &atoms, &mut state, &changes);
+                    let _ = reply.send(result);
+                }
+                Ok(Command::SetFile(file, reply)) => {
+                    state.operation = state.generation.load(Ordering::SeqCst);
+                    let result = claim_selection(&mut conn, window, &atoms, &mut state, &changes)
+                        .map(|()| {
+                            state.owned = None;
+                            state.file = Some(file);
+                        });
                     let _ = reply.send(result);
                 }
                 Ok(Command::Set(text, reply)) => {
@@ -769,6 +816,7 @@ mod x11_impl {
             Event::SelectionClear(event) => {
                 if event.selection == atoms.clipboard && event.owner == window {
                     state.owned = None;
+                    state.file = None;
                 }
             }
             // An `INCR` acknowledgement arrives on the *requestor's* window, which is why
@@ -808,7 +856,14 @@ mod x11_impl {
                 .owned
                 .as_ref()
                 .is_some_and(|content| content.kind() == clipboard::ContentKind::Png);
-            let targets: &[Atom] = if image {
+            let targets: &[Atom] = if state.file.is_some() {
+                &[
+                    atoms.timestamp,
+                    atoms.targets,
+                    atoms.files[0],
+                    atoms.files[1],
+                ]
+            } else if image {
                 &[atoms.timestamp, atoms.targets, atoms.png]
             } else {
                 &[
@@ -845,6 +900,14 @@ mod x11_impl {
             return notify(conn, atoms, request, property);
         }
 
+        if let Some(file) = &state.file {
+            if let Some(mime) = file_mime(atoms, request.target) {
+                if let Some(payload) = file.payload(mime) {
+                    change_property(conn, target_window, property, request.target, 8, payload)?;
+                    return notify(conn, atoms, request, property);
+                }
+            }
+        }
         let supported = state
             .owned
             .as_ref()
@@ -991,6 +1054,19 @@ mod x11_impl {
         {
             return Err(ClipboardError::Internal("invalid PNG signature".to_owned()));
         }
+        claim_selection(conn, window, atoms, state, changes)?;
+        state.file = None;
+        state.owned = Some(Arc::new(content));
+        Ok(())
+    }
+
+    fn claim_selection(
+        conn: &mut RustConnection,
+        window: Window,
+        atoms: &Atoms,
+        state: &mut State,
+        changes: &Sender<Change>,
+    ) -> Result<(), ClipboardError> {
         let time = server_time(conn, window, atoms, state, changes)?;
         conn.set_selection_owner(window, atoms.clipboard, time)?;
         conn.flush()?;
@@ -1001,7 +1077,6 @@ mod x11_impl {
                 "the server did not hand us CLIPBOARD ownership".to_owned(),
             ));
         }
-        state.owned = Some(Arc::new(content));
         state.ownership_time = time;
         state.active = None;
         Ok(())
@@ -1057,6 +1132,9 @@ mod x11_impl {
         // Reading our own selection avoids a requestor/owner round trip to ourselves.
         let owner = conn.get_selection_owner(atoms.clipboard)?.reply()?.owner;
         if owner == window {
+            if state.file.is_some() {
+                return Err(clipboard::ClipboardError::Superseded.into());
+            }
             return Ok(Snapshot::new(state.owned.as_deref().cloned(), Vec::new()));
         }
         let (content, markers) = read_content(|name| -> Result<_, ClipboardError> {
@@ -1070,6 +1148,15 @@ mod x11_impl {
             };
             let bytes = read_target(conn, window, atoms, state, changes, target, property)?;
             if target == atoms.targets {
+                if bytes.as_ref().is_some_and(|targets| {
+                    targets
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|a| atoms.files.contains(&u32::from_ne_bytes(*a)))
+                }) {
+                    return Err(clipboard::ClipboardError::Superseded.into());
+                }
                 return Ok(bytes.map(|bytes| {
                     let mut names = Vec::new();
                     for (atom, name) in [
@@ -1095,6 +1182,103 @@ mod x11_impl {
         Ok(Snapshot::new(content, markers))
     }
 
+    fn file_mime(atoms: &Atoms, target: Atom) -> Option<&'static str> {
+        atoms
+            .files
+            .iter()
+            .position(|a| *a == target)
+            .map(|i| files::FILE_TYPES[i])
+    }
+
+    fn read_file(
+        conn: &mut RustConnection,
+        window: Window,
+        atoms: &Atoms,
+        state: &mut State,
+        changes: &Sender<Change>,
+    ) -> Option<String> {
+        let owner = conn
+            .get_selection_owner(atoms.clipboard)
+            .ok()?
+            .reply()
+            .ok()?
+            .owner;
+        if owner == NONE_ATOM {
+            return None;
+        }
+        if owner == window {
+            let file = state.file.as_ref()?;
+            return files::read_unix(|m| m == files::URI, |m| file.payload(m).map(|p| p.to_vec()));
+        }
+        let targets = read_target(
+            conn,
+            window,
+            atoms,
+            state,
+            changes,
+            atoms.targets,
+            atoms.read_property,
+        )
+        .ok()??;
+        let has = |target| {
+            targets
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|a| u32::from_ne_bytes(*a) == target)
+        };
+        let same = |conn: &RustConnection| {
+            conn.get_selection_owner(atoms.clipboard)
+                .ok()?
+                .reply()
+                .ok()
+                .map(|r| r.owner == owner)
+        };
+        if !same(conn)? {
+            return None;
+        }
+        if has(atoms.kde_hint) {
+            let hint = read_target(
+                conn,
+                window,
+                atoms,
+                state,
+                changes,
+                atoms.kde_hint,
+                atoms.hint_property,
+            )
+            .ok()??;
+            if hint.strip_suffix(&[0]).unwrap_or(&hint) != b"normal" {
+                return None;
+            }
+        }
+        let atom = |mime: &str| {
+            files::FILE_TYPES
+                .iter()
+                .position(|m| *m == mime)
+                .map(|i| atoms.files[i])
+        };
+        let path = files::read_unix(
+            |mime| atom(mime).is_some_and(has),
+            |mime| {
+                if !same(conn)? {
+                    return None;
+                }
+                read_target(
+                    conn,
+                    window,
+                    atoms,
+                    state,
+                    changes,
+                    atom(mime)?,
+                    atoms.read_property,
+                )
+                .ok()?
+            },
+        )?;
+        same(conn)?.then_some(path)
+    }
+
     /// `ConvertSelection` for one target and reads the reply, `INCR` included.
     fn read_target(
         conn: &mut RustConnection,
@@ -1105,7 +1289,9 @@ mod x11_impl {
         target: Atom,
         property: Atom,
     ) -> Result<Option<Vec<u8>>, ClipboardError> {
-        let cap = if target == atoms.png {
+        let cap = if atoms.files.contains(&target) {
+            files::MAX_NATIVE
+        } else if target == atoms.png {
             clipboard::MAX_IMAGE_BYTES as usize
         } else if target == atoms.targets {
             DEFAULT_MAX_REQUEST_SIZE
@@ -1335,6 +1521,44 @@ mod tests {
         })
         .unwrap();
         (content, markers, requested)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_file_list_survives_another_client_but_is_never_seen_as_text_or_an_image() {
+        let Some(_serial) = crate::capture::isolated_native_test() else {
+            return;
+        };
+        let sender = Clipboard::connect().unwrap();
+        let reader = Clipboard::connect().unwrap();
+        let file = "/tmp/Report #7 (тест).txt";
+        sender
+            .begin_set_file(file)
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reader.begin_read_file().unwrap().recv().unwrap().as_deref(),
+            Some(file)
+        );
+        assert!(matches!(
+            reader.read(),
+            Err(ClipboardError::Content(
+                clipboard::ClipboardError::Superseded
+            ))
+        ));
+        assert!(matches!(
+            sender.read(),
+            Err(ClipboardError::Content(
+                clipboard::ClipboardError::Superseded
+            ))
+        ));
+        sender
+            .set(clipboard::ClipboardContent::Text("next".into()))
+            .unwrap();
+        assert_eq!(reader.begin_read_file().unwrap().recv().unwrap(), None);
+        assert_eq!(reader.read().unwrap().content.unwrap().as_bytes(), b"next");
     }
 
     #[test]

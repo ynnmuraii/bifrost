@@ -92,6 +92,7 @@ mod glue {
         ext_data_control_source_v1::{self, ExtDataControlSourceV1},
     };
 
+    use clipboard::files::{self, Selection as FileSelection};
     use clipboard::ContentKind;
 
     use super::{
@@ -114,6 +115,8 @@ mod glue {
 
     /// One thing the caller asked the thread to do.
     enum Command {
+        ReadFile(oneshot::Sender<Option<String>>),
+        SetFile(FileSelection, oneshot::Sender<Result<(), String>>),
         /// Own the selection with this content (`None`: give the selection up).
         Set {
             content: Option<ClipboardContent>,
@@ -183,6 +186,19 @@ mod glue {
                     Err(clipboard::ClipboardError::Invalid)
                 }
             }
+        }
+
+        pub fn begin_read_file(&self) -> oneshot::Receiver<Option<String>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = self.commands.send(Command::ReadFile(tx));
+            rx
+        }
+
+        pub fn begin_set_file(&self, path: &str) -> Option<oneshot::Receiver<Result<(), String>>> {
+            let file = FileSelection::new(path)?;
+            let (tx, rx) = oneshot::channel();
+            self.commands.send(Command::SetFile(file, tx)).ok()?;
+            Some(rx)
         }
 
         /// Owns the selection, or gives it up with `None`.
@@ -346,6 +362,35 @@ mod glue {
                 if let Some(entry) = state.offer_mut(offer) {
                     entry.mimes.push(mime_type);
                 }
+            }
+        }
+    }
+
+    impl Dispatch<ExtDataControlSourceV1, FileSelection> for State {
+        fn event(
+            state: &mut Self,
+            source: &ExtDataControlSourceV1,
+            event: ext_data_control_source_v1::Event,
+            files: &FileSelection,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if !state.owned.as_ref().is_some_and(|s| s.id() == source.id()) {
+                return;
+            }
+            match event {
+                ext_data_control_source_v1::Event::Send { fd, mime_type } => {
+                    if let Some(data) = files.payload(&mime_type) {
+                        state.writer.queue(fd, Payload::LocalFile(data.clone()));
+                    }
+                }
+                ext_data_control_source_v1::Event::Cancelled => {
+                    state.writer.cancel();
+                    if let Some(old) = state.owned.take() {
+                        old.destroy();
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -544,6 +589,36 @@ mod glue {
         fn apply_commands(&mut self, commands: &Receiver<Command>) -> bool {
             loop {
                 match commands.try_recv() {
+                    Ok(Command::ReadFile(reply)) => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let latest = self.state.selection.as_ref().and_then(|current| {
+                            self.state
+                                .offers
+                                .iter()
+                                .find(|o| o.offer.id() == current.id())
+                        });
+                        if let Some(offer) = latest {
+                            read_file(offer, reply);
+                        } else {
+                            let _ = reply.send(None);
+                        }
+                    }
+                    Ok(Command::SetFile(file, applied)) => {
+                        if applied.is_closed() {
+                            continue;
+                        }
+                        self.replace_source();
+                        self.state.applied = None;
+                        let source = self.manager.create_data_source(&self.qh, file);
+                        source.offer(files::URI.into());
+                        source.offer(files::GNOME.into());
+                        self.device.set_selection(Some(&source));
+                        self.state.owned = Some(source);
+                        let callback = self.connection.display().sync(&self.qh, ());
+                        self.state.pending_applies.push((callback, applied));
+                    }
                     Ok(Command::Set { content, applied }) => {
                         if applied.is_closed() {
                             continue;
@@ -566,8 +641,7 @@ mod glue {
             }
         }
 
-        /// Takes the selection for `content`, or gives it up.
-        fn set_selection(&mut self, content: Option<ClipboardContent>) {
+        fn replace_source(&mut self) {
             self.state.writer.cancel();
             // A source is single-use: `set_selection` with a source that was already given
             // once is the `used_source` protocol error, so every `Set` creates a new one and
@@ -575,6 +649,11 @@ mod glue {
             if let Some(previous) = self.state.owned.take() {
                 previous.destroy();
             }
+        }
+
+        /// Takes the selection for `content`, or gives it up.
+        fn set_selection(&mut self, content: Option<ClipboardContent>) {
+            self.replace_source();
             match content {
                 Some(content) => {
                     let content = Arc::new(content);
@@ -620,6 +699,15 @@ mod glue {
             if offer.requested {
                 return;
             }
+            if crate::selection::has_file_list(&offer.mimes) {
+                offer.requested = true;
+                self.state.applied = None;
+                let _ = self.served_tx.send((
+                    self.state.selection_generation,
+                    Err(clipboard::ClipboardError::Superseded),
+                ));
+                return;
+            }
             let Some((mime, kind)) =
                 content_mime_of(&offer.mimes).map(|(mime, kind)| (mime.to_owned(), kind))
             else {
@@ -659,6 +747,42 @@ mod glue {
                 return;
             }
         }
+    }
+
+    fn read_file(offer: &Offer, reply: oneshot::Sender<Option<String>>) {
+        let source = offer.offer.clone();
+        let mimes = offer
+            .mimes
+            .iter()
+            .filter(|m| {
+                m.eq_ignore_ascii_case(KDE_PASSWORD_HINT)
+                    || files::FILE_TYPES.iter().any(|f| m.eq_ignore_ascii_case(f))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let _ = std::thread::Builder::new()
+            .name("clipboard-file-list".into())
+            .spawn(move || {
+                let name = |mime: &str| mimes.iter().find(|m| m.eq_ignore_ascii_case(mime));
+                let receive = |mime: &str| {
+                    if reply.is_closed() || !source.is_alive() {
+                        return None;
+                    }
+                    let (read, write) = rustix::pipe::pipe().ok()?;
+                    source.receive(name(mime)?.clone(), write.as_fd());
+                    drop(write);
+                    read_bounded(&read, files::MAX_NATIVE as u64, Duration::from_millis(450)).ok()
+                };
+                if name(KDE_PASSWORD_HINT).is_some()
+                    && !receive(KDE_PASSWORD_HINT)
+                        .is_some_and(|v| v == b"normal" || v == b"normal\0")
+                {
+                    let _ = reply.send(None);
+                    return;
+                }
+                let value = files::read_unix(|m| name(m).is_some(), receive);
+                let _ = reply.send(value.filter(|_| source.is_alive()));
+            });
     }
 
     /// Issues bounded reads off the event loop. The secret hint is consumed before any
@@ -788,9 +912,21 @@ mod glue {
         }
     }
 
+    enum Payload {
+        Shared(Arc<ClipboardContent>),
+        LocalFile(Arc<[u8]>),
+    }
+    impl Payload {
+        fn as_bytes(&self) -> &[u8] {
+            match self {
+                Self::Shared(c) => c.as_bytes(),
+                Self::LocalFile(data) => data,
+            }
+        }
+    }
     struct Transfer {
         fd: OwnedFd,
-        content: Arc<ClipboardContent>,
+        content: Payload,
         generation: u64,
     }
 
@@ -838,9 +974,12 @@ mod glue {
         }
 
         fn send(&self, fd: OwnedFd, content: &Arc<ClipboardContent>) {
+            self.queue(fd, Payload::Shared(Arc::clone(content)));
+        }
+        fn queue(&self, fd: OwnedFd, content: Payload) {
             let transfer = Transfer {
                 fd,
-                content: Arc::clone(content),
+                content,
                 generation: self.generation.load(Ordering::SeqCst),
             };
             // Closing an excess request's fd refuses that paste without blocking dispatch.
@@ -963,6 +1102,45 @@ mod glue {
                 },
                 changes,
             )
+        }
+
+        #[tokio::test]
+        async fn native_file_list_is_copy_only_and_invisible_to_the_text_path_on_an_isolated_compositor(
+        ) {
+            if std::env::var("BIFROST_TEST_KWIN_FILES").as_deref() != Ok("1") {
+                return;
+            }
+            let reader = Clipboard::connect().expect("isolated data control");
+            let sender = Clipboard::connect().unwrap();
+            let path = "/tmp/Report #7 (тест).txt";
+            sender.begin_set_file(path).unwrap().await.unwrap().unwrap();
+            assert!(matches!(
+                reader.changes.recv_timeout(Duration::from_secs(3)),
+                Ok(Err(clipboard::ClipboardError::Superseded))
+            ));
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), reader.begin_read_file())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .as_deref(),
+                Some(path)
+            );
+            sender
+                .begin_set_content(Some(ClipboardContent::Text("next".into())))
+                .await
+                .unwrap();
+            assert_eq!(
+                reader
+                    .changes
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap()
+                    .content
+                    .as_bytes(),
+                b"next"
+            );
+            assert_eq!(reader.begin_read_file().await.unwrap(), None);
         }
 
         #[test]

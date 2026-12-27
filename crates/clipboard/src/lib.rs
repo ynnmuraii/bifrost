@@ -22,6 +22,7 @@
 
 pub mod assembly;
 pub mod echo;
+pub mod files;
 pub mod policy;
 pub mod rate;
 pub mod source;

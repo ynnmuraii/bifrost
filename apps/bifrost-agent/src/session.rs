@@ -1953,6 +1953,9 @@ async fn report_clipboard_change<S: AsyncRead + AsyncWrite + Unpin>(
     match change {
         Ok(Some(change)) => send_clipboard_change(link, state, change).await,
         Ok(None) => Ok(()),
+        // A native file-list selection supersedes text without offering its
+        // fallback path and without labelling the user's file a secret.
+        Err(clipboard::ClipboardError::Superseded) => invalidate_clipboard_carry(link, state).await,
         Err(error) => {
             invalidate_clipboard_carry(link, state).await?;
             send_error(link, error.code(), "the local clipboard text was refused").await
