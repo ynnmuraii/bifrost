@@ -170,6 +170,18 @@ closed_enum! {
     } default Left
 }
 
+closed_enum! {
+    /// Automatic crossing behavior. Explicit requests use the normal admission checks.
+    pub enum EdgeMode {
+        Free => "free",
+        Smart => "smart",
+        Resistance => "resistance",
+        Dwell => "dwell",
+        Shortcut => "shortcut",
+        Blocked => "blocked",
+    } default Free
+}
+
 impl Edge {
     /// The matching [`geometry::Edge`].
     pub const fn to_geometry(self) -> geometry::Edge {
@@ -983,6 +995,8 @@ pub struct InputConfig {
     /// Dwell time at an edge before crossing, to avoid accidental transitions.
     #[serde(default)]
     pub edge_dwell_ms: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_rules: Vec<crate::edge::Rule>,
     /// Retreat from an edge a return came home through, in logical units: the edge is
     /// re-armed that far inward (or after a short pause without pushing into it).
     #[serde(default = "default_edge_hysteresis_px")]
@@ -1009,6 +1023,7 @@ impl Default for InputConfig {
             pointer_gain: default_pointer_gain(),
             pointer_profiles: BTreeMap::new(),
             edge_dwell_ms: 0,
+            edge_rules: Vec::new(),
             edge_hysteresis_px: default_edge_hysteresis_px(),
             takeover_threshold_px: default_takeover_threshold_px(),
             repeat_mode: RepeatMode::default(),
@@ -1038,6 +1053,7 @@ impl InputConfig {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.hotkeys.validate()?;
+        crate::edge::validate(&self.edge_rules)?;
         for (id, profile) in &self.pointer_profiles {
             if crate::node_id_from_hex(id).is_none()
                 || id.bytes().any(|b| b.is_ascii_uppercase())

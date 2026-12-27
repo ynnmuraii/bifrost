@@ -159,6 +159,7 @@ impl Session {
             .await;
             if matches!(saved, Ok(Ok(()))) {
                 self.hotkeys = pending.wanted;
+                self.edges.cancel();
                 #[cfg(feature = "audio")]
                 if let Some(audio) = &self.audio {
                     audio.hotkeys(&self.hotkeys);
@@ -212,6 +213,9 @@ impl Session {
     pub(super) async fn dispatch_hotkey(&mut self, action: i32) {
         match ipc::HotkeyAction::try_from(action) {
             Ok(ipc::HotkeyAction::FindCursor) => self.find_cursor(None).await,
+            Ok(ipc::HotkeyAction::ArmEdge) if !self.hotkeys.arm_edge.is_empty() => {
+                self.edges.released_chord(self.now_ms())
+            }
             Ok(ipc::HotkeyAction::GameGuardToggle) => {
                 let mode = if self.game_guard.mode == config::game_guard::Mode::Always {
                     "auto"

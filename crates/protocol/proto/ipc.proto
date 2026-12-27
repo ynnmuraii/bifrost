@@ -103,6 +103,7 @@ message AgentAttach {
   bool hide_cursor = 13;                    // `[appearance].hide_remote_cursor`
   repeated HotkeyBinding hotkeys = 14;
   repeated HotkeyBinding extra_hotkeys = 15; // older agents require exactly the original five in field 14
+  bool accept_edge_pressure = 16; // Observe only; never in recovery
 }
 
 // `[input].repeat_mode`: which side repeats a held key. ADR-006: one engine only — the
@@ -149,9 +150,11 @@ message HidKey { uint32 usage_page = 1; uint32 usage = 2; bool down = 3; }
 message PointerAbs { string display_id = 1; double x = 2; double y = 3; }
 message ButtonEv { uint32 button = 1; bool down = 2; }
 message ScrollEv { sint32 h120 = 1; sint32 v120 = 2; }
+// Outward physical effort at a clamped cursor. Not an input event; never injected.
+message EdgePressure { double dx = 1; double dy = 2; }
 message LocalEvent {
   uint64 monotonic_us = 1;
-  oneof ev { PointerAbs pointer = 10; HidKey key = 11; ButtonEv button = 12; ScrollEv scroll = 13; }
+  oneof ev { PointerAbs pointer = 10; HidKey key = 11; ButtonEv button = 12; ScrollEv scroll = 13; EdgePressure pressure = 14; }
 }
 
 message Inject { bytes lease_id = 1; uint64 input_batch_seq = 2; repeated LocalEvent events = 3; }
@@ -373,6 +376,7 @@ message GuiFrame {
     GuideResult guide_result = 82;
     FindCursor find_cursor = 83;
     SetPointer set_pointer = 84;
+    SetEdgeRule set_edge_rule = 85;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -416,6 +420,7 @@ enum GuiFeature {
   GUI_FEATURE_ALIGNMENT = 2;
   GUI_FEATURE_SCREEN_CUE = 3;
   GUI_FEATURE_POINTER = 4;
+  GUI_FEATURE_EDGE_RULES = 5;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
@@ -436,6 +441,17 @@ enum PointerOperation {
   POINTER_OPERATION_REVERT = 3;
 }
 message SetPointer { bytes peer_node_id = 1; PointerOperation operation = 2; PointerProfile profile = 3; }
+
+// Local source policy. Link id is resolved against the exact displayed layout.
+message EdgePolicy {
+  string mode = 1; // free, smart, resistance, dwell, shortcut, blocked
+  uint32 delay_ms = 2;
+  uint32 pressure = 3;
+  bool corners = 4;
+  bool window_controls = 5;
+  string taskbar = 6; // empty, bottom, top, left, right
+}
+message SetEdgeRule { string link_id = 1; uint64 revision = 2; bytes author = 3; EdgePolicy policy = 4; }
 
 // A trial adjusts only the two spans of a live bidirectional link. Document order,
 // display-local logical coordinates. The request id identifies this connection's trial.
@@ -485,6 +501,7 @@ enum HotkeyAction {
   HOTKEY_ACTION_CLAIM_OWNERSHIP = 4;
   HOTKEY_ACTION_GAME_GUARD_TOGGLE = 5;
   HOTKEY_ACTION_FIND_CURSOR = 6;
+  HOTKEY_ACTION_ARM_EDGE = 7;
 }
 message HotkeyBinding {
   HotkeyAction action = 1;
@@ -683,6 +700,7 @@ message LinkView {
   repeated string auto_displays = 7;
   bool disabled = 8;
   bool short_candidate = 9;
+  EdgePolicy policy = 10;
 }
 message EndpointView {
   string node_id = 1;

@@ -117,6 +117,7 @@ fn shortcut_action(id: &str) -> Option<config::HotkeyAction> {
         "claim_ownership" => Some(HotkeyAction::ClaimOwnership),
         "game_guard_toggle" => Some(HotkeyAction::GameGuardToggle),
         "find_cursor" => Some(HotkeyAction::FindCursor),
+        "arm_edge" => Some(HotkeyAction::ArmEdge),
         _ => None,
     }
 }
@@ -155,6 +156,11 @@ async fn register_shortcuts(
             "find_cursor",
             "Bifrost: find the active pointer",
             &bindings.find_cursor,
+        ),
+        (
+            "arm_edge",
+            "Bifrost: allow an edge crossing",
+            &bindings.arm_edge,
         ),
     ];
     let requested: Vec<_> = requested
@@ -1657,6 +1663,7 @@ mod activation_tests {
             ("claim_ownership", HotkeyAction::ClaimOwnership),
             ("game_guard_toggle", HotkeyAction::GameGuardToggle),
             ("find_cursor", HotkeyAction::FindCursor),
+            ("arm_edge", HotkeyAction::ArmEdge),
         ] {
             assert_eq!(shortcut_action(id), Some(action));
         }

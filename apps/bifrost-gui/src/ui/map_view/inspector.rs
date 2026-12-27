@@ -278,6 +278,9 @@ fn bridge_details(
                 )));
             }
         }
+        if !link.disabled {
+            super::edge_policy::show(ui, pal, vm, link, actions);
+        }
         let action = if link.disabled {
             Key::EnableBridge
         } else {

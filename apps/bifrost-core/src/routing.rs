@@ -201,6 +201,7 @@ pub fn attach(
         hide_cursor: appearance.hide_remote_cursor,
         hotkeys: Vec::new(),
         extra_hotkeys: Vec::new(),
+        accept_edge_pressure: mode == ipc::AgentMode::Normal,
     }
 }
 
@@ -857,6 +858,7 @@ pub fn lease_id(bytes: &[u8]) -> Option<[u8; 16]> {
 /// `ipc.proto` `LocalEvent` → the normalised vocabulary.
 pub fn input_event_of(event: &ipc::LocalEvent) -> Option<InputEvent> {
     match event.ev.as_ref()? {
+        ipc::local_event::Ev::Pressure(_) => None,
         ipc::local_event::Ev::Pointer(pointer) => Some(InputEvent::PointerAbsolute(
             input_model::Position::new(pointer.x, pointer.y),
         )),

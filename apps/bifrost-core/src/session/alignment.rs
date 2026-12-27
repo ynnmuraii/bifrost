@@ -130,6 +130,7 @@ impl Session {
         match self.prepare_trial(id, client, out, &request) {
             Ok(trial) => {
                 let ready = trial.progress(TrialStage::Ready, self.now_ms());
+                self.edges.cancel();
                 self.trial = Some(Box::new(trial));
                 ready
             }
@@ -210,12 +211,14 @@ impl Session {
             .filter(|trial| trial.client == client && trial.id == request.trial_id)
             .ok_or("TRIAL_ENDED")?;
         if !request.keep {
+            self.edges.cancel();
             self.trial = None;
             return Ok(None);
         }
         if trial.walk != Walk::Confirmed || self.router.focus() != fr::FocusState::Local {
             return Err("TRIAL_NOT_RETURNED");
         }
+        self.edges.cancel();
         let trial = self.trial.take().expect("matched trial");
         let text = trial.document(&self.layout)?;
         Ok(Some(
@@ -276,6 +279,7 @@ impl Session {
     }
 
     pub(super) fn interrupt_trial(&mut self) {
+        self.edges.cancel();
         if let Some(trial) = self.trial.take() {
             trial.report(TrialStage::Interrupted, self.now_ms());
         }
@@ -289,6 +293,7 @@ impl Session {
         let trial = self.trial.as_mut().expect("active trial");
         if now >= trial.until {
             trial.report(TrialStage::Expired, now);
+            self.edges.cancel();
             self.trial = None;
             return;
         }

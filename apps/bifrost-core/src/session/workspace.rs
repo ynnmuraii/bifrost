@@ -10,12 +10,17 @@ use crate::gui::Replies;
 pub(super) enum Edit {
     Rename(String),
     Pointer(NodeId, config::PointerProfile),
+    Edge(Box<config::edge::Rule>),
 }
 
 impl Edit {
     fn persist(&self, config: &mut config::Config) {
         match self {
             Self::Rename(name) => config.node.display_name.clone_from(name),
+            Self::Edge(rule) => rule.as_ref().clone().apply(
+                &mut config.input.edge_rules,
+                config::edge::Policy::from_dwell(config.input.edge_dwell_ms),
+            ),
             Self::Pointer(node, profile) => {
                 let key = crate::command::node_id_hex(node);
                 if *profile == config::PointerProfile::default() {
@@ -55,7 +60,7 @@ impl Session {
             let path = self.paths.config_file();
             let error = match &edit {
                 Edit::Rename(_) => "RENAME_WRITE",
-                Edit::Pointer(..) => "CONFIG_SAVE_FAILED",
+                Edit::Pointer(..) | Edit::Edge(_) => "CONFIG_SAVE_FAILED",
             };
             // FileLock can take several seconds. Keep servicing the link during the save.
             let save = tokio::task::spawn_blocking(move || {
@@ -94,6 +99,7 @@ impl Session {
                 self.publish_workspace_info().await;
             }
             Some(Edit::Pointer(peer, profile)) => self.pointer.applied(peer, profile),
+            Some(Edit::Edge(rule)) => self.edge_saved(*rule),
             None => {}
         }
         let result = ipc::OpResult {

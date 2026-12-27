@@ -391,6 +391,17 @@ fn main() -> std::process::ExitCode {
                 let axis = if vertical { "stacked" } else { "side" };
                 states.push((format!("{prefix}-align-{axis}-{tag}"), align));
             }
+            let mut edge = mockup(theme, None, lang);
+            edge.editor.links[0].policy = Some(
+                config::edge::Policy {
+                    corners: true,
+                    window_controls: true,
+                    taskbar: Some(config::Edge::Bottom),
+                    ..config::edge::Policy::from_dwell(300)
+                }
+                .into(),
+            );
+            states.push((format!("{prefix}-edge-policy-{tag}"), edge));
             let mut pointer = mockup(theme, None, lang);
             pointer.local(&Action::EditPointer {
                 peer: LAPTOP.to_owned(),
@@ -475,7 +486,14 @@ fn main() -> std::process::ExitCode {
                     continue;
                 }
                 let file = dir.join(filename);
-                let selection = if state.settings.pointer.is_some() {
+                let selection = if name.ends_with(&format!("edge-policy-{tag}")) {
+                    state
+                        .map_model()
+                        .links
+                        .into_iter()
+                        .find(|l| l.id == "link-0")
+                        .map(|l| MapShotSelection::Bridge(l.bridge_id))
+                } else if state.settings.pointer.is_some() {
                     Some(MapShotSelection::Display(LAPTOP.to_owned(), "eDP-1".into()))
                 } else {
                     (name.ends_with(&format!("inspector-{tag}"))
@@ -1895,6 +1913,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::Alignment as i32,
             ipc::GuiFeature::ScreenCue as i32,
             ipc::GuiFeature::Pointer as i32,
+            ipc::GuiFeature::EdgeRules as i32,
         ],
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,

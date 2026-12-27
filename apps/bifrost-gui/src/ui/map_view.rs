@@ -1,5 +1,6 @@
 //! The monitor map, draggable computers, links and quiet placement feedback.
 
+mod edge_policy;
 mod inspector;
 mod pointer;
 

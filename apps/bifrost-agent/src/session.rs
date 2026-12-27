@@ -53,7 +53,7 @@ struct HeldLease {
     current: Option<Vec<u8>>,
     receiver: bool,
     source_kind: Option<input_model::CaptureKind>,
-    switch_pending: Option<Instant>,
+    switch_pending: Option<(Instant, config::HotkeyAction)>,
     switch_cancelled_at: Option<Instant>,
     last_seq: u64,
     terminal_us: u64,
@@ -214,6 +214,9 @@ pub async fn run(args: &Args) -> anyhow::Result<()> {
     let result: anyhow::Result<()> = async {
         ready.set_image_clipboard(backend.image_clipboard_available());
         backend.set_effects(attach.edge_effects, attach.hide_cursor);
+        if mode == AgentMode::Normal as i32 && attach.accept_edge_pressure {
+            backend.enable_edge_pressure();
+        }
         if args.dry_inject {
             tracing::warn!("dry mode: no capture hooks, no injection; Inject is only logged");
         }
@@ -2043,6 +2046,16 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
                 None => tracing::trace!("event has no wire form and was dropped"),
             }
         }
+        Event::EdgePressure { dx, dy } => {
+            // Observe is intentionally outside a lease. Neither a preparing
+            // nor a committed source may replay an old boundary hint.
+            if held_lease.is_none() && !held_lease.receiver {
+                batch.push(ipc::LocalEvent {
+                    monotonic_us: monotonic_us(),
+                    ev: Some(ipc::local_event::Ev::Pressure(ipc::EdgePressure { dx, dy })),
+                });
+            }
+        }
         Event::AtEdge {
             barrier_id,
             activation,
@@ -2084,7 +2097,7 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
             link.send(Msg::HotkeysResult(result)).await?;
         }
         Event::HotkeyPressed {
-            action: config::HotkeyAction::SwitchNext,
+            action: action @ (config::HotkeyAction::SwitchNext | config::HotkeyAction::ArmEdge),
             issued_at,
         } => {
             let due = issued_at + SWITCH_RELEASE_WINDOW;
@@ -2097,7 +2110,7 @@ async fn handle_backend_event<S: AsyncRead + AsyncWrite + Unpin>(
                     .is_none_or(|cancelled| issued_at > cancelled)
                 && held_lease.switch_pending.is_none()
             {
-                held_lease.switch_pending = Some(due);
+                held_lease.switch_pending = Some((due, action));
             }
         }
         Event::HotkeyPressed { action, .. } => {
@@ -2298,7 +2311,7 @@ async fn service_pending_switch<S: AsyncRead + AsyncWrite + Unpin>(
     backend: &Backend,
     held: &mut HeldLease,
 ) -> anyhow::Result<()> {
-    let Some(due) = held.switch_pending else {
+    let Some((due, action)) = held.switch_pending else {
         return Ok(());
     };
     if Instant::now() >= due || !held.can_switch() {
@@ -2319,7 +2332,7 @@ async fn service_pending_switch<S: AsyncRead + AsyncWrite + Unpin>(
             held.cancel_switch();
             report_physical(link, backend, held).await?;
             link.send(Msg::HotkeyPressed(ipc::HotkeyPressed {
-                action: ipc::HotkeyAction::SwitchNext as i32,
+                action: action.ipc() as i32,
             }))
             .await?;
         }
@@ -5852,6 +5865,7 @@ mod tests {
                 hide_cursor: true,
                 hotkeys: Vec::new(),
                 extra_hotkeys: Vec::new(),
+                accept_edge_pressure: false,
             }))
             .await;
         match harness.recv().await {
@@ -6218,6 +6232,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edge_permission_requires_a_fresh_empty_physical_report_and_cannot_turn_into_switch_next(
+    ) {
+        let mut h = Harness::new().await;
+        safety_physical_key(&mut h, 0xe0, input_model::KeyState::Down).await;
+        h.event(Event::HotkeyPressed {
+            action: config::HotkeyAction::ArmEdge,
+            issued_at: Instant::now(),
+        })
+        .await;
+        service_pending_switch(&mut h.agent, &h.backend, &mut h.held)
+            .await
+            .unwrap();
+        h.quiet().await;
+        safety_physical_key(&mut h, 0xe0, input_model::KeyState::Up).await;
+        service_pending_switch(&mut h.agent, &h.backend, &mut h.held)
+            .await
+            .unwrap();
+        assert!(
+            matches!(h.core.recv().await.unwrap().msg,Some(Msg::PhysicalPressed(s)) if s.known && s.keys.is_empty() && s.buttons.is_empty())
+        );
+        assert!(
+            matches!(h.recv().await,Msg::HotkeyPressed(key) if key.action==ipc::HotkeyAction::ArmEdge as i32)
+        );
+    }
+
+    #[tokio::test]
+    async fn clamped_pressure_can_be_reported_but_not_injected_or_copied_into_a_lease() {
+        let mut h = Harness::new().await;
+        let event = Event::EdgePressure { dx: -4., dy: 2. };
+        h.event(event.clone()).await;
+        let sample = h.batch.pop().unwrap();
+        assert!(
+            matches!(&sample.ev,Some(ipc::local_event::Ev::Pressure(pressure)) if pressure.dx == -4. && pressure.dy == 2.)
+        );
+        assert!(backend::to_input_event(&sample).is_none());
+        h.held
+            .capture(vec![1; 16], input_model::CaptureKind::Remote);
+        h.event(event).await;
+        assert!(h.batch.is_empty());
+    }
+
+    #[tokio::test]
     async fn switch_hotkey_waits_for_chord_and_unrelated_key_release_then_emits_once() {
         let mut h = Harness::new().await;
         safety_physical_key(&mut h, 0xe0, input_model::KeyState::Down).await;
@@ -6286,7 +6342,7 @@ mod tests {
         })
         .await;
         assert!(h.held.switch_pending.is_some());
-        h.held.switch_pending = Some(Instant::now());
+        h.held.switch_pending = Some((Instant::now(), config::HotkeyAction::SwitchNext));
         service_pending_switch(&mut h.agent, &h.backend, &mut h.held)
             .await
             .unwrap();

@@ -14,17 +14,19 @@ pub enum HotkeyAction {
     ClaimOwnership,
     GameGuardToggle,
     FindCursor,
+    ArmEdge,
 }
 
 impl HotkeyAction {
     /// Registration slots are in IPC order. Slot zero is always the autonomous release.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::EmergencyRelease,
         Self::SwitchNext,
         Self::ReturnLocal,
         Self::ClaimOwnership,
         Self::GameGuardToggle,
         Self::FindCursor,
+        Self::ArmEdge,
     ];
     pub const LEGACY_COUNT: usize = 5;
 
@@ -37,6 +39,7 @@ impl HotkeyAction {
             Self::ClaimOwnership => Wire::ClaimOwnership,
             Self::GameGuardToggle => Wire::GameGuardToggle,
             Self::FindCursor => Wire::FindCursor,
+            Self::ArmEdge => Wire::ArmEdge,
         }
     }
 
@@ -55,6 +58,7 @@ impl HotkeyAction {
             Self::ClaimOwnership => "claim_ownership",
             Self::GameGuardToggle => "game_guard_toggle",
             Self::FindCursor => "find_cursor",
+            Self::ArmEdge => "arm_edge",
         }
     }
 
@@ -66,6 +70,7 @@ impl HotkeyAction {
             Self::ClaimOwnership => "input.hotkeys.claim_ownership",
             Self::GameGuardToggle => "input.hotkeys.game_guard_toggle",
             Self::FindCursor => "input.hotkeys.find_cursor",
+            Self::ArmEdge => "input.hotkeys.arm_edge",
         }
     }
 }
@@ -81,6 +86,8 @@ pub struct HotkeyBindings {
     pub game_guard_toggle: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub find_cursor: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub arm_edge: String,
 }
 
 impl Default for HotkeyBindings {
@@ -92,6 +99,7 @@ impl Default for HotkeyBindings {
             claim_ownership: "Ctrl+Alt+Shift+Home".to_owned(),
             game_guard_toggle: "Ctrl+Alt+Shift+G".to_owned(),
             find_cursor: String::new(),
+            arm_edge: String::new(),
         }
     }
 }
@@ -105,6 +113,7 @@ impl HotkeyBindings {
             HotkeyAction::ClaimOwnership => &self.claim_ownership,
             HotkeyAction::GameGuardToggle => &self.game_guard_toggle,
             HotkeyAction::FindCursor => &self.find_cursor,
+            HotkeyAction::ArmEdge => &self.arm_edge,
         }
     }
 
@@ -116,6 +125,7 @@ impl HotkeyBindings {
             HotkeyAction::ClaimOwnership => &mut self.claim_ownership,
             HotkeyAction::GameGuardToggle => &mut self.game_guard_toggle,
             HotkeyAction::FindCursor => &mut self.find_cursor,
+            HotkeyAction::ArmEdge => &mut self.arm_edge,
         } = chord;
     }
 

@@ -63,6 +63,7 @@
 
 pub mod audio;
 pub mod cli;
+pub mod edge;
 pub mod error;
 pub mod first_run;
 pub mod game_guard;

@@ -37,6 +37,7 @@ pub struct X11 {
     capture: Option<X11Capture>,
     source_kind: Option<CaptureKind>,
     pending_hotkeys: std::collections::VecDeque<Event>,
+    pub(super) edge_pressure: bool,
     injector: Option<X11Injector>,
     /// The receiver-takeover detector, when `[input].takeover_detection` armed it.
     ///
@@ -153,6 +154,7 @@ impl X11 {
             ready,
             source_kind: None,
             pending_hotkeys: std::collections::VecDeque::new(),
+            edge_pressure: false,
             capture: Some({
                 let mut capture =
                     X11Capture::new(CaptureKind::Observe).map_err(|error| error.to_string())?;
@@ -180,6 +182,7 @@ impl X11 {
             claim_ownership: String::new(),
             game_guard_toggle: String::new(),
             find_cursor: String::new(),
+            arm_edge: String::new(),
         })?;
         Ok(backend)
     }
@@ -506,6 +509,7 @@ impl X11 {
             // — which the X server repeats on its own schedule — spun the poll loop at full CPU
             // instead of its tick.
             let grab_active = capture.grab_active();
+            let before = capture.integrated_position();
             match drain_capture(
                 || {
                     next_source_capture(self.source_kind, grab_active, || {
@@ -514,6 +518,15 @@ impl X11 {
                 },
                 &mut self.repeats,
             ) {
+                Ok(Some(Event::Input(InputEvent::PointerAbsolute(point))))
+                    if self.edge_pressure
+                        && !grab_active
+                        && self.source_kind == Some(CaptureKind::Observe)
+                        && point == before =>
+                {
+                    let (dx, dy) = capture.last_motion_delta();
+                    return Some(Event::EdgePressure { dx, dy });
+                }
                 Ok(Some(event)) => return Some(event),
                 Ok(None) => {}
                 Err(error) => {
@@ -773,6 +786,7 @@ mod tests {
             capture: None,
             source_kind: None,
             pending_hotkeys: Default::default(),
+            edge_pressure: false,
             injector: None,
             detector: None,
             plan: None,

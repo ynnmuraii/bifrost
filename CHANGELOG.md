@@ -14,6 +14,8 @@ Each release is described in English and Russian. / Каждый выпуск о
 - High-polling mice can send buffered motion in short bursts. Clicks and both scroll axes keep their position in the event stream.
 - Adjust pointer speed, match physical travel and change scrolling for each computer. Try a change for 45 seconds before saving.
 - On X11 the pointer no longer sticks at the source monitor’s edge while controlling a larger desktop.
+- Each bridge can wait, require an outward push or a released shortcut, ignore glancing motion or block automatic switching. Protect corners, window controls and the taskbar side separately.
+- Returning by command or emergency release no longer sends the pointer straight back to the other computer. Move away from the edge before crossing again.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -26,6 +28,8 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Движение мыши с высокой частотой опроса передаётся короткими сериями. Положение кликов и порядок прокрутки по обеим осям сохраняются.
 - Для каждого компьютера можно подобрать скорость указателя, учесть размер экранов и изменить направление прокрутки по каждой оси. Перед сохранением есть 45 секунд на пробу.
 - В X11 при управлении большим экраном указатель больше не упирается в границу исходного рабочего стола.
+- На каждом мосту можно настроить задержку, сопротивление, переход по сочетанию, фильтр касательного движения или запрет автоматического перехода. Отдельно защищаются углы, кнопки окна и сторона панели задач.
+- После явного или аварийного возврата указатель не уходит на соседний экран повторно. Чтобы снова перейти, сначала отведите его от края.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

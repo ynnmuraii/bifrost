@@ -315,6 +315,7 @@ impl Session {
                 ipc::GuiFeature::Alignment as i32,
                 ipc::GuiFeature::ScreenCue as i32,
                 ipc::GuiFeature::Pointer as i32,
+                ipc::GuiFeature::EdgeRules as i32,
             ],
             role: if self.router.is_owner() {
                 "owner".to_owned()
@@ -657,6 +658,7 @@ impl Session {
                     resolved.extend(auto_displays(to));
                     Some(ipc::LinkView {
                         id: link.id.clone(),
+                        policy:self.layout.links.get(index).filter(|authored|authored.id==link.id).and_then(|authored|self.edges.for_window(self.node_id,authored)),
                         from: Some(endpoint_view(from)),
                         to: Some(endpoint_view(to)),
                         // A link's reverse direction is resolved by the same document
@@ -876,6 +878,20 @@ impl Session {
                 );
             }
             Msg::SetPointer(request) => self.set_pointer(request_id, connection_id, out, request),
+            Msg::SetEdgeRule(request) => match self.edge_edit(&request) {
+                Ok(edit) => self.save_preference(request_id, out, edit),
+                Err(code) => {
+                    answer(
+                        &out,
+                        request_id,
+                        Msg::OpResult(ipc::OpResult {
+                            ok: false,
+                            error_code: code.into(),
+                        }),
+                    )
+                    .await
+                }
+            },
             Msg::ClaimOwnership(_) => {
                 let response = self.claim().await;
                 answer(&out, request_id, Msg::OpResult(op_result(&response))).await;
@@ -1753,6 +1769,7 @@ impl Session {
             };
         }
         self.game_guard = wanted;
+        self.edges.cancel();
         self.game_guard_logged = false;
         ok()
     }

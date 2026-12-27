@@ -792,6 +792,7 @@ async fn run_async(
     session.set_pairing_request_source(config.pairing);
     session.set_hotkeys_source(config.input.hotkeys);
     session.set_pointer_source(config.input.pointer_profiles);
+    session.set_edge_source(config.input.edge_dwell_ms, config.input.edge_rules);
     session.set_update_policy(config.update.allow_remote_request);
     session.run().await.map_err(|error| error.to_string())
 }

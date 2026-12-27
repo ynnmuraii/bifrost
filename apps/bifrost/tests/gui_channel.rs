@@ -19,6 +19,8 @@
 //! hoped to be long enough.
 
 mod common;
+#[path = "gui_channel/edge_rules.rs"]
+mod edge_rules;
 #[cfg(target_os = "linux")]
 #[path = "gui_channel/native_marks.rs"]
 mod native_marks;

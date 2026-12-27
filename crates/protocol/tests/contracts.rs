@@ -142,6 +142,7 @@ fn game_guard_ipc_round_trip_and_append_only_tags() {
     );
     assert_eq!(ipc::HotkeyAction::GameGuardToggle as i32, 5);
     assert_eq!(ipc::HotkeyAction::FindCursor as i32, 6);
+    assert_eq!(ipc::HotkeyAction::ArmEdge as i32, 7);
     let extension = ipc::AgentAttach {
         extra_hotkeys: vec![ipc::HotkeyBinding {
             action: ipc::HotkeyAction::FindCursor as i32,
@@ -1097,6 +1098,43 @@ fn pointer_preferences_are_optional_for_older_windows_and_only_in_local_ipc() {
     assert_eq!(member.encode_to_vec()[0], 0x52);
     assert!(member.encode_to_vec().ends_with(&[0x58, 45]));
     round_trip(Channel::Ipc, member);
+}
+
+#[test]
+fn edge_rules_and_local_pressure_require_new_endpoints_and_leave_old_defaults_alone() {
+    use prost::Message;
+    assert!(
+        !ipc::AgentAttach::decode([0x10, 1].as_slice())
+            .unwrap()
+            .accept_edge_pressure
+    );
+    assert!(ipc::LinkView::decode([0x20, 1].as_slice())
+        .unwrap()
+        .policy
+        .is_none());
+    let motion = ipc::LocalEvent {
+        monotonic_us: 0,
+        ev: Some(ipc::local_event::Ev::Pressure(ipc::EdgePressure {
+            dx: 3.,
+            dy: -4.,
+        })),
+    };
+    assert_eq!(motion.encode_to_vec()[0], 0x72);
+    round_trip(Channel::Ipc, motion);
+    let edit = ipc::GuiFrame {
+        msg: Some(ipc::gui_frame::Msg::SetEdgeRule(ipc::SetEdgeRule {
+            link_id: "from-to".into(),
+            revision: 1,
+            author: vec![0x77; 32],
+            policy: Some(ipc::EdgePolicy {
+                mode: "smart".into(),
+                ..Default::default()
+            }),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(&edit.encode_to_vec()[..2], &[0xaa, 5]);
+    round_trip(Channel::Ipc, edit);
 }
 
 #[test]

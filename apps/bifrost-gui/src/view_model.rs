@@ -248,6 +248,7 @@ pub enum Request {
     FinishTransition,
     RenameComputer,
     Pointer(ipc::PointerOperation),
+    EdgeRule,
     /// `ClaimOwnership`.
     Claim,
     /// Directional home command, never a toggle.
@@ -318,6 +319,7 @@ impl Request {
             Request::TryTransition | Request::FinishTransition => text(lang, Key::AlignTransition),
             Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
+            Request::EdgeRule => text(lang, Key::EdgeBehavior),
             Request::Claim => text(lang, Key::TakeControl),
             Request::ReturnInput => text(lang, Key::ReturnInput),
             Request::Abandon => text(lang, Key::GiveControlBack),
@@ -1195,7 +1197,9 @@ impl ViewModel {
                     Request::PairWith | Request::PairingAnswer => Duration::from_secs(122),
                     // An addressed send waits for the core's 30-second apply verdict.
                     Request::SendClipboardHistory => Duration::from_secs(32),
-                    Request::RenameComputer | Request::Pointer(ipc::PointerOperation::Save) => {
+                    Request::RenameComputer
+                    | Request::EdgeRule
+                    | Request::Pointer(ipc::PointerOperation::Save) => {
                         config::lock::ACQUIRE_TIMEOUT + REQUEST_TIMEOUT
                     }
                     _ => REQUEST_TIMEOUT,
@@ -2097,6 +2101,11 @@ impl ViewModel {
                         self.config.display_name = name;
                     }
                 }
+                Request::EdgeRule => {
+                    let id = self.begin_request(Request::GetTopology, Instant::now());
+                    self.outgoing
+                        .push((id, Msg::GetTopology(ipc::GetTopology {})));
+                }
                 Request::Pointer(operation) => {
                     if operation != ipc::PointerOperation::Try {
                         self.settings.pointer = None;
@@ -2972,6 +2981,7 @@ pub enum Action {
     EditName(Option<String>),
     /// Change this node's public label, not its identity.
     RenameComputer(String),
+    SetEdgeRule(ipc::SetEdgeRule),
     EditPointer {
         peer: String,
         profile: config::PointerProfile,
@@ -3221,6 +3231,7 @@ impl Action {
                 }),
             ),
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
+            Action::SetEdgeRule(edit) => (Request::EdgeRule, Msg::SetEdgeRule(edit.clone())),
             Action::SetPointer {
                 peer,
                 operation,
@@ -4543,6 +4554,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::TransitionProgress(_) => "TransitionProgress",
         Msg::RenameComputer(_) => "RenameComputer",
         Msg::SetPointer(_) => "SetPointer",
+        Msg::SetEdgeRule(_) => "SetEdgeRule",
         Msg::SetClipboardImages(_) => "SetClipboardImages",
         Msg::SetPortalClipboardText(_) => "SetPortalClipboardText",
         Msg::SetClipboardPolicy(_) => "SetClipboardPolicy",
@@ -4628,6 +4640,9 @@ fn code_label(lang: Lang, code: &str) -> String {
         "INVALID_DISPLAY_NAME" => text(lang, Key::InvalidComputerName).to_owned(),
         "RENAME_WRITE" => text(lang, Key::RenameNotSaved).to_owned(),
         "RENAME_BUSY" | "SETTINGS_BUSY" => text(lang, Key::SettingsBusy).to_owned(),
+        "INVALID_EDGE_RULE" => text(lang, Key::EdgeInvalid).to_owned(),
+        "EDGE_NEEDS_KEY" => text(lang, Key::EdgeNeedsKey).to_owned(),
+        "EDGE_RULE_LIMIT" => text(lang, Key::EdgeLimit).to_owned(),
         "POINTER_RANGE" => text(lang, Key::PointerRange).to_owned(),
         "POINTER_OFFLINE" => text(lang, Key::PointerOffline).to_owned(),
         "CONFIG_SAVE_FAILED" => text(lang, Key::PreferenceNotSaved).to_owned(),
@@ -4656,6 +4671,7 @@ fn success_text(lang: Lang, request: Request) -> String {
             text(lang, Key::AlignTransition).to_owned()
         }
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
+        Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
         Request::Pointer(op) => text(
             lang,
             match op {
@@ -4692,6 +4708,7 @@ fn success_text(lang: Lang, request: Request) -> String {
 fn failure_text(lang: Lang, request: Request, code: &str) -> String {
     let label = code_label(lang, code);
     match request {
+        Request::EdgeRule if code == "LAYOUT_CONFLICT" => text(lang, Key::EdgeStale).to_owned(),
         Request::UpdateTopology if code == "LAYOUT_CONFLICT" => {
             text(lang, Key::TheLayoutWasChangedOnAnotherComputerDragItAgain).to_owned()
         }

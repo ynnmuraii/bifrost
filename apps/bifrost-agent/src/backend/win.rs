@@ -35,11 +35,16 @@ use input_model::RepeatFilter;
 pub(crate) struct SourceMotion {
     position: Option<input_model::Position>,
     scale: f64,
+    rim: (i8, i8),
 }
 
 impl SourceMotion {
     pub(crate) fn new(position: Option<input_model::Position>, scale: f64) -> Self {
-        Self { position, scale }
+        Self {
+            position,
+            scale,
+            rim: (0, 0),
+        }
     }
 
     pub(crate) fn normalize(&mut self, kind: CaptureKind, event: InputEvent) -> Option<InputEvent> {
@@ -62,6 +67,31 @@ impl SourceMotion {
         }
     }
 
+    fn observe_rim(&mut self, p: input_model::Position, rect: [i32; 4]) {
+        let [x, y, w, h] = rect.map(f64::from);
+        let axis = |v: f64, origin: f64, length: f64| {
+            if v <= origin {
+                -1
+            } else if v >= origin + length - 1.0 {
+                1
+            } else {
+                0
+            }
+        };
+        self.rim = (axis(p.x, x, w), axis(p.y, y, h));
+    }
+
+    fn pressure(&self, dx: i32, dy: i32) -> Option<Event> {
+        if dx.signum() * i32::from(self.rim.0) > 0 || dy.signum() * i32::from(self.rim.1) > 0 {
+            Some(Event::EdgePressure {
+                dx: f64::from(dx) / self.scale,
+                dy: f64::from(dy) / self.scale,
+            })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn seed_event(&self) -> Option<InputEvent> {
         self.position.map(InputEvent::PointerAbsolute)
     }
@@ -73,6 +103,7 @@ pub struct Win {
     capture: Option<Capture>,
     source_motion: Option<SourceMotion>,
     source_monitors: Vec<platform_win::displays::Monitor>,
+    pub(super) edge_pressure: bool,
     pending_source_seed: bool,
     injector: Injector,
     emergency: EmergencyCombo,
@@ -164,6 +195,7 @@ impl Win {
             ),
             source_motion: None,
             source_monitors: Vec::new(),
+            edge_pressure: false,
             pending_source_seed: false,
             injector: Injector::new(),
             emergency,
@@ -657,8 +689,17 @@ impl Win {
                 }
                 let motion = self.source_motion.as_mut().expect("checked just above");
                 if let InputEvent::PointerAbsolute(native) = event {
-                    if let Some(scale) = monitor_scale(&self.source_monitors, native) {
-                        motion.scale = scale;
+                    if let Some(monitor) = monitor_at(&self.source_monitors, native) {
+                        motion.scale = monitor.scale;
+                        if self.edge_pressure && mode == CaptureKind::Observe {
+                            motion.observe_rim(native, monitor.native);
+                        }
+                    } else {
+                        motion.rim = (0, 0);
+                    }
+                } else if let InputEvent::PointerRelative { dx, dy } = event {
+                    if self.edge_pressure && mode == CaptureKind::Observe {
+                        return motion.pressure(dx, dy);
                     }
                 }
                 return motion.normalize(mode, event).map(Event::Input);
@@ -825,9 +866,11 @@ impl Win {
             .map_err(|error| format!("cannot seed source motion: {error}"))?;
         let native = Capture::cursor_position()
             .map_err(|error| format!("cannot seed source motion: {error}"))?;
-        let scale = monitor_scale(&monitors, native).ok_or_else(|| {
-            "cannot seed source motion: cursor is outside known monitors".to_owned()
-        })?;
+        let scale = monitor_at(&monitors, native)
+            .ok_or_else(|| {
+                "cannot seed source motion: cursor is outside known monitors".to_owned()
+            })?
+            .scale;
         self.source_motion = Some(SourceMotion::new(
             Some(input_model::Position::new(
                 native.x / scale,
@@ -863,17 +906,14 @@ fn needs_source_seed(
     motion.is_none() || monitors.is_empty()
 }
 
-fn monitor_scale(
+fn monitor_at(
     monitors: &[platform_win::displays::Monitor],
     point: input_model::Position,
-) -> Option<f64> {
-    monitors
-        .iter()
-        .find(|monitor| {
-            let [x, y, width, height] = monitor.native.map(f64::from);
-            point.x >= x && point.x < x + width && point.y >= y && point.y < y + height
-        })
-        .map(|monitor| monitor.scale)
+) -> Option<&platform_win::displays::Monitor> {
+    monitors.iter().find(|monitor| {
+        let [x, y, width, height] = monitor.native.map(f64::from);
+        point.x >= x && point.x < x + width && point.y >= y && point.y < y + height
+    })
 }
 
 fn capture_error(error: &CaptureError) -> String {
@@ -1312,6 +1352,28 @@ mod tests {
         assert!(task.await.unwrap().is_err());
         assert!(!read.accept_sequence(started, 2));
         assert!(read.dirty, "the current selection still needs reading");
+    }
+
+    #[test]
+    fn raw_intent_is_only_outward_and_never_moves_the_observed_cursor() {
+        let mut m = SourceMotion::new(Some(input_model::Position::new(-0.5, 50.0)), 2.0);
+        let seed = m.seed_event();
+        m.observe_rim(
+            input_model::Position::new(-1., 100.),
+            [-1920, 0, 1920, 1080],
+        );
+        assert_eq!(
+            m.pressure(8, -4),
+            Some(Event::EdgePressure { dx: 4., dy: -2. })
+        );
+        assert_eq!(m.pressure(0, 20), None);
+        assert_eq!(m.pressure(-1, 0), None);
+        m.observe_rim(
+            input_model::Position::new(-8., 100.),
+            [-1920, 0, 1920, 1080],
+        );
+        assert_eq!(m.pressure(40, 0), None);
+        assert_eq!(m.seed_event(), seed);
     }
 
     #[test]

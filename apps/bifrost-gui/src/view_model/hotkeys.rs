@@ -12,6 +12,7 @@ pub const ROWS: [(i32, TextKey, &str); config::HotkeyAction::ALL.len()] = [
     (4, TextKey::ClaimOwnership, "Ctrl+Alt+Shift+Home"),
     (5, TextKey::GameMode, "Ctrl+Alt+Shift+G"),
     (6, TextKey::FindCursor, ""),
+    (7, TextKey::ArmEdge, ""),
 ];
 
 /// Capture state survives repainting, but never writes a local config file.

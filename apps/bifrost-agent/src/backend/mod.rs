@@ -82,6 +82,8 @@ pub enum Backend {
 pub enum Event {
     /// Normalised input to forward (`CapturedBatch`).
     Input(InputEvent),
+    /// A physical push while the observed desktop cursor cannot move any farther.
+    EdgePressure { dx: f64, dy: f64 },
     /// The emergency combination was recognised; the agent already restored local
     /// control (rule 3).
     Emergency,
@@ -783,6 +785,16 @@ impl Backend {
         }
     }
 
+    pub(crate) fn enable_edge_pressure(&mut self) {
+        match self {
+            #[cfg(windows)]
+            Backend::Win(backend) => backend.edge_pressure = true,
+            #[cfg(target_os = "linux")]
+            Backend::X11(backend) => backend.edge_pressure = true,
+            _ => {}
+        }
+    }
+
     /// Already-buffered source samples only. Never wait for the next polling tick.
     pub(crate) fn try_source_event(&mut self) -> Option<Event> {
         match self {
@@ -909,7 +921,7 @@ pub fn to_input_event(event: &ipc::LocalEvent) -> Option<InputEvent> {
                 pointer.x, pointer.y,
             )))
         }
-        ipc::local_event::Ev::Pointer(_) => None,
+        ipc::local_event::Ev::Pointer(_) | ipc::local_event::Ev::Pressure(_) => None,
         ipc::local_event::Ev::Key(key) => Some(InputEvent::Key {
             key: HidKey {
                 page: u16::try_from(key.usage_page).ok()?,

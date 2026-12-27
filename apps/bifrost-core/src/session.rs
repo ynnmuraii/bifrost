@@ -40,6 +40,7 @@ mod audio;
 mod clipboard_follow;
 mod cues;
 mod discovery;
+mod edges;
 /// The GUI's half of the session: `GuiFrame` requests and the events pushed to the window.
 mod gui;
 pub(crate) mod hotkeys;
@@ -663,6 +664,7 @@ pub struct Session {
     /// `input.pointer_gain`, applied to captured deltas while a source lease is remote.
     pointer_gain: f64,
     pointer: pointer::Pointer,
+    edges: edges::Edges,
     /// `input.edge_hysteresis_px` in logical units: the retreat that re-arms the edge a
     /// return came back through (`topology::ReturnGuard`).
     edge_hysteresis_px: f64,
@@ -897,6 +899,7 @@ impl Session {
             layout,
             pointer_gain,
             pointer: pointer::Pointer::default(),
+            edges: edges::Edges::default(),
             edge_hysteresis_px,
             edge_guard: None,
             transition_retry: transition_retry::TransitionRetry::default(),
@@ -1113,6 +1116,7 @@ impl Session {
                 self.topology_error = Some(error.to_string());
             }
         }
+        self.edges.rebuild(self.topology.as_ref());
     }
 
     /// Hands a pending display-id migration to the ordinary layout CAS path.
@@ -1494,6 +1498,7 @@ impl Session {
             self.service_trial();
             self.service_cues();
             self.service_pointer();
+            self.service_edge().await;
             // A high-rate mouse must not rebuild the whole tray/map snapshot per sample.
             // Focus changes and all control turns bypass the presentation cadence.
             if !input_only
@@ -1596,6 +1601,9 @@ impl Session {
         if let Some(trial) = &self.trial {
             deadline = deadline.min(trial.until);
         }
+        if let Some(until) = self.edges.deadline() {
+            deadline = deadline.min(until);
+        }
         if let Some(until) = self.pointer.deadline() {
             deadline = deadline.min(until);
         }
@@ -1658,7 +1666,19 @@ impl Session {
         if self.trial.is_some() {
             self.observe_trial_input(&input, now);
         }
+        let phase = self.router.focus();
+        match &input {
+            fr::Input::Local(fr::LocalInput::Emergency | fr::LocalInput::SuspendOrLock) => {
+                self.pending_target = None;
+                self.edges.returned_by_command();
+            }
+            fr::Input::Local(fr::LocalInput::SwitchRequest { .. }) => self.edges.cancel(),
+            _ => {}
+        }
         let outputs = self.router.handle(now, input);
+        if phase != self.router.focus() || !self.router.is_owner() {
+            self.edges.cancel();
+        }
         if let Some((peer, lease_id)) = previous_source {
             let normal_leave = outputs.iter().any(|output| {
                 matches!(
@@ -3777,6 +3797,9 @@ impl Session {
                     );
                     self.game_guard_logged = false;
                 }
+                if self.game_guard_signals.app != signals.app {
+                    self.edges.cancel();
+                }
                 self.game_guard_signals = signals.clone();
                 if !signals.app.is_empty() {
                     self.game_guard_last_app = signals.app.clone();
@@ -4103,8 +4126,20 @@ impl Session {
         for event in events {
             // Only absolute positions are tracked: the wire carries no relative motion
             // (`docs/ipc.proto`: the source integrates deltas into a `PointerAbs`).
-            let Some(protocol::ipc::local_event::Ev::Pointer(pointer)) = event.ev.as_ref() else {
-                continue;
+            use protocol::ipc::local_event::Ev;
+            let pointer = match event.ev.as_ref() {
+                Some(Ev::Pointer(p)) => p,
+                Some(Ev::Pressure(push)) => {
+                    if !remote && self.edges.pressure_wanted() {
+                        self.edges
+                            .push(geometry::Point::new(push.dx, push.dy), self.now_ms());
+                    }
+                    continue;
+                }
+                other => {
+                    self.edges.discrete(matches!(other, Some(Ev::Key(_))));
+                    continue;
+                }
             };
             // The captured position is in the node's logical space, so it is resolved
             // against the manifests before anything geometric happens.
@@ -4119,8 +4154,26 @@ impl Session {
                 )
             }) {
                 Some(position) => position,
-                None => continue,
+                None => {
+                    self.edges.cancel();
+                    continue;
+                }
             };
+            if !remote && self.edges.needs_seed() && self.router.focus() == fr::FocusState::Local {
+                if let Some(display) = self
+                    .topology
+                    .as_ref()
+                    .and_then(|t| t.display(&self.node_id, &position.display_id))
+                {
+                    self.edges.observe_return(
+                        &position,
+                        display.logical_size(),
+                        self.edge_hysteresis_px,
+                    );
+                }
+                self.local_pointer = Some(position);
+                continue;
+            }
             let position = &position;
             let motion = match self
                 .local_pointer
@@ -4130,6 +4183,7 @@ impl Session {
                 Some(last) => geometry::Point::new(position.x - last.x, position.y - last.y),
                 None => {
                     // A new display: the first event seeds the position, there is no step.
+                    self.edges.cancel();
                     self.local_pointer = Some(position.clone());
                     continue;
                 }
@@ -4177,7 +4231,14 @@ impl Session {
             activation,
         ) {
             Ok((position, transition)) => {
-                if self.manager.handle(&transition.target.node).await.is_none()
+                if !self
+                    .routing_topology()
+                    .and_then(|t| t.display(&self.node_id, &position.display_id))
+                    .is_some_and(|display| {
+                        self.edges
+                            .portal_allows(&transition, display.logical_size())
+                    })
+                    || self.manager.handle(&transition.target.node).await.is_none()
                     || self
                         .transition_retry
                         .blocked(&transition.target.node, self.now_ms())
@@ -4397,21 +4458,40 @@ impl Session {
             return;
         }
         self.sample_edgefx(position).await;
-        let step = match self.routing_topology() {
-            Some(topology) => geometry::resolve_motion(topology, &self.node_id, position, motion),
-            None => None,
-        };
-        let Some(transition) = step else {
-            return;
-        };
-        if self.suppress_guarded_edge() {
+        if motion.x == 0. && motion.y == 0. {
             return;
         }
-        if self.edge_guard.as_mut().is_some_and(|guard| {
-            guard.blocks_crossing(position, transition.source.edge, pushing, now)
-        }) {
+        let Some((transition, size)) = self.routing_topology().and_then(|topology| {
+            let transition = geometry::resolve_motion(topology, &self.node_id, position, motion)?;
+            Some((
+                transition,
+                topology
+                    .display(&self.node_id, &position.display_id)?
+                    .logical_size(),
+            ))
+        }) else {
+            self.edges.cancel();
+            return;
+        };
+        if self.suppress_guarded_edge()
+            || self.edge_guard.as_mut().is_some_and(|guard| {
+                guard.blocks_crossing(position, transition.source.edge, pushing, now)
+            })
+        {
+            self.edges.cancel();
             return;
         }
+        if let Some(hit) = self.edges.consider(transition, position, size, motion, now) {
+            self.open_local_edge(position, hit).await;
+        }
+    }
+
+    async fn open_local_edge(
+        &mut self,
+        position: &geometry::Position,
+        transition: geometry::Transition,
+    ) {
+        let now = self.now_ms();
         let target = transition.target.node;
         if target == self.node_id {
             return;
@@ -4468,95 +4548,115 @@ impl Session {
         let step = self.pointer.motion(motion, self.pointer_gain);
         let (advanced, crossing) = crate::topology::remote_step(topology, &node, &position, step);
         let Some(transition) = crossing else {
+            if step.x != 0. || step.y != 0. {
+                self.edges.cancel();
+            }
             self.remote_pointer = Some(advanced);
             return;
         };
         let target = transition.target.node;
+        if target != self.node_id {
+            let Some(size) = topology
+                .display(&node, &position.display_id)
+                .map(|d| d.logical_size())
+            else {
+                return;
+            };
+            if self.suppress_guarded_edge() || !self.link_generations.contains_key(&target) {
+                self.edges.cancel();
+                self.remote_pointer = Some(advanced);
+                return;
+            }
+            if let Some(hit) = self
+                .edges
+                .consider(transition, &advanced, size, step, self.now_ms())
+            {
+                self.chain_to(target, hit.target_position).await;
+            } else {
+                self.remote_pointer = Some(advanced);
+            }
+            return;
+        }
+        // Safety return to the physical source is never subject to exit policy.
+        self.edges.cancel();
         let entry_position = transition.target_position;
-        let topology_revision = self.router.topology_revision();
         let attempted_x = position.x + step.x;
         let attempted_y = position.y + step.y;
-        let mut return_effect = None;
-        if target == self.node_id {
-            // The reverse direction of the link we came in on: back to Local, with the
-            // reason the FSM takes from the trigger (`RETURN_EDGE`).
-            let bounds = topology
-                .display(&node, &position.display_id)
-                .map(|display| display.logical_bounds);
-            tracing::info!(
-                batch_seq = diagnostic.batch_seq,
-                remote_node = %node,
-                remote_display = %position.display_id,
-                previous_remote_x = position.x,
-                previous_remote_y = position.y,
-                new_remote_x = advanced.x,
-                new_remote_y = advanced.y,
-                attempted_remote_x = attempted_x,
-                attempted_remote_y = attempted_y,
-                source_sample_dx = motion.x,
-                source_sample_dy = motion.y,
-                routed_sample_dx = step.x,
-                routed_sample_dy = step.y,
-                batch_source_dx = diagnostic.dx,
-                batch_source_dy = diagnostic.dy,
-                max_abs_raw_captured_dx = diagnostic.large.then_some(diagnostic.max_abs_dx),
-                max_abs_raw_captured_dy = diagnostic.large.then_some(diagnostic.max_abs_dy),
-                source_edge = ?transition.source.edge,
-                target_edge = ?transition.target.edge,
-                target_display = %entry_position.display_id,
-                target_x = entry_position.x,
-                target_y = entry_position.y,
-                logical_bounds_x = bounds.map(|bounds| bounds.x),
-                logical_bounds_y = bounds.map(|bounds| bounds.y),
-                logical_bounds_width = bounds.map(|bounds| bounds.width),
-                logical_bounds_height = bounds.map(|bounds| bounds.height),
-                "the pointer came back over the entry edge; returning to Local"
-            );
-            self.remote_pointer = None;
-            self.remote_node = None;
-            // Disarm the edge the pointer came home through until it leaves the band: a
-            // pointer that came home sitting on the edge would otherwise resolve a fresh
-            // crossing on the next sample (see `arm_return_guard`).
-            self.arm_return_guard(transition.target.edge, &entry_position);
-            return_effect = self.routing_topology().and_then(|topology| {
-                crate::edgefx::entry(
-                    topology,
-                    &self.node_id,
-                    &entry_position.display_id,
-                    entry_position.x,
-                    entry_position.y,
-                )
-            });
-        } else {
-            // A link that leads further on: the lease has to be released first, so the
-            // target is remembered and walked once the FSM is Local again.
-            tracing::info!(peer = %target, "the pointer crossed a chained link");
-            self.pending_target = Some((target, entry_position.clone()));
-            self.remote_pointer = None;
-            self.remote_node = None;
-        }
-        let peer = self
-            .router
-            .lease()
-            .source()
-            .map(|lease| lease.peer)
-            .unwrap_or(target);
-        self.feed(fr::Input::Local(fr::LocalInput::SwitchRequest {
-            trigger: fr::SwitchTrigger::Edge,
-            target: peer,
-            // The receiver ignores the position of a return (the pointer is already
-            // there); the chained entry point is carried by `pending_target`.
-            entry_position: geometry::Position::new(entry_position.display_id.clone(), 0.0, 0.0),
-            topology_revision,
-        }))
-        .await;
-        if target == self.node_id {
-            self.trial_return(transition.link);
-        }
+        let bounds = self
+            .routing_topology()
+            .and_then(|t| t.display(&node, &position.display_id))
+            .map(|d| d.logical_bounds);
+        tracing::info!(
+            batch_seq = diagnostic.batch_seq,
+            remote_node = %node,
+            remote_display = %position.display_id,
+            previous_remote_x = position.x,
+            previous_remote_y = position.y,
+            new_remote_x = advanced.x,
+            new_remote_y = advanced.y,
+            attempted_remote_x = attempted_x,
+            attempted_remote_y = attempted_y,
+            source_sample_dx = motion.x,
+            source_sample_dy = motion.y,
+            routed_sample_dx = step.x,
+            routed_sample_dy = step.y,
+            batch_source_dx = diagnostic.dx,
+            batch_source_dy = diagnostic.dy,
+            max_abs_raw_captured_dx = diagnostic.large.then_some(diagnostic.max_abs_dx),
+            max_abs_raw_captured_dy = diagnostic.large.then_some(diagnostic.max_abs_dy),
+            source_edge = ?transition.source.edge,
+            target_edge = ?transition.target.edge,
+            target_display = %entry_position.display_id,
+            target_x = entry_position.x,
+            target_y = entry_position.y,
+            logical_bounds_x = bounds.map(|bounds| bounds.x),
+            logical_bounds_y = bounds.map(|bounds| bounds.y),
+            logical_bounds_width = bounds.map(|bounds| bounds.width),
+            logical_bounds_height = bounds.map(|bounds| bounds.height),
+            "the pointer came back over the entry edge; returning to Local"
+        );
+        self.remote_pointer = None;
+        self.remote_node = None;
+        // Disarm the edge the pointer came home through until it leaves the band: a
+        // pointer that came home sitting on the edge would otherwise resolve a fresh
+        // crossing on the next sample (see `arm_return_guard`).
+        self.arm_return_guard(transition.target.edge, &entry_position);
+        let return_effect = self.routing_topology().and_then(|topology| {
+            crate::edgefx::entry(
+                topology,
+                &self.node_id,
+                &entry_position.display_id,
+                entry_position.x,
+                entry_position.y,
+            )
+        });
+        self.leave_at_edge(entry_position.display_id).await;
+        self.trial_return(transition.link);
         if let Some((update, display)) = return_effect {
             let frame = self.edgefx.push(update, &display, self.now_ms());
             self.send_edgefx(frame).await;
         }
+    }
+
+    async fn chain_to(&mut self, target: NodeId, entry: geometry::Position) {
+        let display = entry.display_id.clone();
+        self.pending_target = Some((target, entry));
+        self.remote_pointer = None;
+        self.remote_node = None;
+        self.leave_at_edge(display).await;
+    }
+
+    async fn leave_at_edge(&mut self, display: geometry::DisplayId) {
+        let Some((peer, _)) = self.remote_input_lease() else {
+            return;
+        };
+        self.feed(fr::Input::Local(fr::LocalInput::SwitchRequest {
+            trigger: fr::SwitchTrigger::Edge,
+            target: peer,
+            entry_position: geometry::Position::new(display, 0.0, 0.0),
+            topology_revision: self.router.topology_revision(),
+        }))
+        .await;
     }
 
     /// Freeze each motion run before its discrete edge, not at the end of the IPC batch.
@@ -4688,6 +4788,7 @@ impl Session {
                 tracing::warn!(%error, "an agent frame from the tail could not be handled");
             }
         }
+        self.edges.cancel();
         self.game_guard_signals = protocol::ipc::GameGuardSignals::default();
         self.game_guard_logged = false;
         self.fail_clipboard_applies().await;
@@ -5118,8 +5219,10 @@ impl Session {
             }
             _ => None,
         });
+        self.edges.cancel();
         self.apply(outputs).await;
         if explicit_return && refusal.is_none() {
+            self.edges.returned_by_command();
             self.service_clipboard_follow(true).await;
         }
         match refusal {
@@ -5152,6 +5255,7 @@ impl Session {
         let Some(peer) = peer else {
             self.release_source_local_sound();
             self.pending_target = None;
+            self.edges.returned_by_command();
             let input = match self.router.lease() {
                 fr::LeaseSlot::Idle => None,
                 fr::LeaseSlot::Source(lease) if lease.state == fr::SourceState::Releasing => None,
