@@ -67,6 +67,8 @@ pub mod inject;
 #[cfg(target_os = "linux")]
 pub mod keymap;
 #[cfg(target_os = "linux")]
+pub mod language;
+#[cfg(target_os = "linux")]
 pub mod marker;
 
 #[cfg(target_os = "linux")]
@@ -79,6 +81,16 @@ pub use inject::{InjectResult, PressedLedger, X11Injector};
 pub use keymap::{
     evdev_to_x11_keycode, hid_key_to_x11_keycode, x11_keycode_to_hid_key, EMERGENCY_F12_X11_KEYCODE,
 };
+
+#[cfg(target_os = "linux")]
+fn local_connection(
+) -> Result<(x11rb::rust_connection::RustConnection, usize), Box<dyn std::error::Error>> {
+    let display = std::env::var("DISPLAY")?;
+    if !(display.starts_with(':') || display.starts_with("unix:")) {
+        return Err("a local X server is required".into());
+    }
+    Ok(x11rb::connect(Some(&display))?)
+}
 
 #[cfg(target_os = "linux")]
 mod error {

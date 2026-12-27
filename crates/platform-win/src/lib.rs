@@ -147,6 +147,8 @@ pub mod dpi;
 #[cfg(windows)]
 pub mod inject;
 #[cfg(windows)]
+pub mod language;
+#[cfg(windows)]
 pub mod strip;
 #[cfg(windows)]
 pub mod veil;

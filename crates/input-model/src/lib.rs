@@ -36,6 +36,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod language;
 pub mod repeat;
 
 pub use repeat::RepeatFilter;

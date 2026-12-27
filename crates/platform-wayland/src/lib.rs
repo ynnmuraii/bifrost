@@ -108,6 +108,8 @@ mod grant;
 #[cfg(target_os = "linux")]
 mod inject;
 #[cfg(target_os = "linux")]
+pub mod language;
+#[cfg(target_os = "linux")]
 pub mod overlay;
 #[cfg(target_os = "linux")]
 mod relative;

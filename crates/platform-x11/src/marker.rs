@@ -1,4 +1,5 @@
 //! Explicit short-lived overlays. Neither grab the pointer nor ask the WM to focus a window.
+use crate::local_connection as connect;
 use edgefx::marker::Marker;
 use x11rb::{
     connection::Connection,
@@ -138,14 +139,6 @@ impl MarkWindow {
         }
         Ok(Self { _connection: conn })
     }
-}
-
-fn connect() -> Result<(RustConnection, usize), Error> {
-    let display = std::env::var("DISPLAY")?;
-    if !(display.starts_with(':') || display.starts_with("unix:")) {
-        return Err("a local X server is required".into());
-    }
-    Ok(x11rb::connect(Some(&display))?)
 }
 
 #[cfg(test)]

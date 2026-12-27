@@ -18,7 +18,7 @@ clipboard = { path = "../clipboard" }
 [target.'cfg(target_os = "linux")'.dependencies]
 input-model = { path = "../input-model" }
 edgefx = { path = "../edgefx" }
-x11rb = { version = "0.14", features = ["xtest", "xinput", "randr", "xfixes"] }
+x11rb = { version = "0.14", features = ["xtest", "xinput", "randr", "xfixes", "xkb"] }
 # Safe `poll(2)` wrapper, used to give `X11Capture::next_event` a real timeout
 # without `unsafe`. x11rb already depends on rustix (same major) so this adds no
 # new compilation units.
