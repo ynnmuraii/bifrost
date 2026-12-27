@@ -581,15 +581,8 @@ fn slider(
     slider: egui::Slider<'_>,
 ) -> egui::Response {
     ui.scope(|ui| {
-        // The same visible rail and circular handle as Appearance's particle-speed control.
         ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(80.0, 200.0);
-        let visuals = ui.visuals_mut();
-        visuals.widgets.inactive.bg_fill = pal.line;
-        visuals.widgets.hovered.bg_fill = pal.line;
-        visuals.widgets.active.bg_fill = pal.line;
-        visuals.selection.bg_fill = pal.accent;
-        visuals.slider_trailing_fill = true;
-        visuals.handle_shape = egui::style::HandleShape::Circle;
+        widgets::style_slider(ui, pal, pal.line);
         ui.add_enabled(enabled, slider)
     })
     .inner

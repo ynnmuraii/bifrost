@@ -220,19 +220,20 @@ impl Dry {
         // A dry wheel, the way `click` is a dry click: the file holds the signed number of
         // notches, and every notch becomes its own event — a wheel run may not be merged, so
         // the queue hands them over one by one.
-        if let Some(detents) = take_wheel_control(&dir.join("wheel")) {
+        if let Some((horizontal, detents)) = take_wheel_control(&dir.join("wheel"))
+            .map(|v| (false, v))
+            .or_else(|| take_wheel_control(&dir.join("hwheel")).map(|h| (true, h)))
+        {
             if self.capturing && detents != 0 {
-                let step = detents.signum().saturating_mul(120);
+                let step = detents.signum() * 120;
+                let event = InputEvent::Scroll {
+                    h120: if horizontal { step } else { 0 },
+                    v120: if horizontal { 0 } else { step },
+                };
                 for _ in 1..detents.unsigned_abs() {
-                    self.motion.push_back(Some(InputEvent::Scroll {
-                        h120: 0,
-                        v120: step,
-                    }));
+                    self.motion.push_back(Some(event));
                 }
-                return Some(InputEvent::Scroll {
-                    h120: 0,
-                    v120: step,
-                });
+                return Some(event);
             }
             if !self.capturing {
                 // Outside Remote the local desktop would have scrolled; this is the same

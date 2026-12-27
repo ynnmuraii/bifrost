@@ -1069,6 +1069,37 @@ fn a_screen_mark_is_optional_and_a_negative_receipt_survives_framing() {
 }
 
 #[test]
+fn pointer_preferences_are_optional_for_older_windows_and_only_in_local_ipc() {
+    use prost::Message;
+    let old = ipc::MemberStatus::decode([0x18, 1].as_slice()).unwrap();
+    assert!(old.online && old.pointer_profile.is_none() && old.pointer_trial_s == 0);
+    let profile = ipc::PointerProfile {
+        motion_percent: 100,
+        scroll_percent: 80,
+        reverse_vertical: true,
+        ..Default::default()
+    };
+    let request = ipc::GuiFrame {
+        msg: Some(ipc::gui_frame::Msg::SetPointer(ipc::SetPointer {
+            peer_node_id: vec![0xab; 32],
+            operation: ipc::PointerOperation::Try as i32,
+            profile: Some(profile),
+        })),
+        ..Default::default()
+    };
+    assert_eq!(&request.encode_to_vec()[..2], &[0xa2, 5]);
+    round_trip(Channel::Ipc, request);
+    let member = ipc::MemberStatus {
+        pointer_profile: Some(profile),
+        pointer_trial_s: 45,
+        ..Default::default()
+    };
+    assert_eq!(member.encode_to_vec()[0], 0x52);
+    assert!(member.encode_to_vec().ends_with(&[0x58, 45]));
+    round_trip(Channel::Ipc, member);
+}
+
+#[test]
 fn local_trial_features_are_absent_on_old_cores_and_progress_is_correlated() {
     use ipc::gui_frame::Msg;
     use prost::Message;

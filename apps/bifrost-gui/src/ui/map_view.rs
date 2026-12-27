@@ -1,6 +1,7 @@
 //! The monitor map, draggable computers, links and quiet placement feedback.
 
 mod inspector;
+mod pointer;
 
 use std::time::Duration;
 

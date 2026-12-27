@@ -46,6 +46,7 @@ pub(crate) mod hotkeys;
 mod pair_requests;
 /// The pairing window and its ceremonies (ALPN `pair/1` on the link listener).
 mod pairing;
+mod pointer;
 #[cfg(test)]
 mod test_support;
 mod transition_retry;
@@ -565,7 +566,7 @@ pub struct Session {
     peer_displays: BTreeMap<NodeId, (u64, Vec<protocol::wire::Display>)>,
     peer_system_names: BTreeMap<NodeId, String>,
     peer_workspace: BTreeMap<NodeId, protocol::wire::WorkspaceInfo>,
-    pending_rename: Option<workspace::Rename>,
+    pending_preference: Option<workspace::Pending>,
     backend: String,
     trust: identity::TrustStore,
     /// Serialized writer for the ownership pair and the layout revision (`config.toml`).
@@ -661,6 +662,7 @@ pub struct Session {
     layout: config::TopologyConfig,
     /// `input.pointer_gain`, applied to captured deltas while a source lease is remote.
     pointer_gain: f64,
+    pointer: pointer::Pointer,
     /// `input.edge_hysteresis_px` in logical units: the retreat that re-arms the edge a
     /// return came back through (`topology::ReturnGuard`).
     edge_hysteresis_px: f64,
@@ -894,6 +896,7 @@ impl Session {
             pending_default_layout: None,
             layout,
             pointer_gain,
+            pointer: pointer::Pointer::default(),
             edge_hysteresis_px,
             edge_guard: None,
             transition_retry: transition_retry::TransitionRetry::default(),
@@ -904,7 +907,7 @@ impl Session {
             peer_displays: BTreeMap::new(),
             peer_system_names: BTreeMap::new(),
             peer_workspace: BTreeMap::new(),
-            pending_rename: None,
+            pending_preference: None,
             local_pointer: None,
             remote_pointer: None,
             remote_seed_lease: None,
@@ -999,6 +1002,7 @@ impl Session {
     /// Assembles the layout using the configured snapshot until a non-empty live report
     /// arrives for a member.
     fn rebuild_topology(&mut self) {
+        self.pointer.invalidate();
         crate::topology::forget_revoked_nodes(&mut self.layout, &self.trust);
         let (displays, peers) = crate::topology::live_inputs(
             &self.layout,
@@ -1369,7 +1373,7 @@ impl Session {
                         gui_request = request;
                         Step::Gui
                     },
-                    name = workspace::saved(&mut self.pending_rename) => Step::NameSaved(name),
+                    edit = workspace::saved(&mut self.pending_preference) => Step::PreferenceSaved(edit),
                     event = self.pairing_events.recv() => Step::Pairing(event),
                     resolution = self.pending_resolution_rx.recv() => Step::PendingResolution(resolution),
                     () = tokio::time::sleep_until(deadline) => Step::Tick,
@@ -1417,7 +1421,7 @@ impl Session {
                         tracing::warn!("the GUI request channel stopped");
                     }
                 },
-                Step::NameSaved(name) => self.finish_rename(name).await,
+                Step::PreferenceSaved(edit) => self.finish_preference(edit).await,
                 Step::Pairing(Some(event)) => self.on_pairing_event(event).await,
                 Step::Pairing(None) => {
                     tracing::warn!("the pairing channel stopped");
@@ -1489,6 +1493,7 @@ impl Session {
             self.publish_default_layout().await;
             self.service_trial();
             self.service_cues();
+            self.service_pointer();
             // A high-rate mouse must not rebuild the whole tray/map snapshot per sample.
             // Focus changes and all control turns bypass the presentation cadence.
             if !input_only
@@ -1590,6 +1595,9 @@ impl Session {
         let mut deadline = now_ms.saturating_add(IDLE_TICK.as_millis() as u64);
         if let Some(trial) = &self.trial {
             deadline = deadline.min(trial.until);
+        }
+        if let Some(until) = self.pointer.deadline() {
+            deadline = deadline.min(until);
         }
         if let Some(until) = self.cues.deadline() {
             deadline = deadline.min(until);
@@ -4457,7 +4465,7 @@ impl Session {
         ) else {
             return;
         };
-        let step = geometry::Point::new(motion.x * self.pointer_gain, motion.y * self.pointer_gain);
+        let step = self.pointer.motion(motion, self.pointer_gain);
         let (advanced, crossing) = crate::topology::remote_step(topology, &node, &position, step);
         let Some(transition) = crossing else {
             self.remote_pointer = Some(advanced);
@@ -4560,6 +4568,9 @@ impl Session {
         for segment in capture_runs(events) {
             let before = self.remote_input_lease();
             self.seed_remote_input_position();
+            if let Some((peer, lease)) = before {
+                self.prepare_pointer(peer, lease);
+            }
             self.track_pointer(segment, diagnostic).await;
             // A crossing may end the lease halfway through the capture batch.
             if before != self.remote_input_lease() {
@@ -4570,7 +4581,8 @@ impl Session {
                 self.report_input_flow(false, segment.len());
                 continue;
             }
-            let frozen = freeze_capture_run(segment, self.remote_pointer.as_ref());
+            let mut frozen = freeze_capture_run(segment, self.remote_pointer.as_ref());
+            self.pointer.scroll(&mut frozen);
             self.forward_captured(frozen).await;
         }
     }
@@ -5664,7 +5676,7 @@ enum Step {
     GuiClient(Result<ipc::transport::ClientStream, ipc::IpcError>),
     /// One request from a connected GUI.
     Gui,
-    NameSaved(Option<String>),
+    PreferenceSaved(Option<workspace::Edit>),
     /// One report from a pairing ceremony.
     Pairing(Option<pairing::Event>),
     /// One event from the clipboard runtime: a bound channel, a message, or a lost channel.

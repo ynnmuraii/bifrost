@@ -198,6 +198,17 @@ pub fn hint(ui: &mut Ui, pal: &Palette, label: &str) -> Response {
     show_galley(ui, galley)
 }
 
+/// Use in a dedicated scope so the rail colours do not leak into adjacent controls.
+pub(super) fn style_slider(ui: &mut Ui, pal: &Palette, rail: Color32) {
+    let visuals = ui.visuals_mut();
+    visuals.widgets.inactive.bg_fill = rail;
+    visuals.widgets.hovered.bg_fill = rail;
+    visuals.widgets.active.bg_fill = rail;
+    visuals.selection.bg_fill = pal.accent;
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
+}
+
 /// The kinds of `.btn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

@@ -247,6 +247,7 @@ pub enum Request {
     TryTransition,
     FinishTransition,
     RenameComputer,
+    Pointer(ipc::PointerOperation),
     /// `ClaimOwnership`.
     Claim,
     /// Directional home command, never a toggle.
@@ -316,6 +317,7 @@ impl Request {
             Request::ShowGuides => text(lang, Key::ShowGuides),
             Request::TryTransition | Request::FinishTransition => text(lang, Key::AlignTransition),
             Request::RenameComputer => text(lang, Key::RenameComputer),
+            Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::Claim => text(lang, Key::TakeControl),
             Request::ReturnInput => text(lang, Key::ReturnInput),
             Request::Abandon => text(lang, Key::GiveControlBack),
@@ -761,6 +763,8 @@ impl Pairing {
 pub struct Settings {
     /// Keep a failed rename editable without changing the displayed, committed name.
     pub rename_draft: Option<String>,
+    /// Only the selected computer can consume this unsaved draft.
+    pub pointer: Option<(String, config::PointerProfile)>,
     /// What a clipboard toggle asked for, until `Status` shows it or the core refuses.
     pub clipboard_pending: Option<bool>,
     /// What the images toggle asked for, until `Status` shows it or the core refuses.
@@ -1191,7 +1195,9 @@ impl ViewModel {
                     Request::PairWith | Request::PairingAnswer => Duration::from_secs(122),
                     // An addressed send waits for the core's 30-second apply verdict.
                     Request::SendClipboardHistory => Duration::from_secs(32),
-                    Request::RenameComputer => config::lock::ACQUIRE_TIMEOUT + REQUEST_TIMEOUT,
+                    Request::RenameComputer | Request::Pointer(ipc::PointerOperation::Save) => {
+                        config::lock::ACQUIRE_TIMEOUT + REQUEST_TIMEOUT
+                    }
                     _ => REQUEST_TIMEOUT,
                 },
             clipboard_target: None,
@@ -2091,6 +2097,13 @@ impl ViewModel {
                         self.config.display_name = name;
                     }
                 }
+                Request::Pointer(operation) => {
+                    if operation != ipc::PointerOperation::Try {
+                        self.settings.pointer = None;
+                    }
+                    let id = self.begin_request(Request::GetStatus, Instant::now());
+                    self.outgoing.push((id, Msg::GetStatus(ipc::GetStatus {})));
+                }
                 Request::ExportDiagnostics => {
                     self.settings.export = Some(Outcome::done(line.clone()));
                 }
@@ -2711,6 +2724,9 @@ impl ViewModel {
             }
             Action::Align(edit) => self.edit_alignment(edit),
             Action::EditName(draft) => self.settings.rename_draft.clone_from(draft),
+            Action::EditPointer { peer, profile } => {
+                self.settings.pointer = Some((peer.clone(), *profile))
+            }
             Action::RenameComputer(name) => self.settings.rename_draft = Some(name.clone()),
             Action::ToggleDock => self.pairing.expanded = !self.pairing.expanded,
             // «Открыть окно сопряжения»: the window of the rail closes and the dock, which
@@ -2956,6 +2972,15 @@ pub enum Action {
     EditName(Option<String>),
     /// Change this node's public label, not its identity.
     RenameComputer(String),
+    EditPointer {
+        peer: String,
+        profile: config::PointerProfile,
+    },
+    SetPointer {
+        peer: String,
+        operation: ipc::PointerOperation,
+        profile: config::PointerProfile,
+    },
     /// Become the owner of input.
     Claim,
     /// End the current transfer and stay local.
@@ -3196,6 +3221,19 @@ impl Action {
                 }),
             ),
             Action::FindCursor => (Request::FindCursor, Msg::FindCursor(ipc::FindCursor {})),
+            Action::SetPointer {
+                peer,
+                operation,
+                profile,
+            } => (
+                Request::Pointer(*operation),
+                Msg::SetPointer(ipc::SetPointer {
+                    peer_node_id: config::node_id_from_hex(peer)?.to_vec(),
+                    operation: *operation as i32,
+                    profile: (*operation != ipc::PointerOperation::Revert)
+                        .then(|| (*profile).into()),
+                }),
+            ),
             Action::RenameComputer(name) => (
                 Request::RenameComputer,
                 Msg::RenameComputer(ipc::RenameComputer {
@@ -4504,6 +4542,7 @@ fn message_name(msg: &Msg) -> &'static str {
         Msg::FinishTransition(_) => "FinishTransition",
         Msg::TransitionProgress(_) => "TransitionProgress",
         Msg::RenameComputer(_) => "RenameComputer",
+        Msg::SetPointer(_) => "SetPointer",
         Msg::SetClipboardImages(_) => "SetClipboardImages",
         Msg::SetPortalClipboardText(_) => "SetPortalClipboardText",
         Msg::SetClipboardPolicy(_) => "SetClipboardPolicy",
@@ -4588,7 +4627,10 @@ fn code_label(lang: Lang, code: &str) -> String {
         "TRIAL_NOT_RETURNED" => text(lang, Key::TrialReady).to_owned(),
         "INVALID_DISPLAY_NAME" => text(lang, Key::InvalidComputerName).to_owned(),
         "RENAME_WRITE" => text(lang, Key::RenameNotSaved).to_owned(),
-        "RENAME_BUSY" => text(lang, Key::RenameBusy).to_owned(),
+        "RENAME_BUSY" | "SETTINGS_BUSY" => text(lang, Key::SettingsBusy).to_owned(),
+        "POINTER_RANGE" => text(lang, Key::PointerRange).to_owned(),
+        "POINTER_OFFLINE" => text(lang, Key::PointerOffline).to_owned(),
+        "CONFIG_SAVE_FAILED" => text(lang, Key::PreferenceNotSaved).to_owned(),
         "BAD_REQUEST" => text(lang, Key::TheCoreDidNotUnderstandTheRequest).to_owned(),
         other => fill_named(lang, Key::CodeOther, &[("other", &other)]),
     }
@@ -4614,6 +4656,15 @@ fn success_text(lang: Lang, request: Request) -> String {
             text(lang, Key::AlignTransition).to_owned()
         }
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
+        Request::Pointer(op) => text(
+            lang,
+            match op {
+                ipc::PointerOperation::Save => Key::PointerSaved,
+                ipc::PointerOperation::Try => Key::PointerTryActive,
+                _ => Key::PointerReverted,
+            },
+        )
+        .to_owned(),
         Request::SetClipboardImages => text(lang, Key::Images).to_owned(),
         Request::SetPortalClipboardText => text(lang, Key::PortalClipboardText).to_owned(),
         Request::GetClipboardHistory => text(lang, Key::TheClipboardHistoryIsRefreshed).to_owned(),

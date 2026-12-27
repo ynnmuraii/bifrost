@@ -97,8 +97,8 @@ pub use schema::{
     ClipboardConfig, ClipboardRoutingPolicy, ClipboardTransfer, Config, DiscoveryConfig,
     DisplayConfig, DisplayMapConfig, Edge, EndpointConfig, InputConfig, Language, LinkConfig,
     LogConfig, LogLevel, MapConfig, NetworkConfig, NodeConfig, PairingConfig, PeerConfig,
-    PlatformConfig, RepeatMode, SizeMode, TakeoverDetection, TimingConfig, TopologyConfig,
-    UiConfig, WorkspaceConfig,
+    PlatformConfig, PointerProfile, RepeatMode, SizeMode, TakeoverDetection, TimingConfig,
+    TopologyConfig, UiConfig, WorkspaceConfig,
 };
 pub use topology::{node_id_from_hex, parse_node_ref, peer_reference};
 

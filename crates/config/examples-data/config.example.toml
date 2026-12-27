@@ -51,6 +51,9 @@ repeat_guard_ms = 150                # нет input/renew дольше — recei
 
 [input]
 pointer_gain = 1.0
+# Индивидуальная скорость и прокрутка задаются в свойствах второго экрана.
+# [input.pointer_profiles."<id>"]: motion_percent, scroll_percent (25–400),
+# match_distance, reverse_vertical, reverse_horizontal (по умолчанию false).
 edge_dwell_ms = 0                    # задержка у края против случайного перехода
 edge_hysteresis_px = 8
 takeover_threshold_px = 12           # receiver: физическое движение для takeover

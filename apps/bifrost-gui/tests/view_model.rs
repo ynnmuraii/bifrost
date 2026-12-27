@@ -23,6 +23,52 @@ use support::{
 };
 
 #[test]
+fn pointer_draft_waits_for_a_successful_save_and_cannot_target_a_display_name() {
+    use protocol::ipc::{OpResult, PointerOperation};
+    let mut vm = view();
+    vm.apply(event(Msg::Status(status_with("LOCAL"))));
+    let profile = config::PointerProfile {
+        motion_percent: 130,
+        ..Default::default()
+    };
+    let draft = Action::EditPointer {
+        peer: PEER_NODE.to_owned(),
+        profile,
+    };
+    assert!(draft.wire().is_none());
+    vm.local(&draft);
+    let save = |peer: &str| Action::SetPointer {
+        peer: peer.into(),
+        operation: PointerOperation::Save,
+        profile,
+    };
+    assert!(save("linux-box").wire().is_none());
+    let Some((request, Msg::SetPointer(payload))) = save(PEER_NODE).wire() else {
+        panic!("expected a pointer save")
+    };
+    assert_eq!(
+        payload.peer_node_id,
+        config::node_id_from_hex(PEER_NODE).unwrap()
+    );
+    for ok in [false, true] {
+        let id = vm.begin_request(request, Instant::now());
+        vm.apply(answer(
+            id,
+            Msg::OpResult(OpResult {
+                ok,
+                error_code: if ok {
+                    String::new()
+                } else {
+                    "CONFIG_SAVE_FAILED".into()
+                },
+            }),
+        ));
+        assert_eq!(vm.settings.pointer.is_none(), ok);
+        assert_eq!(vm.outcome.as_ref().unwrap().is_success(), ok);
+    }
+}
+
+#[test]
 fn a_refused_claim_is_reported_as_failure_not_control_taken() {
     for lang in [ui_text::Lang::En, ui_text::Lang::Ru] {
         let mut vm = view();

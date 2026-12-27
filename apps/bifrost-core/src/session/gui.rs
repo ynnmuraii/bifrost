@@ -281,6 +281,8 @@ impl Session {
                         .get(&record.node_id)
                         .filter(|_| connected)
                         .and_then(|info| info.clipboard_enabled),
+                    pointer_profile: Some(self.pointer.saved(record.node_id).into()),
+                    pointer_trial_s: self.pointer.remaining(record.node_id, self.now_ms()),
                     is_owner: owner == Some(record.node_id),
                     link_state: if connected { "READY" } else { "OFFLINE" }.to_owned(),
                     app_version: self
@@ -312,6 +314,7 @@ impl Session {
                 ipc::GuiFeature::Rename as i32,
                 ipc::GuiFeature::Alignment as i32,
                 ipc::GuiFeature::ScreenCue as i32,
+                ipc::GuiFeature::Pointer as i32,
             ],
             role: if self.router.is_owner() {
                 "owner".to_owned()
@@ -866,9 +869,13 @@ impl Session {
                 answer(&out, request_id, Msg::PendingEdits(edits)).await;
             }
             Msg::RenameComputer(rename) => {
-                self.begin_rename(request_id, out, rename.display_name)
-                    .await;
+                self.save_preference(
+                    request_id,
+                    out,
+                    super::workspace::Edit::Rename(rename.display_name),
+                );
             }
+            Msg::SetPointer(request) => self.set_pointer(request_id, connection_id, out, request),
             Msg::ClaimOwnership(_) => {
                 let response = self.claim().await;
                 answer(&out, request_id, Msg::OpResult(op_result(&response))).await;

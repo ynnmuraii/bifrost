@@ -391,6 +391,25 @@ fn main() -> std::process::ExitCode {
                 let axis = if vertical { "stacked" } else { "side" };
                 states.push((format!("{prefix}-align-{axis}-{tag}"), align));
             }
+            let mut pointer = mockup(theme, None, lang);
+            pointer.local(&Action::EditPointer {
+                peer: LAPTOP.to_owned(),
+                profile: config::PointerProfile {
+                    motion_percent: 140,
+                    match_distance: true,
+                    ..Default::default()
+                },
+            });
+            pointer
+                .status
+                .as_mut()
+                .unwrap()
+                .members
+                .iter_mut()
+                .find(|m| m.node_id == *LAPTOP)
+                .unwrap()
+                .pointer_trial_s = 32;
+            states.push((format!("{prefix}-pointer-{tag}"), pointer));
             let mut rename = mockup(theme, None, lang);
             rename.local(&Action::EditName(Some("WORKSTATION".into())));
             states.push((format!("{prefix}-rename-{tag}"), rename));
@@ -456,9 +475,13 @@ fn main() -> std::process::ExitCode {
                     continue;
                 }
                 let file = dir.join(filename);
-                let selection = (name.ends_with(&format!("inspector-{tag}"))
-                    || state.settings.rename_draft.is_some())
-                .then(|| MapShotSelection::Display(WORKSTATION.to_owned(), "DISPLAY1".into()));
+                let selection = if state.settings.pointer.is_some() {
+                    Some(MapShotSelection::Display(LAPTOP.to_owned(), "eDP-1".into()))
+                } else {
+                    (name.ends_with(&format!("inspector-{tag}"))
+                        || state.settings.rename_draft.is_some())
+                    .then(|| MapShotSelection::Display(WORKSTATION.to_owned(), "DISPLAY1".into()))
+                };
                 match shoot_frame(
                     state.clone(),
                     &file,
@@ -1844,6 +1867,8 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         remote_update: false,
         pairing_maybe_removed: false,
         clipboard_enabled: Some(name != "LAPTOP"),
+        pointer_profile: Some(config::PointerProfile::default().into()),
+        pointer_trial_s: 0,
         node_id: id.to_owned(),
         display_name: name.to_owned(),
         online,
@@ -1869,6 +1894,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::Rename as i32,
             ipc::GuiFeature::Alignment as i32,
             ipc::GuiFeature::ScreenCue as i32,
+            ipc::GuiFeature::Pointer as i32,
         ],
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,
@@ -2065,6 +2091,8 @@ fn with_vertical_peer(view: &ViewModel) -> Option<ViewModel> {
             remote_update: false,
             pairing_maybe_removed: false,
             clipboard_enabled: None,
+            pointer_profile: None,
+            pointer_trial_s: 0,
             node_id: peer,
             display_name: "LAPTOP".to_owned(),
             online: true,

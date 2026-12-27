@@ -1104,13 +1104,7 @@ fn draw_card(
     ui.scope_builder(egui::UiBuilder::new().max_rect(v.slider), |ui| {
         ui.spacing_mut().slider_width = v.slider.width();
         ui.spacing_mut().interact_size.y = v.slider.height();
-        let visuals = ui.visuals_mut();
-        visuals.widgets.inactive.bg_fill = pal.ink2;
-        visuals.widgets.hovered.bg_fill = pal.ink2;
-        visuals.widgets.active.bg_fill = pal.ink2;
-        visuals.selection.bg_fill = pal.accent;
-        visuals.slider_trailing_fill = true;
-        visuals.handle_shape = egui::style::HandleShape::Circle;
+        super::widgets::style_slider(ui, pal, pal.ink2);
         let response = ui.add(egui::Slider::new(&mut new_gain, 0..=100).show_value(false));
         response.widget_info(|| {
             egui::WidgetInfo::slider(true, f64::from(gain), text(lang, Key::AudioGain))

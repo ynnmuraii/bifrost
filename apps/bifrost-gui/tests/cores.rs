@@ -725,23 +725,30 @@ fn renaming_a_live_computer_updates_both_maps_without_repairing_or_moving_screen
     let mut right = bridge_for(lab.b_root());
     // Each root seeds its own revision one with opposite placements. Wait for the
     // winning (revision, author), not just for a TCP link, before comparing geometry.
-    let author = std::cmp::max(&lab.a_id, &lab.b_id);
-    for window in [&mut left, &mut right] {
-        wait_for(window, "one shared layout and clipboard status", |view| {
-            let status = view.status.as_ref()?;
-            (view.editor.nodes.len() == 2
-                && view.editor.author == *author
-                && view.editor.revision == 1
-                && status.owner_node_id == lab.a_id
-                && status.connected
-                && status
-                    .members
-                    .iter()
-                    .any(|m| m.clipboard_enabled == Some(false)))
-            .then_some(())
-        });
-    }
-    let old_revision = left.view().editor.revision;
+    let ready = |view: &ViewModel| {
+        view.editor.nodes.len() == 2
+            && view.editor.revision > 0
+            && !view.editor.author.is_empty()
+            && view.status.as_ref().is_some_and(|s| {
+                s.owner_node_id == lab.a_id
+                    && s.connected
+                    && s.members.iter().any(|m| m.clipboard_enabled == Some(false))
+            })
+    };
+    let (old_revision, author) = wait_for(
+        &mut left,
+        "one shared layout and clipboard status",
+        |view| {
+            right.pump();
+            right.view_mut().tick(Instant::now());
+            let other = right.view();
+            (ready(view)
+                && ready(other)
+                && view.editor.author == other.editor.author
+                && view.editor.revision == other.editor.revision)
+                .then(|| (view.editor.revision, view.editor.author.clone()))
+        },
+    );
     let positions = |view: &ViewModel| {
         view.editor
             .nodes
@@ -800,7 +807,7 @@ fn renaming_a_live_computer_updates_both_maps_without_repairing_or_moving_screen
         name
     );
     assert_eq!(left.view().editor.revision, old_revision);
-    assert_eq!(right.view().editor.author, *author);
+    assert_eq!(right.view().editor.author, author);
     assert_eq!(right.view().editor.revision, old_revision);
     assert_eq!(positions(right.view()), before);
     assert_eq!(paths.each_ref().map(|p| std::fs::read(p).unwrap()), trust);

@@ -179,6 +179,9 @@ fn display_details(
     {
         actions.push(Action::FindCursor);
     }
+    if !local {
+        super::pointer::show(ui, pal, vm, &node.node_id, actions);
+    }
     for value in [&node.os, &node.app_version] {
         if !value.is_empty() {
             widgets::hint(ui, pal, value);

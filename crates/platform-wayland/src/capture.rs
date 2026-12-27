@@ -498,6 +498,7 @@ impl WaylandCapture {
                 } => {
                     self.active = true;
                     self.activation_id = Some(activation_id);
+                    self.scroll_remainder = (0.0, 0.0);
                     seed_activation_cursor(&mut self.cursor, cursor);
                     return Some(CapturedEvent::Activated {
                         activation_id,
@@ -838,22 +839,19 @@ impl WaylandCapture {
     /// The vertical sign flips here for the same reason it does in the injector: `ei_scroll`
     /// counts positive `y` as *down*, the wire counts it as *up*.
     fn smooth_scroll(&mut self, dx: f32, dy: f32) -> Option<CapturedEvent> {
-        let (mut rem_h, mut rem_v) = self.scroll_remainder;
-        rem_h += f64::from(dx) * DETENT_UNITS / SMOOTH_SCROLL_UNITS_PER_DETENT;
-        rem_v -= f64::from(dy) * DETENT_UNITS / SMOOTH_SCROLL_UNITS_PER_DETENT;
-        let units_h = rem_h.trunc();
-        let units_v = rem_v.trunc();
-        rem_h -= units_h;
-        rem_v -= units_v;
-        self.scroll_remainder = (rem_h, rem_v);
-        if units_h == 0.0 && units_v == 0.0 {
-            return None;
-        }
-        Some(CapturedEvent::Input(InputEvent::Scroll {
-            h120: clamp_h120(units_h),
-            v120: clamp_h120(units_v),
-        }))
+        let h120 = smooth_units(dx, &mut self.scroll_remainder.0);
+        let v120 = smooth_units(-dy, &mut self.scroll_remainder.1);
+        (h120 != 0 || v120 != 0).then_some(CapturedEvent::Input(InputEvent::Scroll { h120, v120 }))
     }
+}
+
+fn smooth_units(delta: f32, remainder: &mut f64) -> i32 {
+    if !delta.is_finite() {
+        return 0;
+    }
+    let units = *remainder + f64::from(delta) * (DETENT_UNITS / SMOOTH_SCROLL_UNITS_PER_DETENT);
+    *remainder = units.fract();
+    clamp_h120(units)
 }
 
 fn seed_activation_cursor(cursor: &mut Option<Position>, activation: Option<Position>) {
@@ -901,6 +899,21 @@ fn button_state(state: ei::button::ButtonState) -> KeyState {
 #[cfg(test)]
 mod tests {
     use super::clamp_h120;
+
+    #[test]
+    fn bad_scroll_samples_do_not_poison_subdetent_motion() {
+        let mut fraction = 0.0;
+        for (value, expected) in [
+            (0.0625, 0),
+            (f32::NAN, 0),
+            (0.0625, 1),
+            (f32::INFINITY, 0),
+            (-0.125, -1),
+        ] {
+            assert_eq!(super::smooth_units(value, &mut fraction), expected);
+        }
+        assert_eq!(fraction, 0.0);
+    }
 
     #[test]
     fn captured_scroll_units_saturate_and_truncate_without_overflow() {

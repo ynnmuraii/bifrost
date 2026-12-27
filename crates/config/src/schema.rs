@@ -7,6 +7,7 @@
 //! `crates/config/examples-data/config.example.toml`.
 
 use core::fmt;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -895,6 +896,77 @@ impl TimingConfig {
     }
 }
 
+/// Per-destination adjustment on the source. 100% preserves the configured base gain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PointerProfile {
+    pub motion_percent: u32,
+    pub scroll_percent: u32,
+    pub match_distance: bool,
+    pub reverse_vertical: bool,
+    pub reverse_horizontal: bool,
+}
+
+impl Default for PointerProfile {
+    fn default() -> Self {
+        Self {
+            motion_percent: 100,
+            scroll_percent: 100,
+            match_distance: false,
+            reverse_vertical: false,
+            reverse_horizontal: false,
+        }
+    }
+}
+
+impl PointerProfile {
+    pub const RANGE: std::ops::RangeInclusive<u32> = 25..=400;
+
+    pub fn valid(self) -> bool {
+        Self::RANGE.contains(&self.motion_percent) && Self::RANGE.contains(&self.scroll_percent)
+    }
+}
+
+impl From<PointerProfile> for protocol::ipc::PointerProfile {
+    fn from(value: PointerProfile) -> Self {
+        let PointerProfile {
+            motion_percent,
+            scroll_percent,
+            match_distance,
+            reverse_vertical,
+            reverse_horizontal,
+        } = value;
+        Self {
+            motion_percent,
+            scroll_percent,
+            match_distance,
+            reverse_vertical,
+            reverse_horizontal,
+        }
+    }
+}
+
+impl TryFrom<protocol::ipc::PointerProfile> for PointerProfile {
+    type Error = &'static str;
+    fn try_from(value: protocol::ipc::PointerProfile) -> Result<Self, Self::Error> {
+        let protocol::ipc::PointerProfile {
+            motion_percent,
+            scroll_percent,
+            match_distance,
+            reverse_vertical,
+            reverse_horizontal,
+        } = value;
+        let profile = Self {
+            motion_percent,
+            scroll_percent,
+            match_distance,
+            reverse_vertical,
+            reverse_horizontal,
+        };
+        profile.valid().then_some(profile).ok_or("POINTER_RANGE")
+    }
+}
+
 /// `[input]`.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -905,6 +977,9 @@ pub struct InputConfig {
     /// Pointer gain applied to deltas; a positive finite factor.
     #[serde(default = "default_pointer_gain")]
     pub pointer_gain: f64,
+    /// Per-user preference keyed only by the authenticated destination's hex id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pointer_profiles: BTreeMap<String, PointerProfile>,
     /// Dwell time at an edge before crossing, to avoid accidental transitions.
     #[serde(default)]
     pub edge_dwell_ms: u32,
@@ -932,6 +1007,7 @@ impl Default for InputConfig {
         InputConfig {
             hotkeys: HotkeyBindings::default(),
             pointer_gain: default_pointer_gain(),
+            pointer_profiles: BTreeMap::new(),
             edge_dwell_ms: 0,
             edge_hysteresis_px: default_edge_hysteresis_px(),
             takeover_threshold_px: default_takeover_threshold_px(),
@@ -962,6 +1038,18 @@ impl InputConfig {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.hotkeys.validate()?;
+        for (id, profile) in &self.pointer_profiles {
+            if crate::node_id_from_hex(id).is_none()
+                || id.bytes().any(|b| b.is_ascii_uppercase())
+                || !profile.valid()
+            {
+                return Err(ConfigError::invalid(
+                    "input.pointer_profiles",
+                    id,
+                    "a lowercase node id and motion/scroll percentages in 25..=400",
+                ));
+            }
+        }
         if !self.pointer_gain.is_finite() || self.pointer_gain <= 0.0 {
             return Err(ConfigError::invalid(
                 "input.pointer_gain",

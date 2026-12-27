@@ -279,6 +279,133 @@ fn the_auto_layout_button_arranges_the_desktop_over_the_gui_channel() {
 }
 
 #[test]
+fn pointer_trial_changes_both_axes_only_on_its_lease_and_only_save_persists() {
+    use gui_frame::Msg;
+    use protocol::ipc::{PointerOperation as Op, SetPointer};
+    let _guard = common::serial();
+    let h = Harness::start_fault_controls(false, false);
+    h.wait_linked();
+    let endpoint = gui_endpoint_of(&h.a.root);
+    let mut ui = Window::open(&endpoint);
+    let mut second = Window::open(&endpoint);
+    let path = h.a.root.join("config/config.toml");
+    let profile = config::PointerProfile {
+        motion_percent: 125,
+        scroll_percent: 50,
+        reverse_horizontal: true,
+        ..Default::default()
+    };
+    let request = |op, value: config::PointerProfile| {
+        Msg::SetPointer(SetPointer {
+            peer_node_id: config::node_id_from_hex(&h.b.id).unwrap().to_vec(),
+            operation: op as i32,
+            profile: (op != Op::Revert).then(|| value.into()),
+        })
+    };
+    let accepted = |message| matches!(message,Msg::OpResult(r) if r.ok);
+    assert!(!accepted(ui.request(request(
+        Op::Try,
+        config::PointerProfile {
+            scroll_percent: 0,
+            ..profile
+        }
+    ))));
+    assert!(accepted(ui.request(request(Op::Try, profile))));
+    let member = ui.status().members.remove(0);
+    assert!((1..=45).contains(&member.pointer_trial_s));
+    assert_eq!(
+        member.pointer_profile,
+        Some(config::PointerProfile::default().into())
+    );
+    assert!(!accepted(second.request(request(Op::Save, profile))));
+    assert!(!accepted(second.request(request(Op::Revert, profile))));
+    assert!(config::Config::load(&path)
+        .unwrap()
+        .input
+        .pointer_profiles
+        .is_empty());
+    h.a.switch(&h.b.id).unwrap();
+    h.a.wait_for("remote control", DEADLINE, |s| s.focus == "Remote")
+        .unwrap();
+    let wheel = |horizontal, index, expected: &str| {
+        if horizontal {
+            h.a.trigger_horizontal_wheel(1);
+        } else {
+            h.a.trigger_dry_wheel(1);
+        }
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let actual = h.b.dry_injected_wheel();
+            if let Some(line) = actual.get(index) {
+                assert_eq!(line, expected);
+                break;
+            }
+            assert!(Instant::now() < deadline, "no wheel event {index}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wheel(true, 0, "-60 0");
+    wheel(false, 1, "0 60");
+    assert!(accepted(ui.request(request(Op::Revert, profile))));
+    wheel(true, 2, "120 0");
+    assert!(accepted(ui.request(request(Op::Try, profile))));
+    drop(ui);
+    let deadline = Instant::now() + DEADLINE;
+    while second.status().members[0].pointer_trial_s > 0 {
+        assert!(Instant::now() < deadline, "trial survived its window");
+    }
+    wheel(false, 3, "0 120");
+    assert!(accepted(second.request(request(Op::Save, profile))));
+    assert_eq!(
+        config::Config::load(&path).unwrap().input.pointer_profiles[&h.b.id],
+        profile
+    );
+    assert_eq!(
+        second.status().members[0].pointer_profile,
+        Some(profile.into())
+    );
+    wheel(true, 4, "-60 0");
+    h.return_to_local();
+    assert!(accepted(
+        second.request(request(Op::Save, Default::default()))
+    ));
+    assert!(config::Config::load(&path)
+        .unwrap()
+        .input
+        .pointer_profiles
+        .is_empty());
+}
+
+/// On equal revisions the larger author wins. When that is the follower, the
+/// coordinator can immediately republish under its own name at a higher revision.
+/// Wait for agreement on the pair, not a particular ordering of random identities.
+fn shared_layout(a: &mut Window, b: &mut Window) -> protocol::ipc::TopologyDoc {
+    use gui_frame::Msg;
+    let read = |window: &mut Window| {
+        let Msg::TopologyDoc(doc) = window.request(Msg::GetTopology(protocol::ipc::GetTopology {}))
+        else {
+            panic!("missing layout")
+        };
+        doc
+    };
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let right = read(b);
+        let left = read(a);
+        let l = (left.revision, &left.author_node_id);
+        let r = (right.revision, &right.author_node_id);
+        if l == r {
+            return left;
+        }
+        let (behind, goal) = if l < r { (&mut *a, r) } else { (&mut *b, l) };
+        behind.wait_event_until("layout convergence", deadline, |event| match event {
+            Msg::TopologyDoc(doc) if (doc.revision, &doc.author_node_id) >= goal => Some(()),
+            _ => None,
+        });
+    }
+}
+
+#[test]
 fn a_crossing_is_temporary_until_the_same_window_confirms_a_real_round_trip() {
     use gui_frame::Msg;
     use protocol::ipc::{FinishTransition, GetTopology, TrialSpan, TrialStage, TryTransition};
@@ -288,14 +415,7 @@ fn a_crossing_is_temporary_until_the_same_window_confirms_a_real_round_trip() {
     h.a.wait_dry_capture("Observe");
     let endpoint = gui_endpoint_of(&h.a.root);
     let mut ui = Window::open(&endpoint);
-    let author = std::cmp::max(&h.a.id, &h.b.id);
-    let doc = match ui.request(Msg::GetTopology(GetTopology {})) {
-        Msg::TopologyDoc(doc) if doc.author_node_id == *author => doc,
-        _ => ui.wait_event("one converged layout", |event| match event {
-            Msg::TopologyDoc(doc) if doc.author_node_id == *author => Some(doc.clone()),
-            _ => None,
-        }),
-    };
+    let doc = shared_layout(&mut ui, &mut Window::open(&gui_endpoint_of(&h.b.root)));
     let link = &doc.links[0];
     let span = |end: &protocol::ipc::EndpointView| {
         let (start, end) = if end.node_id == h.a.id {
@@ -312,7 +432,9 @@ fn a_crossing_is_temporary_until_the_same_window_confirms_a_real_round_trip() {
     let request = TryTransition {
         link_id: link.id.clone(),
         expected_revision: doc.revision,
-        expected_author: config::node_id_from_hex(author).unwrap().to_vec(),
+        expected_author: config::node_id_from_hex(&doc.author_node_id)
+            .unwrap()
+            .to_vec(),
         from: span(link.from.as_ref().unwrap()),
         to: span(link.to.as_ref().unwrap()),
     };

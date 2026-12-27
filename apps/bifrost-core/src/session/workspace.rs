@@ -7,80 +7,106 @@ use protocol::{ipc, wire};
 use super::Session;
 use crate::gui::Replies;
 
-pub(super) struct Rename {
-    out: Replies,
-    request_id: u64,
-    save: tokio::task::JoinHandle<Result<String, config::ConfigError>>,
+pub(super) enum Edit {
+    Rename(String),
+    Pointer(NodeId, config::PointerProfile),
 }
 
-/// Awaiting a JoinHandle by reference is cancellation-safe in the main select loop.
-pub(super) async fn saved(pending: &mut Option<Rename>) -> Option<String> {
+impl Edit {
+    fn persist(&self, config: &mut config::Config) {
+        match self {
+            Self::Rename(name) => config.node.display_name.clone_from(name),
+            Self::Pointer(node, profile) => {
+                let key = crate::command::node_id_hex(node);
+                if *profile == config::PointerProfile::default() {
+                    config.input.pointer_profiles.remove(&key);
+                } else {
+                    config.input.pointer_profiles.insert(key, *profile);
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct Pending {
+    out: Replies,
+    request_id: u64,
+    error: &'static str,
+    save: tokio::task::JoinHandle<Result<Edit, config::ConfigError>>,
+}
+
+/// Joining by reference is cancellation-safe in the select loop.
+pub(super) async fn saved(pending: &mut Option<Pending>) -> Option<Edit> {
     match pending {
         None => std::future::pending().await,
-        Some(rename) => (&mut rename.save).await.ok()?.ok(),
+        Some(pending) => (&mut pending.save).await.ok()?.ok(),
     }
 }
 
 impl Session {
-    pub(super) async fn begin_rename(&mut self, request_id: u64, out: Replies, name: String) {
+    pub(super) fn save_preference(&mut self, request_id: u64, out: Replies, edit: Edit) {
         let error = if request_id == 0 {
             "BAD_REQUEST"
-        } else if !protocol::valid_display_name(&name) {
+        } else if matches!(&edit,Edit::Rename(name) if !protocol::valid_display_name(name)) {
             "INVALID_DISPLAY_NAME"
-        } else if self.pending_rename.is_some() {
-            "RENAME_BUSY"
+        } else if self.pending_preference.is_some() {
+            "SETTINGS_BUSY"
         } else {
             let path = self.paths.config_file();
-            // FileLock can take several seconds. Never block lease renewal on a UI operation.
+            let error = match &edit {
+                Edit::Rename(_) => "RENAME_WRITE",
+                Edit::Pointer(..) => "CONFIG_SAVE_FAILED",
+            };
+            // FileLock can take several seconds. Keep servicing the link during the save.
             let save = tokio::task::spawn_blocking(move || {
-                config::lock::update_locked(&path, |config| {
-                    config.node.display_name.clone_from(&name);
-                    name
-                })
+                config::lock::update_locked(&path, |config| edit.persist(config))?;
+                Ok(edit)
             });
-            self.pending_rename = Some(Rename {
+            self.pending_preference = Some(Pending {
                 out,
                 request_id,
+                error,
                 save,
             });
             return;
         };
-        let _ = out
-            .send((
-                request_id,
-                ipc::gui_frame::Msg::OpResult(ipc::OpResult {
-                    ok: false,
-                    error_code: error.into(),
-                }),
-            ))
-            .await;
+        let _ = out.try_send((
+            request_id,
+            ipc::gui_frame::Msg::OpResult(ipc::OpResult {
+                ok: false,
+                error_code: error.into(),
+            }),
+        ));
     }
 
-    pub(super) async fn finish_rename(&mut self, saved: Option<String>) {
+    pub(super) async fn finish_preference(&mut self, saved: Option<Edit>) {
         let pending = self
-            .pending_rename
+            .pending_preference
             .take()
-            .expect("only a pending rename can finish");
-        let result = if let Some(name) = saved {
-            self.display_name = name;
-            self.local_hello.display_name.clone_from(&self.display_name);
-            self.publish_local_hello().await;
-            self.refresh_discovery_name();
-            self.publish_workspace_info().await;
-            ipc::OpResult {
-                ok: true,
-                error_code: String::new(),
+            .expect("only pending writes complete");
+        let ok = saved.is_some();
+        match saved {
+            Some(Edit::Rename(name)) => {
+                self.display_name = name;
+                self.local_hello.display_name.clone_from(&self.display_name);
+                self.publish_local_hello().await;
+                self.refresh_discovery_name();
+                self.publish_workspace_info().await;
             }
-        } else {
-            ipc::OpResult {
-                ok: false,
-                error_code: "RENAME_WRITE".into(),
-            }
+            Some(Edit::Pointer(peer, profile)) => self.pointer.applied(peer, profile),
+            None => {}
+        }
+        let result = ipc::OpResult {
+            ok,
+            error_code: if ok {
+                String::new()
+            } else {
+                pending.error.into()
+            },
         };
         let _ = pending
             .out
-            .send((pending.request_id, ipc::gui_frame::Msg::OpResult(result)))
-            .await;
+            .try_send((pending.request_id, ipc::gui_frame::Msg::OpResult(result)));
     }
 
     pub(super) async fn send_workspace_info(&self, peer: NodeId) {
@@ -118,7 +144,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{saved, Replies};
+    use super::{saved, Edit, Replies};
     use protocol::ipc::gui_frame::Msg;
 
     #[tokio::test]
@@ -129,10 +155,10 @@ mod tests {
         let original = session.display_name.clone();
         let lock = config::FileLock::acquire(&path).unwrap();
         let (out, mut replies) = Replies::channel(4);
-        session.begin_rename(1, out.clone(), "Стол".into()).await;
-        session.begin_rename(2, out, "Second".into()).await;
+        session.save_preference(1, out.clone(), Edit::Rename("Стол".into()));
+        session.save_preference(2, out, Edit::Rename("Second".into()));
         assert!(
-            matches!(replies.recv().await, Some((2, Msg::OpResult(result))) if !result.ok && result.error_code == "RENAME_BUSY")
+            matches!(replies.recv().await, Some((2, Msg::OpResult(result))) if !result.ok && result.error_code == "SETTINGS_BUSY")
         );
         assert!(session
             .gui_topology_doc()
@@ -141,8 +167,8 @@ mod tests {
             .iter()
             .any(|m| m.display_name == original));
         drop(lock);
-        let name = saved(&mut session.pending_rename).await;
-        session.finish_rename(name).await;
+        let edit = saved(&mut session.pending_preference).await;
+        session.finish_preference(edit).await;
         assert!(matches!(replies.recv().await, Some((1, Msg::OpResult(result))) if result.ok));
         assert_eq!(
             config::Config::load(path).unwrap().node.display_name,

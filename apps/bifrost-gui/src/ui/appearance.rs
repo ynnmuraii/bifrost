@@ -63,13 +63,7 @@ pub(super) fn body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &m
                 ui.spacing_mut().slider_width = (ui.available_width() - 46.0).max(80.0);
                 let response = ui
                     .scope(|ui| {
-                        let visuals = ui.visuals_mut();
-                        visuals.widgets.inactive.bg_fill = pal.line;
-                        visuals.widgets.hovered.bg_fill = pal.line;
-                        visuals.widgets.active.bg_fill = pal.line;
-                        visuals.selection.bg_fill = pal.accent;
-                        visuals.slider_trailing_fill = true;
-                        visuals.handle_shape = egui::style::HandleShape::Circle;
+                        widgets::style_slider(ui, pal, pal.line);
                         ui.add(
                             egui::Slider::new(&mut speed, SPEED_MIN..=SPEED_MAX)
                                 .fixed_decimals(1)

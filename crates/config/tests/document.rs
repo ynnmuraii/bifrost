@@ -31,6 +31,32 @@ fn shipped_example_parses_and_validates() {
 }
 
 #[test]
+fn pointer_calibration_is_identity_scoped_and_rejects_ambiguous_names_and_extreme_speeds() {
+    let mut config = Config::default();
+    let id = "ab".repeat(32);
+    let profile = config::PointerProfile {
+        motion_percent: 25,
+        scroll_percent: 400,
+        match_distance: true,
+        reverse_vertical: true,
+        reverse_horizontal: false,
+    };
+    config.input.pointer_profiles.insert(id.clone(), profile);
+    let document = config.to_toml().unwrap();
+    assert_eq!(Config::from_str(&document).unwrap(), config);
+    for invalid in [
+        document.replace(&id, "LAPTOP"),
+        document.replace(&id, &id.to_ascii_uppercase()),
+        document.replace("motion_percent = 25", "motion_percent = 24"),
+        document.replace("scroll_percent = 400", "scroll_percent = 401"),
+    ] {
+        assert!(Config::from_str(&invalid)
+            .and_then(|c| c.validate())
+            .is_err());
+    }
+}
+
+#[test]
 fn a_bare_version_line_fills_every_section_with_its_defaults() {
     let minimal = Config::from_str("config_version = 2").expect("defaults must fill the document");
     assert_eq!(minimal, Config::default());

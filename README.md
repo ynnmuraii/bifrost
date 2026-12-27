@@ -209,6 +209,8 @@ Pairing requests and synchronized unpairing require **0.3.1 on both computers**.
 
 **Find cursor** briefly highlights the active pointer on Windows or X11 without moving it or changing focus. Use the tray, the active display’s properties, or assign a shortcut in **Keys → Find cursor**. No shortcut is taken by default. To remove an assigned shortcut, choose **Disable**. Bifrost does not guess the global pointer position on Wayland.
 
+Select another computer’s display to adjust **Pointer speed** and **Scrolling** for that destination. Move along the ruler to compare the original and adjusted speed. **Match physical distance** compensates for different display densities when both screen sizes are known. You can also reverse either scroll axis. **Try it** lasts 45 seconds or until the window closes, ownership changes or the link drops. Only **Apply** saves the settings. These controls do not change the system mouse settings or the crossing point.
+
 Unadmitted runtime links are closed rather than left waiting. Clipboard dials and unused grants are bounded, deduplicated and invalidated with their authenticated parent connection. History shares immutable text storage without changing content or destination policy. Ownership persistence uses a coalescing background writer rather than blocking input decisions; orderly shutdown drains it, but crash persistence is best-effort.
 
 New peers use commitment/reveal SAS; a visible GUI/CLI warning identifies the less-protected legacy pairing ceremony. Always compare the codes on both screens. Clipboard restart detection requires capability 14 on both peers; legacy peers retain same-process reconnect replay protection, but cannot detect a peer process restart.

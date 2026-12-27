@@ -372,6 +372,7 @@ message GuiFrame {
     ShowGuides show_guides = 81;
     GuideResult guide_result = 82;
     FindCursor find_cursor = 83;
+    SetPointer set_pointer = 84;
   }
 }
 // Also replays the current open PairingWindow and unanswered PairingPrompt as events
@@ -414,10 +415,28 @@ enum GuiFeature {
   GUI_FEATURE_RENAME = 1;
   GUI_FEATURE_ALIGNMENT = 2;
   GUI_FEATURE_SCREEN_CUE = 3;
+  GUI_FEATURE_POINTER = 4;
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }
 message FindCursor {}
+
+// Source-local preferences. No OS settings or peer permissions are changed.
+message PointerProfile {
+  uint32 motion_percent = 1;
+  uint32 scroll_percent = 2;
+  bool match_distance = 3;
+  bool reverse_vertical = 4;
+  bool reverse_horizontal = 5;
+}
+enum PointerOperation {
+  POINTER_OPERATION_UNSPECIFIED = 0;
+  POINTER_OPERATION_TRY = 1;
+  POINTER_OPERATION_SAVE = 2;
+  POINTER_OPERATION_REVERT = 3;
+}
+message SetPointer { bytes peer_node_id = 1; PointerOperation operation = 2; PointerProfile profile = 3; }
+
 // A trial adjusts only the two spans of a live bidirectional link. Document order,
 // display-local logical coordinates. The request id identifies this connection's trial.
 message TrialSpan { string display_id = 1; double start = 2; double end = 3; }
@@ -558,6 +577,8 @@ message MemberStatus {
   bool remote_update = 7;
   bool pairing_maybe_removed = 8; // offline peer may have removed this pairing
   optional bool clipboard_enabled = 9; // live report, never a permission grant
+  PointerProfile pointer_profile = 10; // last saved, independent of temporary trials
+  uint32 pointer_trial_s = 11;
 }
 
 // Source-local observations only; never sent over the network.
