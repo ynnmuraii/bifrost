@@ -187,8 +187,11 @@ fn kind(message: &gui_frame::Msg) -> &'static str {
 fn a_saved_adapter_missing_at_login_keeps_local_control_but_refuses_network_operations() {
     use protocol::ipc::{self, gui_frame::Msg};
     let _guard = common::serial();
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (h, ()) = Harness::start_with(false, false, |a, _| {
         config::lock::update_locked(&a.join("config/config.toml"), |cfg| {
+            cfg.clipboard.enabled = true;
+            cfg.network.port_clipboard = busy.local_addr().unwrap().port();
             cfg.network.listen_address = "192.168.1.5".into();
             cfg.network.listen_adapter = Some("fixture:missing-lan".into());
             cfg.discovery.enabled = false;
@@ -202,6 +205,10 @@ fn a_saved_adapter_missing_at_login_keeps_local_control_but_refuses_network_oper
     let mut view = Window::open(&gui_endpoint_of(&h.a.root));
     let status = view.status();
     assert!(!status.connected && !status.discovery_enabled);
+    assert!(
+        status.clipboard_enabled,
+        "waiting does not revoke clipboard permission or require a loopback port"
+    );
     assert_eq!(
         status.members.len(),
         1,

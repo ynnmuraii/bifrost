@@ -4275,6 +4275,43 @@ fn paused_clipboard_can_resume_without_opting_in_or_sending_to_a_stale_target() 
 }
 
 #[test]
+fn clipboard_port_conflict_keeps_input_and_local_history_separate_from_remote_delivery() {
+    use ui_text::{text, Key, Lang};
+    for (lang, theme) in [(Lang::En, Theme::Light), (Lang::Ru, Theme::Dark)] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.theme = theme;
+        vm.look.reduce_motion = true;
+        vm.local(&Action::ToggleModal(Modal::Clip));
+        let mut harness = Harness::new();
+        assert_eq!(vm.clipboard_targets().count(), 1);
+        vm.status.as_mut().unwrap().local_listener = Some(ipc::LocalListener {
+            address: "192.168.1.11".into(),
+            port: 47901,
+            clipboard_waiting: true,
+            ..Default::default()
+        });
+        let frame = harness.settle(&vm, false);
+        expect(&frame, &[text(lang, Key::ClipboardPortWaiting)]);
+        assert!(!shows(&frame, text(lang, Key::TheSharedClipboardIsOff)));
+        assert!(vm.workspace().unwrap().network_issue().is_none());
+        assert_eq!(vm.clipboard_targets().count(), 0);
+        vm.status
+            .as_mut()
+            .unwrap()
+            .local_listener
+            .as_mut()
+            .unwrap()
+            .clipboard_waiting = false;
+        assert_eq!(vm.clipboard_targets().count(), 1);
+        assert!(!shows(
+            &harness.settle(&vm, false),
+            text(lang, Key::ClipboardPortWaiting)
+        ));
+    }
+}
+
+#[test]
 fn clipboard_advice_needs_a_live_peer_report_not_an_old_core_default() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         let mut vm = connected();

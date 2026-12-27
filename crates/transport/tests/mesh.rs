@@ -1045,6 +1045,94 @@ async fn manager_auxiliary_secret_tracks_event_generation_across_reconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn losing_the_selected_adapter_closes_both_routes_and_restores_only_still_trusted_peers() {
+    let root = temp_root("adapter-return");
+    let (a, b, c) = (
+        Arc::new(identity_at(&root, "a")),
+        Arc::new(identity_at(&root, "b")),
+        Arc::new(identity_at(&root, "c")),
+    );
+    let (aid, bid, cid) = (a.node_id(), b.node_id(), c.node_id());
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    // Only A dials. B is configured and C is added while running, so inbound
+    // retries cannot conceal either kind of dialer failing to resume.
+    let b = spawn_node("b", b, any, &[(aid, any)], &[], 3).await;
+    let c = spawn_node("c", c, any, &[(aid, any)], &[], 3).await;
+    let addr_b = b.manager.rebind_listener(any).await.unwrap();
+    let addr_c = c.manager.rebind_listener(any).await.unwrap();
+    let mut a = spawn_node("a", a, any, &[(bid, addr_b)], &[addr_b], 3).await;
+    a.manager
+        .add_peer(TrustedPeer::paired(
+            cid,
+            "LAPTOP",
+            Some(addr_c.to_string()),
+            now_unix_ms(),
+        ))
+        .await
+        .unwrap();
+    assert!(wait_for_members(&a, 2, FORM_TIMEOUT).await);
+    let addr = a.manager.bound_address().unwrap();
+    let parent = a.manager.auxiliary_secret(&bid).await.unwrap();
+    a.manager.suspend_listener().await.unwrap();
+    assert!(
+        wait_for_members(&b, 0, MEMBER_DROP_TIMEOUT).await
+            && wait_for_members(&c, 0, MEMBER_DROP_TIMEOUT).await
+    );
+    let mut down = BTreeSet::new();
+    while down.len() < 2 {
+        let event = wait_for_event(
+            &mut a.events,
+            |e| matches!(e, LinkEvent::Down { .. }),
+            EVENT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        if let LinkEvent::Down { peer, reason, .. } = event {
+            assert_eq!(reason, LinkDownReason::LocalClosed);
+            down.insert(peer);
+        }
+    }
+    assert_eq!(down, BTreeSet::from([bid, cid]));
+    assert!(matches!(
+        parent.derive(transport::AuxPurpose::AudioForwardKey, &[7; 64]),
+        Err(transport::AuxiliaryDeriveError::LinkClosed)
+    ));
+    let busy = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("old port released");
+    assert!(a.manager.rebind_listener(addr).await.is_err());
+    assert!(a
+        .manager
+        .refresh_discovered_route(bid, addr_b)
+        .await
+        .is_err());
+    assert_eq!(a.manager.member_count().await, 0);
+    drop(busy);
+    assert_eq!(a.manager.rebind_listener(addr).await.unwrap(), addr);
+    assert!(wait_for_members(&a, 2, FORM_TIMEOUT).await);
+    assert_ne!(
+        a.manager
+            .auxiliary_secret(&bid)
+            .await
+            .unwrap()
+            .binding()
+            .connection_id,
+        parent.binding().connection_id
+    );
+    // A revoke during the next outage must not be undone by restoring dialers.
+    a.manager.suspend_listener().await.unwrap();
+    a.manager.remove_peer(&cid).await.unwrap();
+    a.manager.rebind_listener(addr).await.unwrap();
+    assert!(wait_for_members(&a, 1, FORM_TIMEOUT).await);
+    assert_eq!(a.manager.members().await, [bid]);
+    assert!(!a.manager.shared_pins().read().unwrap().contains(&cid));
+    a.kill().await;
+    b.kill().await;
+    c.kill().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kill_all_reports_local_close_for_each_member() {
     let root = temp_root("kill-all-down");
     let address_a = free_address().await;

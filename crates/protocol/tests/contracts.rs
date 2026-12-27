@@ -1539,6 +1539,7 @@ fn local_listener_distinguishes_legacy_unavailable_and_an_explicit_override() {
         ipc::LocalListener {
             address: "192.168.1.10".into(),
             port: 47905,
+            clipboard_waiting: true,
             ..Default::default()
         },
     ] {

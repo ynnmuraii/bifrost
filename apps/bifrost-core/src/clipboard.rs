@@ -420,9 +420,6 @@ pub struct Clipboard {
     deliveries: BTreeMap<NodeId, ([u8; 16], u64, [u8; 32])>,
     /// The outbound queue capacity a channel runtime is given.
     queue_capacity: usize,
-    /// `network.port_clipboard`: the port this node's own listener is bound to, which every
-    /// grant it issues advertises.
-    clipboard_port: u16,
     #[cfg(test)]
     test_events: Option<mpsc::Receiver<Inbound>>,
     #[cfg(test)]
@@ -624,13 +621,13 @@ fn retain_content(content: cb::ClipboardContent) -> (Option<SharedText>, Arc<Vec
 type AssembledCopy = Result<Option<LocalAssembly>, cb::ClipboardError>;
 
 impl Clipboard {
-    /// Builds the endpoint and its runtime: the listener on `47902` and the dial list.
+    /// Without an approved adapter, keep local copy processing but open no sockets.
     pub async fn start(
         node: NodeId,
         settings: Settings,
         identity: Arc<identity::NodeIdentity>,
         trusted_peers: Arc<std::sync::RwLock<std::collections::BTreeSet<NodeId>>>,
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
         queue_capacity: usize,
     ) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
         let (runtime, events) = Handle::start(identity, trusted_peers, listen, queue_capacity)
@@ -657,7 +654,6 @@ impl Clipboard {
             carried: None,
             deliveries: BTreeMap::new(),
             queue_capacity,
-            clipboard_port: listen.port(),
             #[cfg(test)]
             test_events: None,
             #[cfg(test)]
@@ -766,22 +762,16 @@ impl Clipboard {
         self.next_verification = standby.next_verification;
     }
 
-    /// Moves the listener without losing source versions, authenticated replay state or carry.
-    /// Bind first so an unavailable replacement address leaves the existing runtime intact.
-    pub async fn rebind_listener(
-        &mut self,
-        listen: SocketAddr,
-    ) -> Result<mpsc::Receiver<Inbound>, String> {
-        let (replacement, events) = Handle::start(
-            Arc::clone(&self.runtime.identity),
-            Arc::clone(&self.runtime.trusted_peers),
-            listen,
-            self.queue_capacity,
-        )
-        .await?;
+    pub(super) fn listening(&self) -> bool {
+        self.runtime.listen_address.is_some()
+    }
+
+    /// Drop wire state, not the local copy, reservations or replay counters.
+    pub(super) async fn suspend_listener(&mut self) {
+        if self.runtime.listen_address.take().is_none() {
+            return;
+        }
         self.runtime.stop().await;
-        self.runtime = replacement;
-        self.clipboard_port = listen.port();
         self.incoming.clear();
         self.pending_request = None;
         self.waiting.clear();
@@ -790,7 +780,40 @@ impl Clipboard {
         for state in self.peers.values_mut() {
             state.channel = None;
         }
-        Ok(events)
+    }
+
+    /// Moves the listener without losing source versions, authenticated replay state or carry.
+    /// Bind first so an unavailable replacement address leaves the existing runtime intact.
+    pub async fn rebind_listener(
+        &mut self,
+        listen: SocketAddr,
+        events: &mut mpsc::Receiver<Inbound>,
+    ) -> Result<Vec<Inbound>, String> {
+        let identity = Arc::clone(&self.runtime.identity);
+        let pins = Arc::clone(&self.runtime.trusted_peers);
+        let listener = ClipboardListener::bind(Arc::clone(&identity), Arc::clone(&pins), listen)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.suspend_listener().await;
+        // Network workers have joined. Don't accept stale bindings or queued
+        // frames, but keep the sender used by an in-flight local preparation.
+        let mut completed = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                Inbound::LocalPrepared { .. } | Inbound::Sent { .. } | Inbound::Failed { .. }
+            ) {
+                completed.push(event);
+            }
+        }
+        self.runtime = Handle::attach(
+            identity,
+            pins,
+            Some(listener),
+            self.queue_capacity,
+            self.runtime.events.clone(),
+        );
+        Ok(completed)
     }
 
     /// Whether clipboard transfers are on, for `Status.clipboard_enabled`.
@@ -1367,6 +1390,10 @@ impl Clipboard {
         sha256: [u8; 32],
         delivery: Delivery,
     ) -> Result<Vec<Out>, String> {
+        let listen = self
+            .runtime
+            .listen_address
+            .ok_or("clipboard network is unavailable")?;
         let immediate = delivery != Delivery::Broadcast;
         let kind = cb::ContentKind::from_mime(&offer.mime).map_err(|e| e.code().to_owned())?;
         let version = self.require_peer(peer, kind)?;
@@ -1436,7 +1463,7 @@ impl Clipboard {
                     channel_id,
                     binding_token: token,
                     ttl_ms: cb::CHANNEL_TTL_MS as u32,
-                    clipboard_port: u32::from(self.clipboard_port),
+                    clipboard_port: u32::from(listen.port()),
                 },
             });
             self.waiting.insert(
@@ -1613,8 +1640,8 @@ impl Clipboard {
         ) else {
             return Vec::new();
         };
-        if !self.settings.enabled {
-            // A disabled node does not open the channel either: nothing would be applied.
+        if !self.settings.enabled || !self.listening() {
+            // Without the selected adapter there must be no outgoing socket either.
             return Vec::new();
         }
         if !self
@@ -2462,9 +2489,8 @@ struct Handle {
     trusted_peers: Arc<std::sync::RwLock<std::collections::BTreeSet<NodeId>>>,
     events: mpsc::Sender<Inbound>,
     epoch: Instant,
-    /// The listener's address, for the tests that dial in from a real peer.
-    #[cfg(test)]
-    listen_address: SocketAddr,
+    /// Only advertise the port the OS actually granted.
+    listen_address: Option<SocketAddr>,
     tasks: std::sync::Weak<TaskRegistry>,
     _owner: Option<Arc<TaskRegistry>>,
 }
@@ -2573,7 +2599,6 @@ impl Clone for Handle {
             trusted_peers: Arc::clone(&self.trusted_peers),
             events: self.events.clone(),
             epoch: self.epoch,
-            #[cfg(test)]
             listen_address: self.listen_address,
             tasks: self.tasks.clone(),
             _owner: None,
@@ -2629,17 +2654,35 @@ impl Handle {
     async fn start(
         identity: Arc<identity::NodeIdentity>,
         trusted_peers: Arc<std::sync::RwLock<std::collections::BTreeSet<NodeId>>>,
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
         queue_capacity: usize,
     ) -> Result<(Self, mpsc::Receiver<Inbound>), String> {
         let (events, receiver) = mpsc::channel(256);
-        let listener =
-            ClipboardListener::bind(Arc::clone(&identity), Arc::clone(&trusted_peers), listen)
-                .await
-                .map_err(|error| error.to_string())?;
-        let local_addr = listener.local_addr();
-        tracing::info!(address = %local_addr, "clipboard channel listening");
+        let listener = match listen {
+            Some(address) => Some(
+                ClipboardListener::bind(Arc::clone(&identity), Arc::clone(&trusted_peers), address)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        Ok((
+            Self::attach(identity, trusted_peers, listener, queue_capacity, events),
+            receiver,
+        ))
+    }
+
+    fn attach(
+        identity: Arc<identity::NodeIdentity>,
+        trusted_peers: Arc<std::sync::RwLock<std::collections::BTreeSet<NodeId>>>,
+        listener: Option<ClipboardListener>,
+        queue_capacity: usize,
+        events: mpsc::Sender<Inbound>,
+    ) -> Self {
         let tasks = Arc::new(TaskRegistry::default());
+        if listener.is_none() {
+            tasks.state.lock().expect("task registry").closed = true;
+        }
         let handle = Handle {
             admission: Arc::new(std::sync::Mutex::new(Admission::default())),
             inner: Arc::new(Mutex::new(Inner {
@@ -2651,11 +2694,14 @@ impl Handle {
             trusted_peers,
             events,
             epoch: Instant::now(),
-            #[cfg(test)]
-            listen_address: local_addr,
+            listen_address: listener.as_ref().map(ClipboardListener::local_addr),
             tasks: Arc::downgrade(&tasks),
             _owner: Some(tasks),
         };
+        let Some(listener) = listener else {
+            return handle;
+        };
+        tracing::info!(address = %listener.local_addr(), "clipboard channel listening");
         let acceptor = handle.clone();
         let (shutdown, stopping) = tokio::sync::oneshot::channel();
         {
@@ -2668,7 +2714,7 @@ impl Handle {
                     .await;
             }));
         }
-        Ok((handle, receiver))
+        handle
     }
 
     /// Registration and shutdown share one lock: no task can escape the shutdown snapshot.
@@ -4124,15 +4170,16 @@ mod tests {
             .await
             .iter()
             .any(|out| matches!(out, Out::AgentPayload { .. })));
-        let old_address = endpoint.runtime.listen_address;
+        let old_address = endpoint.runtime.listen_address.unwrap();
         let version = endpoint.source.version();
         let carry = endpoint.carried.clone();
         let payload = endpoint.payload.clone();
-        let _events = endpoint
-            .rebind_listener("127.0.0.1:0".parse().unwrap())
+        let mut events = endpoint.test_events.take().unwrap();
+        endpoint
+            .rebind_listener("127.0.0.1:0".parse().unwrap(), &mut events)
             .await
             .unwrap();
-        let address = endpoint.runtime.listen_address;
+        let address = endpoint.runtime.listen_address.unwrap();
         assert_ne!(address, old_address);
         assert_eq!(endpoint.source.version(), version);
         assert_eq!(endpoint.carried, carry);
@@ -5473,6 +5520,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adapter_loss_releases_the_port_and_an_inflight_local_copy_survives_rebinding() {
+        let (mut endpoint, root) = started_clipboard("copy-during-dhcp").await;
+        let mut events = endpoint.test_events.take().unwrap();
+        let address = endpoint.runtime.listen_address.unwrap();
+        let peer = NodeId::new([5; 32]);
+        endpoint.settings.routing_policy = config::ClipboardRoutingPolicy::Broadcast;
+        endpoint
+            .on_link_up(peer, [1; 16], (1, 0), true, address.ip())
+            .await;
+        let gate = Arc::clone(&endpoint.local_preparation.gate)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let bytes = b"local sample";
+        endpoint
+            .on_agent_frame(&ipc::ClipboardChanged {
+                origin_version: 1,
+                chunk_count: 1,
+                size_bytes: bytes.len() as u64,
+                data: bytes.to_vec(),
+                sha256: cb::sha256(bytes),
+                ..Default::default()
+            })
+            .await;
+        endpoint.suspend_listener().await;
+        let occupied = tokio::net::TcpListener::bind(address).await.unwrap();
+        assert!(endpoint
+            .rebind_listener(address, &mut events)
+            .await
+            .is_err());
+        assert!(!endpoint.listening());
+        let old = Inbound::Bound {
+            peer,
+            channel_id: [7; 16],
+            parent: [1; 16],
+        };
+        endpoint.runtime.events.try_send(old).unwrap();
+        drop(occupied);
+        let retained = endpoint
+            .rebind_listener(address, &mut events)
+            .await
+            .unwrap();
+        assert!(
+            retained.is_empty(),
+            "a queued bind from the old interface was not retained"
+        );
+        drop(gate);
+        let Some(Inbound::LocalPrepared {
+            generation,
+            prepared,
+        }) = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+        else {
+            panic!("lost the local copy completion")
+        };
+        let out = endpoint.on_local_prepared(generation, prepared).await;
+        assert!(out
+            .iter()
+            .any(|e| matches!(e, Out::History {text, ..} if text.as_str().as_bytes()==bytes)));
+        assert!(out.iter().any(|e| matches!(e, Out::Grant {message:ClipboardMessage::Grant {clipboard_port, ..}, ..} if *clipboard_port == u32::from(address.port()))));
+        endpoint.stop().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn stale_local_preparation_cannot_restore_a_cleared_carry() {
         let (mut endpoint, root) = started_clipboard("stale-local-preparation").await;
         let generation = endpoint.local_generation;
@@ -5779,7 +5892,7 @@ mod tests {
     #[tokio::test]
     async fn ten_start_stop_cycles_rebind_the_exact_port() {
         let (mut endpoint, root) = started_clipboard("stop-rebind").await;
-        let address = endpoint.runtime.listen_address;
+        let address = endpoint.runtime.listen_address.unwrap();
         let identity = Arc::clone(&endpoint.runtime.identity);
         let settings = endpoint.settings;
         for cycle in 0..10 {
@@ -5789,7 +5902,7 @@ mod tests {
                 settings,
                 Arc::clone(&identity),
                 Arc::new(std::sync::RwLock::new(BTreeSet::new())),
-                address,
+                Some(address),
                 4,
             )
             .await
@@ -5804,7 +5917,7 @@ mod tests {
     async fn stopping_closes_a_silent_incoming_handshake() {
         use tokio::io::AsyncReadExt;
         let (endpoint, root) = started_clipboard("silent-accept-stop").await;
-        let address = endpoint.runtime.listen_address;
+        let address = endpoint.runtime.listen_address.unwrap();
         let mut silent = tokio::net::TcpStream::connect(address)
             .await
             .expect("connect");
@@ -5900,7 +6013,7 @@ mod tests {
         let (handle, _events) = Handle::start(
             identity,
             Arc::new(std::sync::RwLock::new(std::collections::BTreeSet::new())),
-            "127.0.0.1:0".parse().expect("an address"),
+            Some("127.0.0.1:0".parse().expect("an address")),
             4,
         )
         .await
@@ -5976,7 +6089,7 @@ mod tests {
             .runtime
             .issue(rightful.node_id(), parent.connection_id, (1, 3))
             .await;
-        let address = endpoint.runtime.listen_address;
+        let address = endpoint.runtime.listen_address.unwrap();
         let wrong = tokio::time::timeout(
             Duration::from_secs(5),
             dial_clipboard(
@@ -6077,7 +6190,7 @@ mod tests {
         let (handle, mut events) = Handle::start(
             Arc::clone(&identity_a),
             Arc::clone(&a_pins),
-            "127.0.0.1:0".parse().expect("an address"),
+            Some("127.0.0.1:0".parse().expect("an address")),
             4,
         )
         .await
@@ -6085,7 +6198,7 @@ mod tests {
 
         let parent = [7u8; 16];
         let (channel, token) = handle.issue(id_b, parent, (1, 0)).await;
-        let address = handle.listen_address;
+        let address = handle.listen_address.unwrap();
         let b_pins = Arc::new(RwLock::new(BTreeSet::from([id_a])));
         let dialer = tokio::spawn(async move {
             dial_clipboard(
@@ -6181,7 +6294,7 @@ mod tests {
             settings,
             identity,
             Arc::new(RwLock::new(BTreeSet::new())),
-            "127.0.0.1:0".parse().expect("an address"),
+            Some("127.0.0.1:0".parse().expect("an address")),
             4,
         )
         .await
@@ -6296,7 +6409,7 @@ mod tests {
             settings,
             identity,
             Arc::new(RwLock::new(BTreeSet::new())),
-            "127.0.0.1:0".parse().expect("an address"),
+            Some("127.0.0.1:0".parse().expect("an address")),
             4,
         )
         .await
@@ -6439,12 +6552,12 @@ mod tests {
         let (handle, mut events) = Handle::start(
             Arc::clone(&identity_a),
             Arc::clone(&a_pins),
-            "127.0.0.1:0".parse().expect("an address"),
+            Some("127.0.0.1:0".parse().expect("an address")),
             4,
         )
         .await
         .expect("the clipboard runtime starts");
-        let address = handle.listen_address;
+        let address = handle.listen_address.unwrap();
         let b_pins = Arc::new(RwLock::new(BTreeSet::from([id_a])));
 
         let mut dialers = Vec::new();

@@ -1059,7 +1059,7 @@ mod tests {
             crate::clipboard::Settings::from_config(&settings),
             Arc::clone(&origin.identity),
             trusted,
-            any,
+            Some(any),
             8,
         )
         .await

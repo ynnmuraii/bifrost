@@ -578,7 +578,7 @@ async fn run_async(
     let identity = Arc::new(identity);
     let node_id = identity.node_id();
 
-    let mut listen: SocketAddr = options
+    let listen: SocketAddr = options
         .listen
         .clone()
         .unwrap_or_else(|| {
@@ -589,31 +589,22 @@ async fn run_async(
         })
         .parse()
         .map_err(|error| format!("listen address: {error}"))?;
-    let mut waiting_for_adapter = false;
-    // A DHCP lease can change while Bifrost is off. Only the config-driven listener is
-    // healed: an explicit `--listen` is an operator decision, not a stale stored value.
     if options.listen.is_some() {
         // A temporary override must never follow or persist the profile's adapter.
         config.network.listen_address = listen.ip().to_string();
         config.network.listen_adapter = None;
-    } else if let std::net::IpAddr::V4(stored) = listen.ip() {
-        if !stored.is_loopback() && !stored.is_unspecified() {
-            let candidates = config::first_run::lan_interfaces();
-            let pin = config.network.listen_adapter.as_deref();
-            if pin.is_some()
-                && config::heal_listen_address(stored, pin, &candidates)
-                    == config::ListenHeal::Unavailable
-            {
-                // Login can precede DHCP. Keep the approved selection on disk;
-                // loopback is temporary and never a substitute LAN or VPN.
-                waiting_for_adapter = true;
-                listen.set_ip(Ipv4Addr::LOCALHOST.into());
-                tracing::info!("waiting for the selected LAN adapter");
-            } else if let Some(healed) = heal_stored_listen(paths, &mut config, &candidates)? {
-                listen.set_ip(healed.into());
-            }
-        }
+    } else if config.network.listen_adapter.is_none()
+        && listen.is_ipv4()
+        && !listen.ip().is_loopback()
+        && !listen.ip().is_unspecified()
+    {
+        // Legacy profiles can learn a pin only by observing the exact stored IP.
+        heal_stored_listen(paths, &mut config, &config::first_run::lan_interfaces())?;
     }
+    // Use the same nonblocking adapter check for login, wake and recovery.
+    // In particular a busy or missing address must not trap the supervisor
+    // retrying a bind to a stale IP before it can process a replacement.
+    let waiting_for_adapter = config.network.listen_adapter.is_some();
     let mut peers = dial_targets(&config, &trust).map_err(failure_message)?;
     peers.sort();
     peers.dedup();
@@ -707,7 +698,7 @@ async fn run_async(
             clipboard::Settings::from_config(&config.clipboard),
             Arc::clone(&identity),
             manager.shared_pins(),
-            clipboard_listen,
+            (!waiting_for_adapter).then_some(clipboard_listen),
             QUEUE_CAPACITY,
         )
         .await?;
@@ -806,7 +797,7 @@ async fn run_async(
     session.set_audio_source(config.audio, options.test_audio_dry);
     session.set_appearance_source(paths.config_file(), config.appearance);
     session.set_game_guard_source(config.game_guard);
-    session.set_discovery_source(config.discovery, config.network, options.listen.is_none());
+    session.set_discovery_source(config.discovery, config.network);
     session.set_pairing_request_source(config.pairing);
     session.set_hotkeys_source(config.input.hotkeys);
     session.set_activity_source(

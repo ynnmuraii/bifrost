@@ -88,8 +88,12 @@ impl Workspace<'_> {
         if !s.transition_disabled_reason.is_empty() {
             emit(text(lang, Key::AdviceRetry), None);
         }
-        if let Some(reason) = self.network_issue() {
+        let network = self.network_issue();
+        let clipboard = self.clipboard_network_issue();
+        if let Some(reason) = network {
             emit(text(lang, reason), Some(Remedy::Settings));
+        } else if let Some(reason) = clipboard {
+            emit(text(lang, reason), Some(Remedy::Clipboard));
         }
         let no_clip = missing("TEXT_CLIPBOARD");
         if no_clip && s.clipboard_enabled {
@@ -98,14 +102,18 @@ impl Workspace<'_> {
         let mut local_off = false;
         for peer in self.peers() {
             let (key, action) = if !peer.online {
-                if self.network_issue().is_some() {
+                if network.is_some() {
                     continue;
                 } else if peer.pairing_maybe_removed {
                     (Key::AdviceUnpaired, Some(Remedy::Pairs))
                 } else {
                     (Key::AdviceOffline, None)
                 }
-            } else if !no_clip && s.clipboard_enabled && peer.clipboard_enabled == Some(false) {
+            } else if !no_clip
+                && clipboard.is_none()
+                && s.clipboard_enabled
+                && peer.clipboard_enabled == Some(false)
+            {
                 (Key::EnablePeerClipboard, None)
             } else {
                 local_off |= !s.clipboard_enabled && peer.clipboard_enabled == Some(true);

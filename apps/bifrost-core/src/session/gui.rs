@@ -355,6 +355,10 @@ impl Session {
                     port: u32::from(bound.port()),
                     waiting_for_adapter: false,
                     follows_profile: self.discovery.follows_profile(),
+                    clipboard_waiting: self
+                        .clipboard
+                        .as_ref()
+                        .is_some_and(|clipboard| !clipboard.listening()),
                 },
                 _ => ipc::LocalListener {
                     waiting_for_adapter: self.discovery.waiting,
@@ -1632,7 +1636,7 @@ impl Session {
         window_s: u32,
         requester: Option<NodeId>,
     ) -> Result<pairing::Window, pairing::Refusal> {
-        if self.discovery.waiting {
+        if self.awaiting_network() {
             return Err((
                 "ADAPTER_WAITING".into(),
                 "waiting for the selected LAN adapter".into(),
@@ -1696,7 +1700,7 @@ impl Session {
         &mut self,
         address: String,
     ) -> oneshot::Receiver<pairing::Verdict> {
-        if self.discovery.waiting {
+        if self.awaiting_network() {
             let (send, wait) = oneshot::channel();
             let _ = send.send(Err((
                 "ADAPTER_WAITING".into(),
@@ -1869,7 +1873,7 @@ impl Session {
                 settings,
                 Arc::clone(&self.identity),
                 self.manager.shared_pins(),
-                self.clipboard_listen,
+                (!self.awaiting_network()).then_some(self.clipboard_listen),
                 crate::QUEUE_CAPACITY,
             )
             .await

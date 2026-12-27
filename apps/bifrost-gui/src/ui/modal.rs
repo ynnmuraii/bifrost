@@ -1049,6 +1049,7 @@ fn clip_body(
     // A backend that cannot deliver the clipboard is told so by the core: the toggle is then
     // not offered at all, because a switch that does nothing is worse than no switch.
     let missing = vm.capability_missing("TEXT_CLIPBOARD");
+    let network = vm.workspace().and_then(|w| w.clipboard_network_issue());
     let portal = vm
         .status
         .as_ref()
@@ -1091,6 +1092,8 @@ fn clip_body(
             text(lang, Key::Applying)
         } else if missing {
             text(lang, Key::ThisSystemCannotCarryTheClipboard)
+        } else if let Some(reason) = network {
+            text(lang, reason)
         } else if on && portal == Some(false) {
             text(lang, Key::PortalClipboardRestricted)
         } else if on {
@@ -1110,7 +1113,7 @@ fn clip_body(
             );
         }
     });
-    if on && !missing {
+    if on && !missing && network.is_none() {
         if let Some(workspace) = vm.workspace() {
             for member in workspace
                 .peers()

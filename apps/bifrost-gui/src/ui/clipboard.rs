@@ -115,6 +115,8 @@ impl HistoryPanel {
             page.ctx().accesskit_node_builder(notice.id, |node| {
                 node.set_live(egui::accesskit::Live::Polite)
             });
+        } else if let Some(reason) = ws.clipboard_network_issue() {
+            widgets::wrapped(page, text(lang, reason), 13., fam::sans(), pal.accent_ink);
         } else if !ws.0.clipboard_enabled && ws.0.clipboard_pause_minutes.is_none() {
             widgets::hint(page, pal, text(lang, Key::TheSharedClipboardIsOff));
         } else if !vm.clipboard_history.is_empty() {

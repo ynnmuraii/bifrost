@@ -248,11 +248,12 @@ impl Session {
                     decisions,
                 } => {
                     let now = self.now_ms();
+                    let enabled = self.pair_requests.enabled && !self.awaiting_network();
                     let status = self.pair_requests.policy.admit(
                         peer,
                         address.ip(),
                         now,
-                        self.pair_requests.enabled,
+                        enabled,
                         self.trust.is_trusted(&peer),
                         self.pair_requests.incoming.is_some() || self.pairing.window().is_some(),
                     );
@@ -377,7 +378,7 @@ impl Session {
     }
 
     pub(super) fn start_pair_request(&mut self, request: ipc::RequestPairing) -> ipc::OpResult {
-        if self.discovery.waiting {
+        if self.awaiting_network() {
             return result(false, "ADAPTER_WAITING");
         }
         if self.pair_requests.outgoing_task.is_some() {

@@ -80,14 +80,51 @@ impl Session {
         &mut self,
         settings: config::DiscoveryConfig,
         network: config::NetworkConfig,
-        follow_dhcp: bool,
     ) {
-        self.discovery.follow_dhcp = follow_dhcp && network.listen_adapter.is_some();
-        self.discovery.waiting = self.discovery.follow_dhcp && self.listen.ip().is_loopback();
+        self.discovery.follow_dhcp = network.listen_adapter.is_some();
+        self.discovery.waiting = self.discovery.follow_dhcp;
         self.discovery.enabled = settings.enabled;
         self.discovery.advertise = settings.advertise;
         self.discovery.network = Some(Arc::new(network));
         self.discovery.rescan();
+    }
+
+    pub(super) fn awaiting_network(&self) -> bool {
+        self.discovery.follow_dhcp
+            && (self.discovery.waiting || self.manager.bound_address().is_none())
+    }
+
+    async fn network_lost(&mut self, missing: bool) {
+        self.discovery.waiting = missing;
+        self.discovery.adapters.clear();
+        self.discovery.rescan();
+        self.interrupt_pairing();
+        if let Some(clipboard) = &mut self.clipboard {
+            clipboard.suspend_listener().await;
+        }
+    }
+
+    // One writer at a time. If the lease changes again behind a busy config
+    // lock, finish the previous compare-and-save before saving the latest IP.
+    fn save_address(&mut self, selected: Ipv4Addr) {
+        let network = self.discovery.network.as_ref().expect("configured scan");
+        if self.discovery.saving.is_some()
+            || network.listen_address.parse::<Ipv4Addr>() == Ok(selected)
+        {
+            return;
+        }
+        let network = Arc::clone(network);
+        let paths = self.paths.clone();
+        self.discovery.saving = Some(tokio::task::spawn_blocking(move || {
+            let pin = network.listen_adapter.as_deref();
+            config::first_run::save_listener(
+                &paths,
+                selected,
+                pin,
+                Some((&network.listen_address, pin)),
+            )?;
+            Ok(selected)
+        }));
     }
 
     fn discovery_advertisement(&self) -> Advertisement {
@@ -160,15 +197,20 @@ impl Session {
     /// Adapter selection also governs TCP when multicast is disabled. Neither
     /// OS enumeration, a busy manager nor the config file lock may stall input.
     async fn poll_adapters(&mut self, now: Instant) {
-        if let Some(task) = &self.discovery.saving {
-            if !task.is_finished() {
-                return;
-            }
+        if self
+            .discovery
+            .saving
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
             let saved = self.discovery.saving.take().expect("finished write").await;
             match saved {
                 Ok(Ok(ip)) => {
                     if let Some(network) = &mut self.discovery.network {
                         Arc::make_mut(network).listen_address = ip.to_string();
+                    }
+                    if let Some(adapter) = self.discovery.adapters.first() {
+                        self.save_address(adapter.address);
                     }
                 }
                 _ => tracing::warn!("cannot persist selected adapter DHCP address"),
@@ -180,10 +222,15 @@ impl Session {
             }
             match self.discovery.scan.take().expect("finished scan").await {
                 Ok(Ok(adapters)) => self.install_adapters(adapters).await,
-                Ok(Err(error)) => tracing::warn!(%error, "cannot follow the selected LAN adapter"),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "cannot follow the selected LAN adapter");
+                    if self.discovery.follow_dhcp {
+                        self.network_lost(false).await;
+                    }
+                }
                 Err(error) => tracing::warn!(%error, "adapter scan failed"),
             }
-            if self.discovery.waiting {
+            if self.awaiting_network() {
                 self.discovery.next_adapter_scan = Some(now + MISSING_INTERVAL);
             }
             return;
@@ -224,13 +271,28 @@ impl Session {
             })
             .await
             .map_err(|error| error.to_string())?;
-            if let Some(selected) = adapters.first().filter(|_| follow) {
-                let address = SocketAddr::new(selected.address.into(), listen.port());
-                if address != listen {
+            if follow {
+                let bound = manager.bound_address();
+                if let Some(selected) = adapters.first() {
+                    let address = SocketAddr::new(selected.address.into(), listen.port());
+                    if bound != Some(address) {
+                        if let Err(error) = manager.rebind_listener(address).await {
+                            // The old IP was not selected by this scan. It may
+                            // already belong to an entirely different interface.
+                            if bound.is_some() {
+                                manager
+                                    .suspend_listener()
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            return Err(error.to_string());
+                        }
+                    }
+                } else if bound.is_some() {
                     manager
-                        .rebind_listener(address)
+                        .suspend_listener()
                         .await
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|e| e.to_string())?;
                 }
             }
             Ok(adapters)
@@ -238,10 +300,13 @@ impl Session {
     }
 
     async fn install_adapters(&mut self, adapters: Vec<config::Candidate>) {
-        if adapters.is_empty() && self.discovery.follow_dhcp && !self.discovery.waiting {
-            self.interrupt_pairing();
+        if adapters.is_empty() && self.discovery.follow_dhcp {
+            if !self.discovery.waiting {
+                self.network_lost(true).await;
+            }
+            return;
         }
-        self.discovery.waiting = adapters.is_empty() && self.discovery.follow_dhcp;
+        self.discovery.waiting = false;
         if adapters != self.discovery.adapters {
             // Stop advertising the old selection even if the secondary
             // clipboard port is temporarily unavailable on the new one.
@@ -249,7 +314,10 @@ impl Session {
             self.discovery.adapters.clear();
             self.discovery.table.clear();
             self.discovery.refresh = None;
-        } else if !self.discovery.enabled || self.discovery.runtime.is_some() {
+        } else if (!self.discovery.enabled || self.discovery.runtime.is_some())
+            && !(self.discovery.follow_dhcp
+                && self.clipboard.as_ref().is_some_and(|c| !c.listening()))
+        {
             return;
         }
         if adapters.is_empty() {
@@ -266,55 +334,66 @@ impl Session {
                 if let Some(audio) = &self.audio {
                     audio.listener_changed(address);
                 }
-                let network = Arc::clone(self.discovery.network.as_ref().expect("configured scan"));
-                if network.listen_address.parse::<Ipv4Addr>() != Ok(selected) {
-                    let paths = self.paths.clone();
-                    self.discovery.saving = Some(tokio::task::spawn_blocking(move || {
-                        let pin = network.listen_adapter.as_deref();
-                        config::first_run::save_listener(
-                            &paths,
-                            selected,
-                            pin,
-                            Some((&network.listen_address, pin)),
-                        )?;
-                        Ok(selected)
-                    }));
-                }
             }
-            if clipboard_address != self.clipboard_listen {
-                if let Some(clipboard) = self.clipboard.as_mut() {
-                    match clipboard.rebind_listener(clipboard_address).await {
-                        Ok(events) => self.clipboard_events = events,
-                        Err(error) => {
-                            tracing::warn!(%error, "cannot rebind clipboard to selected DHCP adapter");
-                            return;
-                        }
-                    }
-                    let mut out = clipboard
-                        .set_local_image_support(self.capabilities.image_clipboard)
-                        .await;
-                    for (&peer, &(parent, version, supported, image_supported, remote, epoch)) in
-                        &self.clipboard_links
-                    {
-                        clipboard.set_peer_session(peer, parent, epoch);
-                        out.extend(
-                            clipboard
-                                .on_link_up(peer, parent, version, supported, remote)
-                                .await,
-                        );
-                        out.extend(
-                            clipboard
-                                .set_peer_image_support(peer, image_supported)
-                                .await,
-                        );
-                    }
-                    self.apply_clipboard(out).await;
-                }
-                self.clipboard_listen = clipboard_address;
-            }
+            self.save_address(selected);
+            self.refresh_clipboard_listener(clipboard_address).await;
         }
         self.discovery.adapters = adapters;
-        self.start_discovery();
+        if self.discovery.runtime.is_none() {
+            self.start_discovery();
+        }
+    }
+
+    async fn refresh_clipboard_listener(&mut self, address: SocketAddr) {
+        let moved = address != self.clipboard_listen;
+        self.clipboard_listen = address;
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return;
+        };
+        if !moved && clipboard.listening() {
+            return;
+        }
+        let completed = match clipboard
+            .rebind_listener(address, &mut self.clipboard_events)
+            .await
+        {
+            Ok(events) => events,
+            Err(error) => {
+                if warning_due(self.discovery.last_warning, Instant::now()) {
+                    self.discovery.last_warning = Some(Instant::now());
+                    tracing::warn!(%error, "cannot rebind clipboard to selected DHCP adapter");
+                }
+                if clipboard.listening() {
+                    clipboard.suspend_listener().await;
+                    self.publish_workspace_info().await;
+                }
+                self.discovery.next_adapter_scan = Some(Instant::now() + MISSING_INTERVAL);
+                return;
+            }
+        };
+        let mut out = clipboard
+            .set_local_image_support(self.capabilities.image_clipboard)
+            .await;
+        for (&peer, &(parent, version, supported, image_supported, remote, epoch)) in
+            &self.clipboard_links
+        {
+            clipboard.set_peer_session(peer, parent, epoch);
+            out.extend(
+                clipboard
+                    .on_link_up(peer, parent, version, supported, remote)
+                    .await,
+            );
+            out.extend(
+                clipboard
+                    .set_peer_image_support(peer, image_supported)
+                    .await,
+            );
+        }
+        self.apply_clipboard(out).await;
+        for event in completed {
+            self.on_clipboard(event).await;
+        }
+        self.publish_workspace_info().await;
     }
 
     pub(super) async fn set_discovery(&mut self, enabled: bool) -> protocol::ipc::OpResult {
@@ -484,6 +563,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_clipboard_port_does_not_block_input_and_retries_on_the_same_adapter() {
+        let mut fixture = super::super::test_support::build_live("clipboard-port").await;
+        let s = &mut fixture.session;
+        let bound = s
+            .manager
+            .rebind_listener("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = occupied.local_addr().unwrap();
+        s.listen = bound;
+        s.clipboard_listen = second;
+        let network = config::NetworkConfig {
+            listen_address: bound.ip().to_string(),
+            listen_adapter: Some("fixture".into()),
+            ..Default::default()
+        };
+        s.set_discovery_source(
+            config::DiscoveryConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            network,
+        );
+        let cfg = config::ClipboardConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let (endpoint, events) = crate::clipboard::Clipboard::start(
+            s.node_id,
+            crate::clipboard::Settings::from_config(&cfg),
+            Arc::clone(&s.identity),
+            s.manager.shared_pins(),
+            None,
+            4,
+        )
+        .await
+        .unwrap();
+        s.clipboard = Some(endpoint);
+        s.clipboard_events = events;
+        // Supply only a completed selection; both binds and the GUI report are real.
+        let adapter = config::Candidate {
+            index: 3,
+            name: "LAN".into(),
+            adapter_id: Some("fixture".into()),
+            address: Ipv4Addr::LOCALHOST,
+            prefix_len: 24,
+            is_up: true,
+            has_default_route: true,
+        };
+        s.install_adapters(vec![adapter.clone()]).await;
+        let state = s.gui_status().await.local_listener.unwrap();
+        assert_eq!(state.port, u32::from(bound.port()));
+        assert!(state.clipboard_waiting && !state.waiting_for_adapter);
+        drop(occupied);
+        s.install_adapters(vec![adapter.clone()]).await;
+        assert!(
+            !s.gui_status()
+                .await
+                .local_listener
+                .unwrap()
+                .clipboard_waiting
+        );
+        assert!(tokio::net::TcpListener::bind(second).await.is_err());
+        s.manager.suspend_listener().await.unwrap();
+        s.install_adapters(vec![]).await;
+        assert!(
+            s.gui_status()
+                .await
+                .local_listener
+                .unwrap()
+                .waiting_for_adapter
+        );
+        drop(tokio::net::TcpListener::bind(second).await.unwrap());
+        s.manager.rebind_listener(bound).await.unwrap();
+        s.install_adapters(vec![adapter]).await;
+        let state = s.gui_status().await.local_listener.unwrap();
+        assert!(!state.clipboard_waiting && !state.waiting_for_adapter);
+        assert!(tokio::net::TcpStream::connect(second).await.is_ok());
+        s.clipboard.take().unwrap().stop().await;
+        fixture.close().await;
+    }
+
+    #[tokio::test]
     async fn dhcp_continues_without_multicast_and_the_file_lock_does_not_stop_the_session() {
         let mut fixture = super::super::test_support::build_live("dhcp-no-discovery").await;
         let s = &mut fixture.session;
@@ -495,7 +658,7 @@ mod tests {
         config.save(&path).unwrap();
         s.listen = "192.168.1.5:47901".parse().unwrap();
         s.clipboard_listen = "192.168.1.5:47902".parse().unwrap();
-        s.set_discovery_source(config.discovery, config.network, true);
+        s.set_discovery_source(config.discovery, config.network);
         let held = config::FileLock::acquire(&path).unwrap();
         // Supply already completed OS-enumeration / manager-bind results only.
         for adapters in [

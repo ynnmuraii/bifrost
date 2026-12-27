@@ -548,6 +548,14 @@ fn main() -> std::process::ExitCode {
                 let axis = if vertical { "stacked" } else { "side" };
                 states.push((format!("{prefix}-align-{axis}-{tag}"), align));
             }
+            let mut conflict = mockup(theme, Some(Modal::Clip), lang);
+            conflict.status.as_mut().unwrap().local_listener = Some(ipc::LocalListener {
+                address: "192.168.1.10".into(),
+                port: 47901,
+                clipboard_waiting: true,
+                ..Default::default()
+            });
+            states.push((format!("{prefix}-clip-waiting-{tag}"), conflict));
             let mut stopped = mockup(theme, Some(Modal::Clip), lang);
             let status = stopped.status.as_mut().unwrap();
             status.clipboard_enabled = false;

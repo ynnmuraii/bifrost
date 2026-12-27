@@ -21,7 +21,7 @@ use geometry::NodeId;
 use identity::{peer_node_id, trust::TrustStore, NodeIdentity, TrustPolicy, TrustedPeer};
 use protocol::{limits, wire};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 
 use crate::convert::PeerInfo;
@@ -201,6 +201,14 @@ struct PendingLink {
     replace_existing: bool,
 }
 
+/// Each handshake belongs to one uninterrupted period of adapter availability.
+/// A rapid loss and return must not admit a handshake from before the loss.
+#[derive(Clone)]
+struct LinkBus {
+    tx: mpsc::Sender<ManagerMessage>,
+    online: watch::Receiver<bool>,
+}
+
 /// Messages from the accept/dial tasks into the manager loop.
 enum ManagerMessage {
     PeerRejected {
@@ -208,6 +216,7 @@ enum ManagerMessage {
     },
     /// A link was spawned; the manager takes ownership of its handle.
     Register {
+        online: watch::Receiver<bool>,
         key: [u8; 16],
         peer: NodeId,
         direction: Direction,
@@ -235,6 +244,7 @@ enum ManagerMessage {
     RemovePeer {
         peer: NodeId,
     },
+    SuspendListener(oneshot::Sender<()>),
     /// Moves only the listening socket after a local adapter address change.
     RebindListener {
         address: SocketAddr,
@@ -262,6 +272,7 @@ pub struct LinkManager {
     /// and dialing together, only after the first successful rebind.
     listen: Option<SocketAddr>,
     bound: StdRwLock<Option<SocketAddr>>,
+    online: watch::Sender<bool>,
     peers: Vec<SocketAddr>,
     max_members: u8,
     pairing: PairingGate,
@@ -408,6 +419,7 @@ impl LinkManager {
                 local_hello,
                 listen: Some(listen),
                 bound: StdRwLock::new(None),
+                online: watch::Sender::new(true),
                 peers,
                 max_members,
                 pairing,
@@ -436,12 +448,18 @@ impl LinkManager {
             .bound
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = address;
+        // Ordinary DHCP replacement keeps authenticated sessions. Only an
+        // actual loss of permission to listen interrupts the network tasks.
+        if *self.online.borrow() != address.is_some() {
+            self.online.send_replace(address.is_some());
+        }
     }
 
     /// Before starting the manager, defer all configured dials and inbound
     /// connections until the caller supplies the approved interface address.
     pub fn wait_for_adapter(&mut self) {
         self.listen = None;
+        self.report_listener(None);
     }
 
     /// Loads bounded persisted notify-only pins before the listener starts.
@@ -555,6 +573,10 @@ impl LinkManager {
         expected: NodeId,
         candidate: SocketAddr,
     ) -> Result<DiscoveryRoute, DiscoveryRouteError> {
+        let mut online = self.online.subscribe();
+        if !*online.borrow() {
+            return Err(TransportError::LinkClosed.into());
+        }
         if let Some(outcome) = self.discovery_decision(expected, candidate).await? {
             return Ok(outcome);
         }
@@ -565,7 +587,7 @@ impl LinkManager {
         )
         .map_err(TransportError::from)?;
         let connector = TlsConnector::from(Arc::new(config));
-        let stream = tokio::time::timeout(
+        let handshake = tokio::time::timeout(
             Duration::from_millis(self.settings.liveness.offline_ms),
             async {
                 let tcp = TcpStream::connect(candidate).await?;
@@ -574,8 +596,12 @@ impl LinkManager {
                     .connect(identity::server_name(candidate.ip()), tcp)
                     .await
             },
-        )
-        .await
+        );
+        let stream = tokio::select! {
+            biased;
+            _ = online.changed() => return Err(TransportError::LinkClosed.into()),
+            result = handshake => result,
+        }
         .map_err(|_| DiscoveryRouteError::Timeout)?
         .map_err(TransportError::from)?;
         let actual = peer_node_id(stream.get_ref().1.peer_certificates().unwrap_or_default())
@@ -586,6 +612,9 @@ impl LinkManager {
         let hello = self.local_hello.read().await.clone();
         let key = identity::random16().map_err(TransportError::from)?;
         let mut inner = self.inner.lock().await;
+        if online.has_changed().unwrap_or(true) {
+            return Err(TransportError::LinkClosed.into());
+        }
         // Keep the trust read guard through registration, closing the revocation race.
         let pins = self
             .trusted_peers
@@ -653,19 +682,39 @@ impl LinkManager {
         peer: Option<NodeId>,
         address: SocketAddr,
     ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(dial_loop(
-            address,
-            peer,
-            Arc::clone(&self.identity),
-            Arc::clone(&self.trusted_peers),
-            Arc::clone(&self.local_hello),
-            self.messages_tx.clone(),
-            self.settings,
-        ))
+        let identity = Arc::clone(&self.identity);
+        let pins = Arc::clone(&self.trusted_peers);
+        let hello = Arc::clone(&self.local_hello);
+        let tx = self.messages_tx.clone();
+        let mut online = self.online.subscribe();
+        let settings = self.settings;
+        tokio::spawn(async move {
+            // Park the same dialer, including dynamically paired addresses.
+            // Resume immediately rather than sleeping out the old backoff.
+            while online.wait_for(|&up| up).await.is_ok() {
+                let bus = LinkBus {
+                    tx: tx.clone(),
+                    online: online.clone(),
+                };
+                tokio::select! {
+                    biased;
+                    _ = online.changed() => {},
+                    _ = dial_loop(address, peer, &identity, &pins, &hello, bus, settings) => {
+                        if !online.has_changed().unwrap_or(false) {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
     }
 
     async fn start_configured_dialers(&self) {
-        self.inner.lock().await.dialers = self
+        let mut inner = self.inner.lock().await;
+        if !inner.dialers.is_empty() {
+            return;
+        }
+        inner.dialers = self
             .peers
             .iter()
             .map(|&address| self.spawn_dialer(None, address))
@@ -811,6 +860,10 @@ impl LinkManager {
     /// session owns the user-facing link log and cleanup. The peer still sees a crash, and
     /// the dialers stop because this is also the local revocation path.
     pub async fn kill_all(&self) {
+        self.disconnect(true).await;
+    }
+
+    async fn disconnect(&self, stop_dialers: bool) {
         let mut inner = self.inner.lock().await;
         let peers = std::mem::take(&mut inner.links)
             .into_iter()
@@ -823,14 +876,15 @@ impl LinkManager {
         for (_, pending) in std::mem::take(&mut inner.pending) {
             pending.task.abort();
         }
-        for dialer in std::mem::take(&mut inner.dialers) {
-            dialer.abort();
+        if stop_dialers {
+            for dialer in std::mem::take(&mut inner.dialers) {
+                dialer.abort();
+            }
+            for (_, dialer) in std::mem::take(&mut inner.peer_dialers) {
+                dialer.abort();
+            }
         }
-        // The waiters would otherwise hold their dialers' senders until the manager is gone.
         inner.dial_waiters.clear();
-        for (_, dialer) in std::mem::take(&mut inner.peer_dialers) {
-            dialer.abort();
-        }
         drop(inner);
         for (peer, generation) in peers {
             let _ = self
@@ -842,6 +896,17 @@ impl LinkManager {
                 })
                 .await;
         }
+    }
+
+    /// The selected interface disappeared. Release the port and report link
+    /// loss, retaining pins and dial destinations for the next successful bind.
+    pub async fn suspend_listener(&self) -> Result<(), TransportError> {
+        let (reply, result) = oneshot::channel();
+        self.messages_tx
+            .send(ManagerMessage::SuspendListener(reply))
+            .await
+            .map_err(|_| TransportError::LinkClosed)?;
+        result.await.map_err(|_| TransportError::LinkClosed)
     }
 
     /// Moves the listener without disturbing links or trust, returning its bound address.
@@ -905,7 +970,8 @@ impl LinkManager {
                         tracing::warn!(kind = ?error.kind(), "could not configure accepted socket");
                         continue;
                     }
-                    let messages = self.messages_tx.clone();
+                    let mut online = self.online.subscribe();
+                    let bus = LinkBus { tx: self.messages_tx.clone(), online: online.clone() };
                     let events = self.events_tx.clone();
                     let identity = Arc::clone(&self.identity);
                     let link_config = Arc::clone(&link_config);
@@ -917,22 +983,12 @@ impl LinkManager {
                     let trusted_peers = Arc::clone(&self.trusted_peers);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        serve_connection(
-                            tcp,
-                            address,
-                            identity,
-                            link_config,
-                            pairing_config,
-                            gate,
-                            events,
-                            hello,
-                            messages,
-                            settings,
-                            clock,
-                            pending_unpairs,
-                            trusted_peers,
-                        )
-                        .await;
+                        tokio::select! {
+                            biased;
+                            _ = online.changed() => {},
+                            _ = serve_connection(tcp, address, identity, link_config, pairing_config,
+                                gate, events, hello, bus, settings, clock, pending_unpairs, trusted_peers) => {},
+                        }
                     });
                 }
                 message = async { self.messages_rx.lock().await.recv().await } => {
@@ -952,6 +1008,13 @@ impl LinkManager {
         match message {
             ManagerMessage::PeerRejected { peer } => {
                 let _ = self.events_tx.send(LinkEvent::PeerRejected { peer }).await;
+            }
+            ManagerMessage::SuspendListener(reply) => {
+                if listener.take().is_some() {
+                    self.report_listener(None);
+                    self.disconnect(false).await;
+                }
+                let _ = reply.send(());
             }
             ManagerMessage::RebindListener { address, reply } => {
                 let result = async {
@@ -1012,6 +1075,7 @@ impl LinkManager {
                 }
             }
             ManagerMessage::Register {
+                online,
                 key,
                 peer,
                 direction,
@@ -1019,6 +1083,11 @@ impl LinkManager {
                 handle,
                 task,
             } => {
+                if online.has_changed().unwrap_or(true) {
+                    handle.close();
+                    task.abort();
+                    return;
+                }
                 let initiator = if direction.is_outgoing() { local } else { peer };
                 let registered_at_ns = self.clock.now_ns();
                 self.inner.lock().await.pending.insert(
@@ -1373,7 +1442,7 @@ async fn serve_connection(
     gate: PairingGate,
     events: mpsc::Sender<LinkEvent>,
     hello: wire::Hello,
-    messages: mpsc::Sender<ManagerMessage>,
+    bus: LinkBus,
     settings: LinkSettings,
     clock: Clock,
     pending_unpairs: Arc<Mutex<crate::unpair::PendingUnpairs>>,
@@ -1528,7 +1597,7 @@ async fn serve_connection(
     {
         return;
     }
-    accept_one(stream, identity, hello, messages, settings).await;
+    accept_one(stream, identity, hello, bus, settings).await;
 }
 
 /// Runs the pinned link path on an already-handshaked stream: reads the peer `node_id` from
@@ -1537,7 +1606,7 @@ async fn accept_one(
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     identity: Arc<NodeIdentity>,
     hello: wire::Hello,
-    messages: mpsc::Sender<ManagerMessage>,
+    bus: LinkBus,
     settings: LinkSettings,
 ) {
     let peer = match stream
@@ -1564,7 +1633,7 @@ async fn accept_one(
         Stream::Server(Box::new(stream)),
         identity.node_id(),
         hello,
-        messages,
+        bus,
         settings,
     )
     .await;
@@ -1573,15 +1642,15 @@ async fn accept_one(
 async fn dial_loop(
     address: SocketAddr,
     expected_peer: Option<NodeId>,
-    identity: Arc<NodeIdentity>,
-    trusted_peers: Arc<StdRwLock<BTreeSet<NodeId>>>,
-    local_hello: Arc<RwLock<wire::Hello>>,
-    messages: mpsc::Sender<ManagerMessage>,
+    identity: &NodeIdentity,
+    trusted_peers: &Arc<StdRwLock<BTreeSet<NodeId>>>,
+    local_hello: &RwLock<wire::Hello>,
+    bus: LinkBus,
     settings: LinkSettings,
 ) {
     let client_config = match identity::client_config(
-        &identity,
-        TrustPolicy::PinnedShared(Arc::clone(&trusted_peers)),
+        identity,
+        TrustPolicy::PinnedShared(Arc::clone(trusted_peers)),
         &identity::LINK_ALPN,
     ) {
         Ok(config) => config,
@@ -1611,7 +1680,7 @@ async fn dial_loop(
         // the life of the mesh. When the link goes, the manager hands the turn over and this
         // loop heals it.
         if let Some(known) = peer {
-            match request_dial_permit(&messages, known).await {
+            match request_dial_permit(&bus.tx, known).await {
                 // The peer was linked and stopped being: reconnect promptly, not on the
                 // backoff a long-unreachable peer would demand.
                 Some(DialTurn::Waited) => attempt = 0,
@@ -1632,7 +1701,7 @@ async fn dial_loop(
                 Err(error) => {
                     if crate::unpair::unknown_peer_alert(&error) {
                         if let Some(peer) = peer {
-                            let _ = messages.send(ManagerMessage::PeerRejected { peer }).await;
+                            let _ = bus.tx.send(ManagerMessage::PeerRejected { peer }).await;
                         }
                     }
                     None
@@ -1664,7 +1733,7 @@ async fn dial_loop(
                         Stream::Client(Box::new(stream)),
                         identity.node_id(),
                         hello,
-                        messages.clone(),
+                        bus.clone(),
                         settings,
                     )
                     .await;
@@ -1711,9 +1780,16 @@ async fn start_link(
     stream: Stream,
     local: NodeId,
     local_hello: wire::Hello,
-    messages: mpsc::Sender<ManagerMessage>,
+    bus: LinkBus,
     settings: LinkSettings,
 ) -> Option<LinkDownReason> {
+    // Reserve before spawning: cancellation while a full queue drains cannot
+    // detach a live socket whose task nobody has registered yet.
+    let LinkBus {
+        tx: messages,
+        online,
+    } = bus;
+    let registration = messages.reserve().await.ok()?;
     let LinkSpawn {
         key,
         peer,
@@ -1734,21 +1810,15 @@ async fn start_link(
     }) else {
         return None;
     };
-    let handle = link.handle.clone();
-    if messages
-        .send(ManagerMessage::Register {
-            key,
-            peer,
-            direction,
-            local_capabilities,
-            handle,
-            task: link.task,
-        })
-        .await
-        .is_err()
-    {
-        return None;
-    }
+    registration.send(ManagerMessage::Register {
+        online,
+        key,
+        peer,
+        direction,
+        local_capabilities,
+        handle: link.handle,
+        task: link.task,
+    });
     // Forward reports until the link's task is gone (the channel closes) or the manager
     // stops listening.
     let mut reason = None;
@@ -1973,6 +2043,80 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert!(manager.bound_address().is_none());
+        manager.kill_all().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn adapter_loss_cancels_both_silent_handshakes_and_ignores_pre_loss_registrations() {
+        use tokio::io::AsyncReadExt;
+        let (root, local, peer, _other) = discovery_fixture("suspend-handshakes");
+        let local_id = local.node_id();
+        let sink = bind_listener("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let mut manager = discovery_manager(local, &[peer.node_id()]);
+        manager.peers.push(sink.local_addr().unwrap());
+        let manager = Arc::new(manager);
+        let runner = Arc::clone(&manager);
+        let task = tokio::spawn(async move { runner.run().await });
+        let addr = manager
+            .rebind_listener("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut dial, _) = tokio::time::timeout(Duration::from_secs(3), sink.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let stale = manager.online.subscribe();
+        manager.suspend_listener().await.unwrap();
+        for stream in [&mut client, &mut dial] {
+            let mut data = Vec::new();
+            // A reset is also a closed connection; a parked handshake is not.
+            let result =
+                tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut data))
+                    .await
+                    .expect("suspended socket closed without waiting for the handshake deadline");
+            if let Err(e) = result {
+                assert!(matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ));
+            }
+        }
+        manager.rebind_listener(addr).await.unwrap();
+        let (fresh, _) = tokio::time::timeout(Duration::from_secs(3), sink.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let peer = peer.node_id();
+        let worker = tokio::spawn(std::future::pending());
+        let abort = worker.abort_handle();
+        manager
+            .on_message(
+                ManagerMessage::Register {
+                    online: stale,
+                    key: [4; 16],
+                    peer,
+                    direction: Direction::Incoming,
+                    local_capabilities: vec![],
+                    handle: LinkHandle::for_counter_test(peer),
+                    task: worker,
+                },
+                local_id,
+                &mut None,
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !abort.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a pre-loss connection cannot register after the network returned");
+        assert!(manager.inner.lock().await.pending.is_empty());
+        drop(fresh);
+        task.abort();
+        let _ = task.await;
         manager.kill_all().await;
         std::fs::remove_dir_all(root).unwrap();
     }

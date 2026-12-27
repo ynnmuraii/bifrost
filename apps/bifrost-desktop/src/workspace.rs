@@ -97,6 +97,19 @@ impl<'a> Workspace<'a> {
         }
     }
 
+    pub fn clipboard_network_issue(self) -> Option<Key> {
+        if !self.0.clipboard_enabled {
+            return None;
+        }
+        self.network_issue().or_else(|| {
+            self.0
+                .local_listener
+                .as_ref()?
+                .clipboard_waiting
+                .then_some(Key::ClipboardPortWaiting)
+        })
+    }
+
     pub fn input_stopped(self) -> bool {
         self.0.agent_restart_circuit_open
     }
@@ -109,6 +122,7 @@ impl<'a> Workspace<'a> {
     /// A legacy peer's lack of a status report is not an explicit refusal.
     pub fn clipboard_targets(self) -> impl Iterator<Item = &'a MemberStatus> {
         let local_enabled = self.0.clipboard_enabled
+            && self.clipboard_network_issue().is_none()
             && !self.0.local_node_id.is_empty()
             && self.0.clipboard_pause_minutes.is_none();
         self.peers().filter(move |peer| {
