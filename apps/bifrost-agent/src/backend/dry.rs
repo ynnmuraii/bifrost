@@ -274,6 +274,9 @@ impl Dry {
         let mut coordinates = text.split_whitespace();
         let x: f64 = coordinates.next()?.parse().ok()?;
         let y: f64 = coordinates.next()?.parse().ok()?;
+        // A ready IPC frame can cancel this poll. Only acknowledge a sample
+        // once no await separates the acknowledgement from the input event.
+        tokio::time::sleep(POLL_TICK).await;
         self.control_pointer_jitter = !self.control_pointer_jitter;
         let sample_x = x + if self.control_pointer_jitter {
             1.0
@@ -283,7 +286,6 @@ impl Dry {
         if let Err(error) = write_control(&dir.join("pointer-observed.txt"), &text) {
             tracing::warn!(%error, "cannot acknowledge dry pointer sample");
         }
-        tokio::time::sleep(POLL_TICK).await;
         Some(InputEvent::PointerAbsolute(Position::new(sample_x, y)))
     }
 
@@ -561,6 +563,29 @@ mod tests {
         assert!(!dry.capturing, "release precedes emergency delivery");
         assert_eq!(read(&dir.join("capture-mode.txt")), "Observe");
         std::fs::remove_dir_all(dir).expect("remove test controls");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_pointer_poll_does_not_acknowledge_a_lost_sample() {
+        let dir = temp_dir("cancelled-pointer");
+        let mut dry = dry_with_clipboard(&dir);
+        dry.control_dir = Some(dir.clone());
+        let observed = dir.join("pointer-observed.txt");
+        write(&dir.join("held-pointer.txt"), "360 480");
+        // Poll once, then let a competing session event win the select.
+        tokio::select! {
+            biased;
+            _ = dry.poll_control() => panic!("the motion tick must still be pending"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(!observed.exists());
+        let Some(InputEvent::PointerAbsolute(p)) = dry.poll_control().await else {
+            panic!("the same sample must still be deliverable")
+        };
+        assert_eq!(p.y, 480.);
+        assert!((p.x - 360.).abs() <= 1.);
+        assert_eq!(read(&observed), "360 480");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
