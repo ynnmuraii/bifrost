@@ -2108,7 +2108,6 @@ impl Session {
         self.peer_displays.remove(&node);
         self.peer_workspace.remove(&node);
         self.peer_system_names.remove(&node);
-        self.pending_default_layout = None;
         self.display_id_migration = None;
         let mut layout = self.layout.clone();
         crate::topology::forget_node(&mut layout, node);

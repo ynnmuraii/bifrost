@@ -206,7 +206,7 @@ An explicit `--runtime-dir` or `--root DIR` keeps its meaning: the override wins
 2. Select a discovered computer and click **Connect**, then **Accept** its pairing request on the other screen. Incoming requests can be disabled in **Settings → Accept pairing requests** (`[pairing] accept_requests = false`). With older versions or a manual address, first open the pairing window on the other computer, then connect as before.
 3. Compare the six-digit codes and confirm on **both** computers. Only confirm if the codes match.
    A request grants no trust. Accept opens a temporary window restricted to the requesting certificate; declining mutes that identity for ten minutes.
-4. Arrange the screens on the map and connect their edges. Right-click a display-edge pair to allow or forbid crossing it (forbidden edges are dashed); a very short shared span is left off automatically and can be enabled the same way. Take control on the computer whose keyboard you want to use, then move across a linked edge. Enable the shared clipboard if you want it, and test your emergency shortcut first.
+4. On the computer with the keyboard, choose where the other screen sits and follow the prompts to cross the edge and return. A new pair with no layout starts with the second computer on the right, even if the displays were ready before control was assigned. Adjust the placement on the map. Right-click a display-edge pair to allow or forbid crossing it (forbidden edges are dashed); very short shared spans start disabled. Test your emergency shortcut first. Clipboard and sound are optional.
 
 <details>
 <summary>Pairing, clipboard destinations, image limits and discovery privacy</summary>

@@ -41,6 +41,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Request a link review on a trusted computer from clipboard history. Both people see the full address before confirming. Receiving a link never launches a browser.
 - Reconnecting after a lost input session no longer lets a pointer resting on the edge take control again. Move away from the edge and cross it again.
 - System sleep ends the active input session. Waking up releases held input, checks the displays again and cancels pending pairing, file and link requests. Saved pairings are unchanged.
+- A new two-computer setup now gets its first bridge even when the monitors are detected before control is assigned. Bifrost leaves existing layouts and unsaved edits alone.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -80,6 +81,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Из истории буфера можно предложить открыть ссылку на выбранном компьютере. На обоих экранах виден полный адрес. Браузер запускается только после подтверждения на получателе.
 - После обрыва связи указатель у края экрана больше не передаёт управление сам при восстановлении сети. Для нового перехода отведите его от края и верните обратно.
 - При выходе из сна Bifrost завершает старый сеанс ввода, отпускает нажатые им клавиши и кнопки, заново проверяет экраны и отменяет запросы на сопряжение, файлы и ссылки. Сохранённые пары остаются.
+- У новой пары теперь появляется первый мост и в том случае, если экраны определились раньше, чем стало известно, кто управляет. Сохранённая схема и отложенные правки не заменяются.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

@@ -647,11 +647,9 @@ pub struct Session {
     /// Windows has renumbered. Filled by [`Session::rebuild_topology`], taken and handed to the
     /// ordinary CAS path once by the main loop ([`Session::sync_display_ids`]).
     display_id_migration: Option<String>,
-    /// The default layout to publish once, as `layout_toml`. Filled by
-    /// [`Session::rebuild_topology`] when the applied document has no links and the workspace
-    /// has exactly one peer, taken and handed to the ordinary CAS path by the main loop
-    /// ([`Session::publish_default_layout`]).
-    pending_default_layout: Option<String>,
+    /// The initial display reports can precede ownership. Remember the candidate,
+    /// not a serialized draft that could outlive a user's edit.
+    default_layout_peer: Option<NodeId>,
     /// `[topology]` from `config.toml`: the links and the display snapshot the document
     /// is assembled from.
     layout: config::TopologyConfig,
@@ -890,7 +888,7 @@ impl Session {
             inactive_links: Vec::new(),
             topology_error: None,
             display_id_migration: None,
-            pending_default_layout: None,
+            default_layout_peer: None,
             layout,
             pointer_gain,
             pointer: pointer::Pointer::default(),
@@ -1006,6 +1004,7 @@ impl Session {
     /// Assembles the layout using the configured snapshot until a non-empty live report
     /// arrives for a member.
     fn rebuild_topology(&mut self) {
+        self.default_layout_peer = None;
         self.pointer.invalidate();
         crate::topology::forget_revoked_nodes(&mut self.layout, &self.trust);
         let (displays, peers) = crate::topology::live_inputs(
@@ -1064,25 +1063,15 @@ impl Session {
                         );
                     }
                 }
-                // A workspace with no document at all starts from the peer to the right; the
-                // publication itself is the owner's and goes through the ordinary CAS path
-                // (`publish_default_layout`). A document that has links, however, is the user's
-                // and is never replaced here.
-                if self.router.ownership().is_owner() && self.layout_state.pending().is_none() {
-                    let peers: Vec<NodeId> = document
+                if document.links.is_empty()
+                    && document.nodes.len() == 2
+                    && document.nodes.iter().all(|n| !n.displays.is_empty())
+                {
+                    self.default_layout_peer = document
                         .nodes
                         .iter()
-                        .map(|node| node.node)
-                        .filter(|node| *node != self.node_id)
-                        .collect();
-                    if let Some(layout) = crate::topology::default_layout(&self.layout, &peers) {
-                        match toml::to_string_pretty(&layout) {
-                            Ok(text) => self.pending_default_layout = Some(text),
-                            Err(error) => {
-                                tracing::warn!(%error, "cannot render the default layout")
-                            }
-                        }
-                    }
+                        .find(|n| n.node != self.node_id)
+                        .map(|n| n.node);
                 }
                 if self.trial.is_some() && self.topology.as_ref() != Some(&document) {
                     self.interrupt_trial();
@@ -1160,24 +1149,37 @@ impl Session {
 
     /// Publishes the workspace's starting layout once: the peer to the right of this desktop.
     ///
-    /// Only the coordinator publishes a document (`docs/03-architecture.md`: the layout is
-    /// authored by the owner alone), and only when [`Session::rebuild_topology`] found an
-    /// applied document with no links and exactly one peer. It goes through the ordinary
-    /// whole-document CAS ([`Session::layout_edit_document`]), so it takes a new revision like
-    /// any other edit and the document it publishes can never replace one that has links.
+    /// Keep a candidate until the claim finishes. Recheck live membership and the
+    /// revision at publication, including a newer document delayed in transit.
     async fn publish_default_layout(&mut self) {
-        let Some(text) = self.pending_default_layout.take() else {
+        let Some(peer) = self.default_layout_peer else {
             return;
         };
-        if !self.router.ownership().is_owner() {
+        if !self.router.is_owner() {
             return;
         }
-        let peer = self
-            .live_peers()
-            .first()
-            .copied()
-            .map_or_else(|| "-".to_owned(), |peer| identity::fingerprint(&peer));
-        tracing::info!("default layout published: {peer} to the right");
+        self.default_layout_peer = None;
+        if !self.link_generations.contains_key(&peer)
+            || !self.trust.is_trusted(&peer)
+            || self.trust.active().count() != 1
+            || self.layout_editing_disabled.is_some()
+            || self.layout_state.pending().is_some()
+            || self.layout_state.max_seen() != self.layout_state.applied()
+            || self.persistence.pending_unresolved()
+        {
+            return;
+        }
+        let Some(layout) = crate::topology::default_layout(&self.layout, &[peer]) else {
+            return;
+        };
+        let text = match toml::to_string_pretty(&layout) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(%error, "cannot render the default layout");
+                return;
+            }
+        };
+        tracing::info!(%peer, "publishing initial desktop link to the right");
         let expected = self.layout_state.applied();
         match self
             .layout_edit_document(text, expected, LayoutSource::AUTO)
@@ -3181,6 +3183,10 @@ impl Session {
                             "layout editing disabled: a newer stored revision is known"
                         );
                     } else if peer_pair.author == Some(peer) {
+                        self.layout_editing_disabled = Some(format!(
+                            "waiting for the author of layout revision {}",
+                            peer_pair.revision
+                        ));
                         tracing::info!(
                             peer = %peer,
                             revision = peer_pair.revision,
@@ -7847,6 +7853,95 @@ mod startup_ready_tests {
             fr::Capabilities::default(),
         )
         .with_claim_on_startup(enabled)
+    }
+
+    #[tokio::test]
+    async fn both_displays_before_the_claim_create_one_bridge_only_after_ownership() {
+        let mut fixture = test_support::build_live("first-bridge").await;
+        let s = &mut fixture.session;
+        s.router = startup_router(s.node_id, true);
+        s.on_agent_frame(ready(true)).await.unwrap();
+        let peer = NodeId::new([2; 32]);
+        s.trust
+            .trust(identity::TrustedPeer::paired(peer, "LAPTOP", None, 0));
+        s.link_generations.insert(peer, [4; 16]);
+        let display = protocol::wire::Display {
+            id: "external".into(),
+            logical_bounds: Some(protocol::wire::Rect {
+                width: 1280.,
+                height: 800.,
+                ..Default::default()
+            }),
+            scale_x: 1.,
+            scale_y: 1.,
+            primary: true,
+            ..Default::default()
+        };
+        s.peer_displays.insert(peer, (1, vec![display]));
+        s.rebuild_topology();
+        s.publish_default_layout().await;
+        assert!(!s.router.is_owner());
+        assert!(s.layout.links.is_empty());
+        s.router.handle(
+            s.now_ms() + 10_000,
+            fr::Input::TimerExpired(fr::Timer::ClaimGrant),
+        );
+        assert!(s.router.is_owner());
+        // No new display event or GUI query between the claim and publication.
+        s.publish_default_layout().await;
+        assert_eq!(s.layout.links.len(), 1);
+        assert_eq!(
+            s.layout.links[0].to.node,
+            config::peer_reference(peer.as_bytes())
+        );
+        assert!(s.layout.links[0].bidirectional);
+        let first = s.layout_state.applied();
+        s.rebuild_topology();
+        s.publish_default_layout().await;
+        assert_eq!(s.layout_state.applied(), first);
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_default_never_turns_an_offline_or_divergent_layout_into_an_edit() {
+        let mut fixture = test_support::build_live_coordinator("no-default").await;
+        let s = &mut fixture.session;
+        let peer = NodeId::new([3; 32]);
+        s.trust
+            .trust(identity::TrustedPeer::paired(peer, "LAPTOP", None, 0));
+        s.layout.displays.push(config::DisplayConfig {
+            node: config::peer_reference(peer.as_bytes()),
+            id: "screen".into(),
+            logical: [0., 0., 1280., 800.],
+            primary: true,
+        });
+        let applied = s.layout_state.applied();
+        s.rebuild_topology();
+        s.publish_default_layout().await;
+        assert_eq!(s.layout_state.applied(), applied);
+        s.link_generations.insert(peer, [4; 16]);
+        s.layout_editing_disabled = Some("newer stored revision".into());
+        s.rebuild_topology();
+        s.publish_default_layout().await;
+        assert!(s.layout_state.pending().is_none());
+        s.layout_editing_disabled = None;
+        let pending = toml::to_string(&s.layout).unwrap();
+        s.layout_state.hold_pending(applied, pending.clone());
+        s.rebuild_topology();
+        s.publish_default_layout().await;
+        assert_eq!(s.layout_state.pending(), Some(pending.as_str()));
+        s.layout_state.take_pending();
+        s.trust.trust(identity::TrustedPeer::paired(
+            NodeId::new([4; 32]),
+            "HTPC",
+            None,
+            0,
+        ));
+        s.rebuild_topology();
+        s.publish_default_layout().await;
+        assert_eq!(s.layout_state.applied(), applied);
+        assert!(s.layout.links.is_empty());
+        fixture.close().await;
     }
 
     #[tokio::test]

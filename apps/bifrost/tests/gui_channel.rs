@@ -595,7 +595,7 @@ fn a_crossing_is_temporary_until_the_same_window_confirms_a_real_round_trip() {
 }
 
 #[test]
-fn linked_cores_share_agent_displays_with_the_gui_without_a_layout() {
+fn linked_cores_share_agent_displays_and_a_first_bridge_without_a_saved_layout() {
     let _guard = common::serial();
     let harness = Harness::start_with_displays();
     harness.wait_linked();
@@ -608,7 +608,17 @@ fn linked_cores_share_agent_displays_with_the_gui_without_a_layout() {
         let startup_doc = window.wait_event(
             "the AgentReady display queries reached the GUI without a manual request",
             |event| match event {
-                gui_frame::Msg::TopologyDoc(doc) if has_both_manifests(doc) => Some(doc.clone()),
+                gui_frame::Msg::TopologyDoc(doc)
+                    if has_both_manifests(doc)
+                        && doc.revision > 0
+                        && doc.author_node_id == harness.a.id
+                        && doc
+                            .links
+                            .iter()
+                            .any(|link| link.active && link.bidirectional) =>
+                {
+                    Some(doc.clone())
+                }
                 _ => None,
             },
         );
