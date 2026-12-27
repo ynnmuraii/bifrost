@@ -625,6 +625,7 @@ async fn run_async(
         .with_require_emergency_hotkey(config.input.require_emergency_hotkey)
         .with_persisted_ownership(saved.max_seen, saved.pair);
 
+    let layout_store = LayoutStore::new(paths.config_file(), &config, node_id);
     let mut local_hello = routing::hello(
         node_id,
         config.node.display_name.as_str(),
@@ -634,7 +635,7 @@ async fn run_async(
         routing::Gossip {
             owner_serial: router.serial(),
             owner: router.owner().copied(),
-            topology_revision: config.topology.revision,
+            topology: layout_store.restored().applied(),
             displays_revision: 0,
         },
     );
@@ -771,7 +772,7 @@ async fn run_async(
         // The ownership pair belongs in the configuration file, so a restart resumes the
         // counter it learned instead of claiming serial 1 again (`ownership_store`).
         ownership_store,
-        LayoutStore::new(paths.config_file(), &config, node_id),
+        layout_store,
         clipboard,
         clipboard_events,
         clipboard::Settings::from_config(&config.clipboard),

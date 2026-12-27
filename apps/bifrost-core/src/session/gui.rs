@@ -1389,13 +1389,6 @@ impl Session {
 
     /// Publishes `Status` and `TopologyDoc` when they changed since the last publish.
     pub(crate) async fn publish_gui_state(&mut self) {
-        if self
-            .gui_layout_fence
-            .as_ref()
-            .is_some_and(|fence| self.persistence.layout_write_finished(fence.target))
-        {
-            self.gui_layout_fence = None;
-        }
         if self.gui_events.receiver_count() == 0 {
             // Nobody is listening: computing the status would cost the loop for nothing. The
             // next GUI asks for it, and its own `GetStatus` sets `gui_status` as it answers.

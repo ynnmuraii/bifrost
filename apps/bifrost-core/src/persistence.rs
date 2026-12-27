@@ -429,6 +429,15 @@ impl Persistence {
                 && state.durable_layout == Some(key)
         }
     }
+    /// The last applied pair that survived a write, never its possibly higher floor.
+    pub(crate) fn durable_layout(&self) -> Pair {
+        self.intent
+            .lock()
+            .expect("the intent slot")
+            .durable_layout
+            .map_or(Pair::NONE, |(applied, _)| applied)
+    }
+
     /// The latest intent for this GUI document has finished, with success or failure.
     pub fn layout_write_finished(&self, applied: Pair) -> bool {
         let state = self.intent.lock().expect("the intent slot");

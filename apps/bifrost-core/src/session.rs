@@ -1514,6 +1514,7 @@ impl Session {
             if self.clipboard_pause.is_some() {
                 self.service_clipboard_pause(self.now_ms()).await;
             }
+            self.finish_layout_write().await;
             // A high-rate mouse must not rebuild the whole tray/map snapshot per sample.
             // Focus changes and all control turns bypass the presentation cadence.
             if !input_only
@@ -2026,6 +2027,35 @@ impl Session {
         }
     }
 
+    /// Advance the handshake only after local persistence, with or without a
+    /// connected GUI. Never present an in-flight edit as a rejoin candidate.
+    async fn finish_layout_write(&mut self) {
+        let Some(fence) = &self.gui_layout_fence else {
+            return;
+        };
+        if !self.persistence.layout_write_finished(fence.target) {
+            return;
+        }
+        self.gui_layout_fence = None;
+        let saved = self.persistence.durable_layout();
+        if saved != self.layout_state.applied() {
+            return;
+        }
+        self.local_hello.topology_revision = saved.revision;
+        self.local_hello.topology_author.clear();
+        if let Some(author) = saved.author {
+            self.local_hello
+                .topology_author
+                .extend_from_slice(author.as_bytes());
+        }
+        self.publish_local_hello().await;
+    }
+
+    fn may_share_layout(&self) -> bool {
+        let applied = self.layout_state.applied();
+        applied.author == Some(self.node_id) && self.persistence.durable_layout() == applied
+    }
+
     /// The document of the applied revision, rebuilt from live manifests when needed.
     ///
     /// The nodes always come from the live document (`docs/05-protocol.md`: a member's
@@ -2177,7 +2207,7 @@ impl Session {
                     Err(_) => crate::layout::Pair::NONE,
                 };
                 let applied = self.layout_state.applied();
-                if !self.router.ownership().is_owner() {
+                if !self.router.ownership().is_owner() || self.layout_editing_disabled.is_some() {
                     tracing::warn!(
                         peer = %from,
                         expected_revision = base.revision,
@@ -2190,7 +2220,7 @@ impl Session {
                     self.send_layout_error(
                         from,
                         protocol::wire::ErrorCode::NoCoordinator,
-                        "this node is not the coordinator",
+                        "this node cannot accept layout edits yet",
                         edit.request_nonce,
                         0,
                     )
@@ -2282,8 +2312,8 @@ impl Session {
             LayoutMessage::TopologyRequest => {
                 // «Принимается она только от своего автора»: only the author answers, and here
                 // that is this node when it published what is applied.
-                if self.layout_state.applied().author != Some(self.node_id) {
-                    tracing::info!(peer = %from, "topology requested from a node that is not its author");
+                if !self.may_share_layout() {
+                    tracing::info!(peer = %from, "no durable layout authored here to send");
                     return;
                 }
                 let document = self.applied_document();
@@ -2448,38 +2478,15 @@ impl Session {
             revision = published.revision,
             "republishing the winning layout"
         );
-        self.publish_layout(wire).await;
-    }
-
-    /// Sends a document to every member (the coordinator's publish step).
-    ///
-    /// Anything that would not survive the receiver's revalidation is refused here instead of
-    /// being sent: an invalid document only raises the peer's floor and teaches it nothing
-    /// (`INVALID_TOPOLOGY` keeps the old revision on both sides).
-    async fn publish_layout(&mut self, document: protocol::wire::Topology) {
-        if let Err(detail) = crate::topology::validate_wire(&document) {
-            tracing::warn!(
-                revision = document.revision,
-                nodes = document.nodes.len(),
-                detail,
-                "the applied layout cannot be published as it stands"
-            );
-            return;
-        }
-        tracing::info!(
-            revision = document.revision,
-            nodes = document.nodes.len(),
-            links = document.links.len(),
-            "core -> peers: Topology"
+        let _ = after_layout_publication(
+            Arc::clone(&self.manager),
+            self.persistence.wait_layout(&self.layout_state),
+            None,
+            self.persistence.layout_is_current(&self.layout_state),
+            wire,
+            None,
+            ctl::Response::Status(format!("applied revision={}", published.revision)),
         );
-        self.applied_wire = Some(document.clone());
-        for peer in self.manager.members().await {
-            self.send_layout_to(
-                peer,
-                transport::convert::LayoutMessage::Topology(document.clone()),
-            )
-            .await;
-        }
     }
 
     /// One layout message to one peer; `false` when there is no usable link.
@@ -3205,9 +3212,7 @@ impl Session {
                         ));
                     }
                 }
-                if self.layout_state.applied().is_newer_than(peer_pair)
-                    && self.layout_state.applied().author == Some(self.node_id)
-                {
+                if self.layout_state.applied().is_newer_than(peer_pair) && self.may_share_layout() {
                     // This node published what is applied, so the peer is behind: replicate,
                     // which is how a member that was in the other partition half catches up
                     // without asking (KVM-072).
@@ -7263,21 +7268,16 @@ mod persistence_completion_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inflight_edit_succeeds_without_publishing_over_a_newer_edit() {
-        let mut owner = test_support::build_live_coordinator("layout-owner").await;
         let mut peer = test_support::build_live("layout-peer").await;
+        let mut owner = test_support::listening_coordinator("layout-owner", &peer.identity).await;
         let owner_id = owner.identity.node_id();
         let peer_id = peer.identity.node_id();
         let any = "127.0.0.1:0".parse().unwrap();
         let owner_addr = owner.manager.rebind_listener(any).await.unwrap();
-        let peer_addr = peer.manager.rebind_listener(any).await.unwrap();
         let owner_record =
             identity::TrustedPeer::paired(owner_id, "owner", Some(owner_addr.to_string()), 0);
-        let peer_record =
-            identity::TrustedPeer::paired(peer_id, "peer", Some(peer_addr.to_string()), 0);
         peer.session.trust.trust(owner_record.clone());
-        owner.session.trust.trust(peer_record.clone());
         peer.manager.add_peer(owner_record).await.unwrap();
-        owner.manager.add_peer(peer_record).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if owner.manager.handle(&peer_id).await.is_some()
@@ -7313,6 +7313,12 @@ mod persistence_completion_tests {
                 .await,
         );
         let second_pair = owner.session.layout_state.applied();
+        owner.session.finish_layout_write().await;
+        assert_eq!(
+            owner.session.local_hello.topology_revision,
+            initial.revision
+        );
+        assert!(!owner.session.may_share_layout());
         assert_eq!(owner.session.gui_topology_doc().await, initial_gui);
         assert_eq!(
             owner.session.gui_status().await.layout_revision,
@@ -7475,8 +7481,9 @@ mod persistence_completion_tests {
     async fn follower_gui_and_ack_wait_for_durable_topology_without_blocking_ping() {
         use transport::convert::LayoutMessage;
 
-        let mut owner = test_support::build_live_coordinator("gui-fence-owner").await;
         let mut follower = test_support::build_live("gui-fence-follower").await;
+        let mut owner =
+            test_support::listening_coordinator("gui-fence-owner", &follower.identity).await;
         let owner_id = owner.identity.node_id();
         let follower_id = follower.identity.node_id();
         let initial = owner.session.layout_state.applied();
@@ -7487,23 +7494,15 @@ mod persistence_completion_tests {
                 .await,
         );
         assert!(matches!(save.await.unwrap(), ctl::Response::Status(_)));
+        owner.session.finish_layout_write().await;
         let document = owner.session.applied_document();
         let revision = document.revision;
         let any = "127.0.0.1:0".parse().unwrap();
         let owner_addr = owner.manager.rebind_listener(any).await.unwrap();
-        let follower_addr = follower.manager.rebind_listener(any).await.unwrap();
         let owner_record =
             identity::TrustedPeer::paired(owner_id, "owner", Some(owner_addr.to_string()), 0);
-        let follower_record = identity::TrustedPeer::paired(
-            follower_id,
-            "follower",
-            Some(follower_addr.to_string()),
-            0,
-        );
         follower.session.trust.trust(owner_record.clone());
-        owner.session.trust.trust(follower_record.clone());
         follower.manager.add_peer(owner_record).await.unwrap();
-        owner.manager.add_peer(follower_record).await.unwrap();
         let connection_id = tokio::time::timeout(Duration::from_secs(10), async {
             let (mut owner_connection, mut follower_connection) = (None, None);
             loop {
@@ -7519,7 +7518,9 @@ mod persistence_completion_tests {
                         None => panic!("owner link events closed"),
                     },
                     event = follower.session.link_events.recv() => match event {
-                        Some(LinkEvent::Up { peer, connection_id, .. }) if peer == owner_id => {
+                        Some(LinkEvent::Up { peer, connection_id, hello, .. }) if peer == owner_id => {
+                            assert_eq!(hello.topology_revision, revision);
+                            assert_eq!(hello.topology_author, Some(owner_id));
                             follower_connection = Some(connection_id);
                         }
                         Some(LinkEvent::Down { peer, .. }) if peer == owner_id => {
@@ -7675,6 +7676,14 @@ mod persistence_completion_tests {
             revision
         );
         assert_eq!(follower.session.gui_topology_doc().await.revision, revision);
+        follower.session.finish_layout_write().await;
+        let advertised = transport::PeerInfo::from_hello(&follower.session.local_hello).unwrap();
+        assert_eq!(advertised.topology_revision, revision);
+        assert_eq!(advertised.topology_author, Some(owner_id));
+        assert!(
+            !follower.session.may_share_layout(),
+            "a replica does not become an author"
+        );
         owner.close().await;
         follower.close().await;
     }
@@ -7703,6 +7712,12 @@ mod persistence_completion_tests {
         let status = fixture.session.gui_status().await;
         assert_eq!(status.layout_revision, failed_pair.revision);
         assert_eq!(status.last_error_code, "LAYOUT_WRITE_FAILED");
+        fixture.session.finish_layout_write().await;
+        assert_eq!(
+            fixture.session.local_hello.topology_revision,
+            previous.revision
+        );
+        assert!(!fixture.session.may_share_layout());
         fixture.session.publish_gui_state().await;
         assert_eq!(
             fixture.session.gui_status().await.last_error_code,

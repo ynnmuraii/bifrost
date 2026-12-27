@@ -128,7 +128,7 @@ impl Drop for SessionFixture {
 /// with it: from then on `LinkManager::add_peer` fails, which is how a test observes the
 /// "durable trust committed, link did not start" path without a network fault.
 pub(super) async fn build(label: &str) -> SessionFixture {
-    build_inner(label, false, false).await
+    build_inner(label, false, false, None).await
 }
 
 /// Builds one real session whose link manager keeps running.
@@ -136,7 +136,7 @@ pub(super) async fn build(label: &str) -> SessionFixture {
 /// Provided for sibling tests that need a live manager (a trusted link, `add_peer`
 /// succeeding); [`build`] is the closed-channel variant that makes `add_peer` fail.
 pub(super) async fn build_live(label: &str) -> SessionFixture {
-    build_inner(label, true, false).await
+    build_inner(label, true, false, None).await
 }
 
 /// A fixture that restores a valid local ownership pair, so it is the layout coordinator.
@@ -144,7 +144,7 @@ pub(super) async fn build_live(label: &str) -> SessionFixture {
 /// The pair comes from the same configuration it writes before the session starts — the
 /// restart path — never from a claim and never from an invented capability.
 pub(super) async fn build_coordinator(label: &str) -> SessionFixture {
-    build_inner(label, false, true).await
+    build_inner(label, false, true, None).await
 }
 
 /// The coordinator with a running link manager.
@@ -153,10 +153,21 @@ pub(super) async fn build_coordinator(label: &str) -> SessionFixture {
 /// edit is applied as the coordinator, and `LinkManager::add_peer`/`handle` work because the
 /// manager task keeps running.
 pub(super) async fn build_live_coordinator(label: &str) -> SessionFixture {
-    build_inner(label, true, true).await
+    build_inner(label, true, true, None).await
 }
 
-async fn build_inner(label: &str, live_manager: bool, owner: bool) -> SessionFixture {
+/// One pinned inbound peer and no outgoing dial. A persistence test must
+/// observe the same authenticated channel before and after the write.
+pub(super) async fn listening_coordinator(label: &str, peer: &NodeIdentity) -> SessionFixture {
+    build_inner(label, true, true, Some(peer)).await
+}
+
+async fn build_inner(
+    label: &str,
+    live_manager: bool,
+    owner: bool,
+    peer: Option<&NodeIdentity>,
+) -> SessionFixture {
     let root = std::env::temp_dir().join(format!(
         "bifrost-session-fixture-{}-{}-{label}",
         std::process::id(),
@@ -182,7 +193,15 @@ async fn build_inner(label: &str, live_manager: bool, owner: bool) -> SessionFix
             .0,
     );
     let node_id = identity.node_id();
-    let trust = TrustStore::new();
+    let mut trust = TrustStore::new();
+    if let Some(peer) = peer {
+        trust.trust(identity::TrustedPeer::paired(
+            peer.node_id(),
+            "LAPTOP",
+            None,
+            0,
+        ));
+    }
 
     let mut config = config::Config::default();
     config.node.display_name = "WORKSTATION".to_owned();
@@ -222,12 +241,7 @@ async fn build_inner(label: &str, live_manager: bool, owner: bool) -> SessionFix
         false,
         capabilities,
         wire::SessionKind::X11,
-        crate::routing::Gossip {
-            owner_serial: 0,
-            owner: None,
-            topology_revision: 0,
-            displays_revision: 0,
-        },
+        crate::routing::Gossip::default(),
     );
     let pairing_gate = transport::PairingGate::closed();
     let (manager, link_events) = transport::LinkManager::new(transport::ManagerConfig {

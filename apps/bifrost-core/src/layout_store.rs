@@ -319,12 +319,14 @@ impl LayoutStore {
 /// A pair from the two `[topology]` fields; revision 0 means "no document", so a missing or
 /// unparsable author is not an error there.
 fn pair_from_config(revision: u64, author: &str, self_node: NodeId) -> Pair {
+    if revision == 0 {
+        return Pair::NONE;
+    }
     if author.trim() == "self" {
         return Pair::new(revision, self_node);
     }
     match node_id_from_hex(author) {
         Some(author) => Pair::new(revision, author),
-        None if revision == 0 => Pair::NONE,
         None => {
             tracing::warn!(
                 revision,
@@ -376,6 +378,21 @@ mod tests {
     }
 
     /// The hex round-trip the schema depends on.
+    #[test]
+    fn no_document_has_no_author_and_the_floor_is_not_an_applied_revision() {
+        let local = node(1);
+        let mut config = config::Config::default();
+        config.topology.author = "self".into();
+        config.topology.max_seen_author = identity::fingerprint(&node(2));
+        config.topology.max_seen_revision = 17;
+        let layout = LayoutStore::new(PathBuf::new(), &config, local).restored();
+        assert_eq!(layout.applied(), Pair::NONE);
+        assert_eq!(layout.max_seen(), Pair::new(17, node(2)));
+        config.topology.revision = 8;
+        let restored = LayoutStore::new(PathBuf::new(), &config, local).restored();
+        assert_eq!(restored.applied(), Pair::new(8, local));
+    }
+
     #[test]
     fn a_fingerprint_parses_back() {
         let id = node(0xab);

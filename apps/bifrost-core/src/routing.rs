@@ -212,8 +212,8 @@ pub struct Gossip {
     pub owner_serial: u64,
     /// `Hello.owner_node_id`.
     pub owner: Option<NodeId>,
-    /// `Hello.topology_revision`.
-    pub topology_revision: u64,
+    /// `Hello.topology_revision` and `Hello.topology_author` are one durable pair.
+    pub topology: crate::layout::Pair,
     /// `Hello.displays_revision`.
     pub displays_revision: u64,
 }
@@ -251,8 +251,12 @@ pub fn hello(
             .map(|id| id.as_bytes().to_vec())
             .unwrap_or_default(),
         can_own,
-        topology_revision: gossip.topology_revision,
-        topology_author: Vec::new(),
+        topology_revision: gossip.topology.revision,
+        topology_author: gossip
+            .topology
+            .author
+            .map(|id| id.as_bytes().to_vec())
+            .unwrap_or_default(),
         app_version: protocol::app_version().to_owned(),
         clipboard_epoch: transport::clipboard::process_epoch().to_vec(),
     }
@@ -1481,10 +1485,14 @@ mod tests {
             wire::SessionKind::Windows,
             Gossip {
                 owner_serial: 1,
+                topology: crate::layout::Pair::new(7, NodeId::new([2; 32])),
                 ..Gossip::default()
             },
         );
         assert_eq!(hello.node_id.len(), 32);
+        let decoded = transport::PeerInfo::from_hello(&hello).unwrap();
+        assert_eq!(decoded.topology_revision, 7);
+        assert_eq!(decoded.topology_author, Some(NodeId::new([2; 32])));
         assert!(hello
             .capabilities
             .contains(&(wire::Capability::WorkspaceInfo as i32)));

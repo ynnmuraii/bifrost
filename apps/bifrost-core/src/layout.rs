@@ -35,7 +35,7 @@ use geometry::NodeId;
 ///
 /// `revision == 0` means "no document yet", and then the author is `None` — the pair
 /// `(0, None)` is the floor every node starts from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pair {
     /// Monotone revision counter.
     pub revision: u64,
