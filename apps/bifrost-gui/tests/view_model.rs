@@ -704,6 +704,19 @@ fn clipboard_history_copy_acknowledgment_is_local_and_localized() {
     let id = vm.begin_request(Request::CopyClipboardHistory, Instant::now());
     verdict(&mut vm, id, None);
     assert!(
+        !vm.outcome.as_ref().unwrap().is_success(),
+        "older services only confirm enqueue"
+    );
+    vm.apply(event(Msg::Status(status_with("LOCAL"))));
+    let id = vm.begin_request(Request::CopyClipboardHistory, Instant::now());
+    verdict(&mut vm, id, Some("CLIPBOARD_APPLY_FAILED"));
+    assert_eq!(
+        vm.outcome.as_ref().unwrap().text,
+        ui_text::text(ui_text::Lang::En, ui_text::Key::ClipboardCopyFailed)
+    );
+    let id = vm.begin_request(Request::CopyClipboardHistory, Instant::now());
+    verdict(&mut vm, id, None);
+    assert!(
         vm.take_outgoing().is_empty(),
         "copy must not request a peer transfer"
     );

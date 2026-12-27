@@ -1616,6 +1616,9 @@ impl Session {
         if let Some(hold) = &self.clipboard_follow.hold {
             deadline = deadline.min(hold.deadline);
         }
+        if let Some(due) = self.clipboard_follow.copy_deadline() {
+            deadline = deadline.min(due);
+        }
         if let Some(due) = self.edgefx.due_at() {
             deadline = deadline.min(due.max(now_ms));
         }

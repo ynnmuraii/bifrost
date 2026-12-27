@@ -1143,6 +1143,7 @@ fn desktop_control_ipc_keeps_legacy_shutdown_separate_and_pause_off_by_default()
     use prost::Message;
     let old = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
     assert_eq!(old.edge_pause_minutes, 0);
+    assert!(!old.features.contains(&(ipc::GuiFeature::HistoryAck as i32)));
     assert!(!old
         .features
         .contains(&(ipc::GuiFeature::DesktopControls as i32)));

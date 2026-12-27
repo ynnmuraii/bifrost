@@ -1211,6 +1211,7 @@ impl ViewModel {
                     Request::PairWith | Request::PairingAnswer => Duration::from_secs(122),
                     // An addressed send waits for the core's 30-second apply verdict.
                     Request::SendClipboardHistory => Duration::from_secs(32),
+                    Request::CopyClipboardHistory => Duration::from_secs(5),
                     Request::RenameComputer
                     | Request::EdgeRule
                     | Request::Pointer(ipc::PointerOperation::Save) => {
@@ -2136,6 +2137,12 @@ impl ViewModel {
             return;
         }
         if result.ok {
+            if request == Request::CopyClipboardHistory
+                && !self.gui_has(ipc::GuiFeature::HistoryAck)
+            {
+                self.set_outcome(Outcome::info(text(lang, Key::ClipboardCopyQueued)));
+                return;
+            }
             let line = success_text(lang, request);
             // A toggle shows its own state; a sentence under it says nothing new.
             if !matches!(
@@ -4735,6 +4742,10 @@ fn code_label(lang: Lang, code: &str) -> String {
         "UNKNOWN_PEER" => text(lang, Key::ThisComputerIsNotPaired).to_owned(),
         "TRUST_WRITE" => text(lang, Key::CouldNotWriteThePeerList).to_owned(),
         "CLIPBOARD_DISABLED" => text(lang, Key::TheClipboardDidNotTurnOn).to_owned(),
+        "CLIPBOARD_APPLY_FAILED" => text(lang, Key::ClipboardCopyFailed).into(),
+        "CLIPBOARD_SUPERSEDED" => text(lang, Key::ClipboardCopySuperseded).into(),
+        "CLIPBOARD_UNCONFIRMED" => text(lang, Key::ClipboardCopyTimeout).into(),
+        "HISTORY_NOT_FOUND" => text(lang, Key::ClipboardHistoryMissing).into(),
         "EXPORT_FAILED" => text(lang, Key::CouldNotWriteTheDiagnosticsFile).to_owned(),
         "PAIRING_FAILED" => text(lang, Key::ThePairingCouldNotBeAgreed).to_owned(),
         "PAIRING_CANCELLED" => text(lang, Key::PairingCancelled).to_owned(),
@@ -4827,6 +4838,11 @@ fn success_text(lang: Lang, request: Request) -> String {
 fn failure_text(lang: Lang, request: Request, code: &str) -> String {
     let label = code_label(lang, code);
     match request {
+        Request::CopyClipboardHistory
+            if matches!(code, "AGENT_UNAVAILABLE" | "CLIPBOARD_DISABLED") =>
+        {
+            text(lang, Key::ThisSystemCannotCarryTheClipboard).into()
+        }
         Request::EdgeRule if code == "LAYOUT_CONFLICT" => text(lang, Key::EdgeStale).to_owned(),
         Request::UpdateTopology if code == "LAYOUT_CONFLICT" => {
             text(lang, Key::TheLayoutWasChangedOnAnotherComputerDragItAgain).to_owned()

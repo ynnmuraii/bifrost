@@ -32,14 +32,11 @@ impl Session {
         &mut self,
         payload: std::sync::Arc<Vec<u8>>,
         sha256: [u8; 32],
-    ) -> ipc::OpResult {
+    ) -> Result<u64, &'static str> {
         if !self.capabilities.text_clipboard
             || self.agent.state() != crate::command::AgentState::Ready
         {
-            return ipc::OpResult {
-                ok: false,
-                error_code: "CLIPBOARD_DISABLED".to_owned(),
-            };
+            return Err("CLIPBOARD_DISABLED");
         }
         let actions = match self.clipboard.as_mut() {
             Some(clipboard) => clipboard.history_to_agent(payload, sha256),
@@ -66,11 +63,9 @@ impl Session {
                     {
                         tracing::warn!(%error, "cannot queue clipboard history for the agent");
                         self.on_agent_lost().await;
-                        return ipc::OpResult {
-                            ok: false,
-                            error_code: "AGENT_UNAVAILABLE".to_owned(),
-                        };
+                        return Err("AGENT_UNAVAILABLE");
                     }
+                    return Ok(sequence);
                 }
                 crate::clipboard::Out::Cancel {
                     peer,
@@ -86,7 +81,7 @@ impl Session {
                 ),
             }
         }
-        ok()
+        Err("CLIPBOARD_APPLY_FAILED")
     }
     async fn set_clipboard_policy(&mut self, text: &str, settle_ms: u32) -> ipc::OpResult {
         let policy = match config::ClipboardRoutingPolicy::parse(text) {
@@ -318,6 +313,7 @@ impl Session {
                 ipc::GuiFeature::EdgeRules as i32,
                 ipc::GuiFeature::DesktopControls as i32,
                 ipc::GuiFeature::CheckCrossing as i32,
+                ipc::GuiFeature::HistoryAck as i32,
             ],
             role: if self.router.is_owner() {
                 "owner".to_owned()
@@ -993,26 +989,44 @@ impl Session {
                 answer(&out, request_id, Msg::OpResult(ok())).await;
             }
             Msg::GetClipboardHistoryItem(get) => {
-                let Some(text) = self.clipboard_history.text(get.id) else {
-                    answer(
-                        &out,
-                        request_id,
-                        Msg::OpResult(ipc::OpResult {
-                            ok: false,
-                            error_code: "HISTORY_NOT_FOUND".to_owned(),
-                        }),
-                    )
-                    .await;
-                    return;
-                };
                 if get.copy_to_local {
-                    let (payload, sha256) = self
-                        .clipboard_history
-                        .prepared(get.id)
-                        .expect("the retained history item was checked above");
-                    let result = self.copy_clipboard_history(payload, sha256).await;
-                    answer(&out, request_id, Msg::OpResult(result)).await;
+                    let result = match self.clipboard_history.prepared(get.id) {
+                        Some((payload, sha256)) => {
+                            self.copy_clipboard_history(payload, sha256).await
+                        }
+                        None => Err("HISTORY_NOT_FOUND"),
+                    };
+                    match result {
+                        Ok(sequence) => self.clipboard_follow.await_local_copy(
+                            sequence,
+                            self.now_ms(),
+                            request_id,
+                            out,
+                        ),
+                        Err(error) => {
+                            answer(
+                                &out,
+                                request_id,
+                                Msg::OpResult(ipc::OpResult {
+                                    ok: false,
+                                    error_code: error.into(),
+                                }),
+                            )
+                            .await
+                        }
+                    }
                 } else {
+                    let Some(text) = self.clipboard_history.text(get.id) else {
+                        return answer(
+                            &out,
+                            request_id,
+                            Msg::OpResult(ipc::OpResult {
+                                ok: false,
+                                error_code: "HISTORY_NOT_FOUND".into(),
+                            }),
+                        )
+                        .await;
+                    };
                     let text = text.to_owned();
                     // A slow full-text reader must not hold the core's input/session loop.
                     tokio::spawn(async move {

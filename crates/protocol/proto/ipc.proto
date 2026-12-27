@@ -425,6 +425,7 @@ enum GuiFeature {
   GUI_FEATURE_EDGE_RULES = 5;
   GUI_FEATURE_DESKTOP_CONTROLS = 6;
   GUI_FEATURE_CHECK_CROSSING = 7;
+  GUI_FEATURE_HISTORY_ACK = 8; // copy_to_local success follows a matching native ClipboardApplied
 }
 message ShowGuides { string link_id = 1; uint64 revision = 2; bytes author = 3; double from_fraction = 4; double to_fraction = 5; }
 message GuideResult { bool local_submitted = 1; bool peer_submitted = 2; }

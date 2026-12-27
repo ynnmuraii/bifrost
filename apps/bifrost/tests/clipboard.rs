@@ -752,6 +752,38 @@ fn history_lists_both_directions_reassembles_unicode_mebibyte_and_clears() {
 }
 
 #[test]
+fn a_local_history_write_reports_native_rejection_and_never_a_false_success() {
+    use protocol::ipc::{gui_frame::Msg, GetClipboardHistoryItem};
+    let _serial = common::serial();
+    let h = two_nodes_with_clipboard();
+    h.a.copy_to_clipboard("sample for isolated history failure");
+    let id = wait_history(&h.b, 1)[0].id;
+    h.b.wait_for_clipboard("sample for isolated history failure", SETTLE)
+        .unwrap();
+    let out = h.b.dry_clipboard_dir().join("out.txt");
+    std::fs::remove_file(&out).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    let request = || {
+        Msg::GetClipboardHistoryItem(GetClipboardHistoryItem {
+            id,
+            copy_to_local: true,
+        })
+    };
+    let replies = history_exchange(&h.b, request(), |frame| {
+        matches!(frame.msg, Some(Msg::OpResult(_)))
+    });
+    assert!(
+        matches!(&replies.last().unwrap().msg,Some(Msg::OpResult(r)) if !r.ok && r.error_code=="CLIPBOARD_APPLY_FAILED")
+    );
+    std::fs::remove_dir(&out).unwrap();
+    history_operation(&h.b, request());
+    assert_eq!(
+        h.b.clipboard_text().as_deref(),
+        Some("sample for isolated history failure")
+    );
+}
+
+#[test]
 fn copying_history_is_local_only_with_sharing_enabled_or_disabled() {
     use protocol::ipc::gui_frame::Msg;
     let _serial = common::serial();

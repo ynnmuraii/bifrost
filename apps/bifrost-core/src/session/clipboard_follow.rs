@@ -1,6 +1,16 @@
 //! Session-owned metadata routing and bounded ordering; payloads stay in the endpoint.
 use super::*;
 use crate::clipboard_routing::{Delivery, Item, Routing};
+use crate::gui::Replies;
+
+// The agent has one latest-only clipboard writer. Its native acknowledgement
+// belongs to a local sequence, not a history row or a peer's version.
+struct HistoryCopy {
+    sequence: u64,
+    deadline: u64,
+    request: u64,
+    out: Replies,
+}
 
 type Key = (NodeId, u64, [u8; 32]);
 #[derive(Default)]
@@ -11,6 +21,7 @@ pub(super) struct State {
     applying: BTreeMap<(u64, [u8; 32]), (NodeId, u64, clipboard::ContentKind)>,
     apply_sequence: u64,
     pending_apply: Option<(u64, u64)>,
+    local_copy: Option<HistoryCopy>,
     forwards: BTreeMap<Key, NodeId>,
     deliveries: BTreeMap<Key, Delivery>,
     requested: BTreeMap<(NodeId, NodeId), Item>,
@@ -18,12 +29,45 @@ pub(super) struct State {
 }
 impl State {
     fn next_apply_sequence(&mut self) -> u64 {
+        self.finish_local_copy("CLIPBOARD_SUPERSEDED");
         self.apply_sequence = self
             .apply_sequence
             .checked_add(1)
             .expect("local clipboard apply sequence exhausted");
         self.apply_sequence
     }
+    pub(super) fn await_local_copy(&mut self, sequence: u64, now: u64, request: u64, out: Replies) {
+        self.local_copy = Some(HistoryCopy {
+            sequence,
+            deadline: now.saturating_add(3000),
+            request,
+            out,
+        });
+    }
+
+    fn finish_local_copy(&mut self, code: &str) {
+        if let Some(copy) = self.local_copy.take() {
+            let result = protocol::ipc::OpResult {
+                ok: code.is_empty(),
+                error_code: code.to_owned(),
+            };
+            let _ = copy.out.try_send((
+                copy.request,
+                protocol::ipc::gui_frame::Msg::OpResult(result),
+            ));
+        }
+    }
+
+    pub(super) fn copy_deadline(&self) -> Option<u64> {
+        self.local_copy.as_ref().map(|copy| copy.deadline)
+    }
+
+    fn expire_local_copy(&mut self, now: u64) {
+        if self.copy_deadline().is_some_and(|due| now >= due) {
+            self.finish_local_copy("CLIPBOARD_UNCONFIRMED");
+        }
+    }
+
     fn begin_apply(
         &mut self,
         peer: NodeId,
@@ -404,6 +448,21 @@ impl Session {
         };
         self.agent
             .clipboard_applied(ack.origin_version, hash, ack.ok);
+        if self
+            .clipboard_follow
+            .local_copy
+            .as_ref()
+            .is_some_and(|copy| copy.sequence == ack.origin_version)
+        {
+            self.clipboard_follow.expire_local_copy(self.now_ms());
+            self.clipboard_follow.finish_local_copy(if ack.ok {
+                ""
+            } else if ack.detail == "CLIPBOARD_SUPERSEDED" {
+                "CLIPBOARD_SUPERSEDED"
+            } else {
+                "CLIPBOARD_APPLY_FAILED"
+            });
+        }
         if let Some((peer, wire_version, _)) = self
             .clipboard_follow
             .applying
@@ -503,6 +562,7 @@ impl Session {
     }
     pub(super) async fn service_clipboard_follow(&mut self, activation: bool) {
         let now = self.now_ms();
+        self.clipboard_follow.expire_local_copy(now);
         if self
             .clipboard_follow
             .hold
@@ -822,6 +882,8 @@ impl Session {
         self.clipboard_follow.hold = None;
     }
     pub(super) async fn fail_clipboard_applies(&mut self) {
+        self.clipboard_follow
+            .finish_local_copy("CLIPBOARD_UNCONFIRMED");
         for ((_, hash), (peer, version, _)) in std::mem::take(&mut self.clipboard_follow.applying) {
             self.send_apply_ack(
                 peer,
@@ -1240,6 +1302,28 @@ mod tests {
         receiver.close().await;
         first.close().await;
         second.close().await;
+    }
+
+    #[test]
+    fn replacement_and_deadline_retire_only_the_matching_gui_copy() {
+        let mut state = State::default();
+        let (out, mut replies) = Replies::channel(3);
+        let first = state.payload_sequence(97);
+        state.await_local_copy(first, 120, 4, out.clone());
+        assert!(replies.try_recv().is_err());
+        let second = state.payload_sequence(97);
+        assert!(
+            matches!(replies.try_recv(),Ok((4,protocol::ipc::gui_frame::Msg::OpResult(r))) if !r.ok && r.error_code=="CLIPBOARD_SUPERSEDED")
+        );
+        state.await_local_copy(second, 130, 7, out);
+        state.expire_local_copy(3129);
+        assert!(replies.try_recv().is_err());
+        state.expire_local_copy(3130);
+        assert!(
+            matches!(replies.try_recv(),Ok((7,protocol::ipc::gui_frame::Msg::OpResult(r))) if !r.ok && r.error_code=="CLIPBOARD_UNCONFIRMED")
+        );
+        state.finish_local_copy("");
+        assert!(replies.try_recv().is_err());
     }
 
     #[test]
