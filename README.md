@@ -17,7 +17,7 @@ Keep your computers separate. Move between their screens over your LAN without c
 ## Make room on your desk
 
 - **Desktop and laptop, one set of controls.** Arrange their displays on the map, link the edges, and move across with your mouse. Use a switching hotkey when you prefer.
-- **Copy here, paste there.** Opt into text clipboard sharing that follows the computer you use, or send a history item to a chosen trusted computer. PNG images have a separate opt-in on supported desktops; files are not transferred.
+- **Copy here, paste there.** Opt into text clipboard sharing that follows the computer you use, or send a history item to a chosen trusted computer. PNG images have a separate opt-in on supported desktops. File sharing is off by default and requires confirmation for each transfer.
 - **Keep the headset plugged in.** Opt into system audio from up to three authorized computers on one Listener. Mix them together or let input focus decide which is louder.
 
 Bifrost is a personal project and an early release, not a replacement for every hardware KVM. Windows 11 and Linux X11 are supported; Wayland depends on your desktop and its portals. There is no macOS support or microphone streaming.
@@ -322,6 +322,16 @@ Linux artwork opens relative to held directory descriptors without following sym
 - **Latency:** device buffers affect delay; Wi-Fi uses more buffering and Bluetooth can add substantial latency. Prefer a wired LAN when delay matters.
 - **No microphone streaming or virtual microphone yet:** a Listener's headset mic does not appear on a Source; dependent microphone-target routing/UX is also deferred.
 - **No macOS or AEC:** headphones are recommended to avoid acoustic feedback. See the [commented configuration example](crates/config/examples-data/config.example.toml) for defaults and downgrade precautions.
+
+</details>
+<details>
+<summary>Switch between workspace profiles</summary>
+
+In **Profiles**, name your current setup and save it. Each computer keeps up to 12 profiles locally. A profile stores screen positions and crossings, pointer and scroll settings, the preferred control computer, volume for playing sources, and the window’s appearance. It never saves credentials, access permissions or clipboard contents.
+
+When a familiar set of displays returns, Bifrost offers a preview if exactly one profile matches. Pick a profile manually if several use those screens. Compare the layouts before choosing **Apply**. The map is shared; sensitivity, edge behavior, playback levels and appearance are local. Applying a profile never changes ownership or starts audio. Inactive and muted sources stay untouched.
+
+**Undo changes** previews the previous settings in this window. If the screen set or layout changed in the meantime, preview again instead of overwriting newer edits. A partial save is reported, not retried automatically.
 
 </details>
 <details>

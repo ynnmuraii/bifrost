@@ -1064,6 +1064,211 @@ fn linked_doc(revision: u64) -> protocol::ipc::TopologyDoc {
 }
 
 #[test]
+fn profiles_match_the_real_screen_set_once_and_never_automatically_rewire_a_workspace() {
+    use bifrost_gui::view_model::profiles::Edit;
+    let dir = support::ProfileDir::new();
+    let mut vm = dir.open();
+    let mut original = linked_doc(7);
+    original.links[0].policy = Some(
+        config::edge::Policy {
+            mode: config::edge::Mode::Blocked,
+            ..Default::default()
+        }
+        .into(),
+    );
+    vm.apply(event(Msg::TopologyDoc(original.clone())));
+    vm.look.reduce_motion = true;
+    vm.look.check_updates = false;
+    vm.local(&Action::Profile(Edit::Save("Дом".into())));
+    assert!(
+        vm.outcome.as_ref().unwrap().is_success(),
+        "{:?}",
+        vm.outcome
+    );
+    let disk = std::fs::read_to_string(dir.0.join("profiles.toml")).unwrap();
+    for private in [
+        "clipboard",
+        "files_enabled",
+        "check_updates",
+        "address",
+        "allow_",
+        "hotkeys",
+        "forgotten_nodes",
+        "microphone",
+        "display_name",
+        "revision",
+        "skipped_update",
+    ] {
+        assert!(!disk.contains(private), "saved {private}");
+    }
+    let mut reopened = dir.open();
+    assert_eq!(reopened.profiles.names().collect::<Vec<_>>(), ["Дом"]);
+    let mut other = original.clone();
+    other.members[1].displays[0].id = "HDMI-1".into();
+    reopened.apply(event(Msg::TopologyDoc(other.clone())));
+    assert!(reopened.profiles.suggestion().is_none());
+    reopened.local(&Action::Profile(Edit::Preview(0)));
+    assert!(!reopened.outcome.as_ref().unwrap().is_success());
+    original.members.reverse();
+    original.members[0].display_name = "Renamed".into();
+    reopened.apply(event(Msg::TopologyDoc(original.clone())));
+    assert_eq!(reopened.profiles.suggestion(), Some((0, "Дом")));
+    reopened.local(&Action::Profile(Edit::Dismiss));
+    reopened.apply(event(Msg::TopologyDoc(original.clone())));
+    assert!(reopened.profiles.suggestion().is_none());
+    reopened.local(&Action::Profile(Edit::Preview(0)));
+    assert!(reopened.take_outgoing().is_empty());
+    reopened.local(&Action::Profile(Edit::Apply));
+    assert!(reopened.look.reduce_motion && reopened.look.check_updates);
+    assert!(reopened.take_outgoing().is_empty());
+    assert!(reopened.profiles.can_undo());
+    reopened.local(&Action::Profile(Edit::Undo));
+    reopened.local(&Action::Profile(Edit::Apply));
+    assert!(!reopened.look.reduce_motion && reopened.look.check_updates);
+    reopened.local(&Action::Profile(Edit::Save("Работа".into())));
+    reopened.local(&Action::CloseModal);
+    reopened.apply(event(Msg::TopologyDoc(other)));
+    reopened.apply(event(Msg::TopologyDoc(original)));
+    assert!(
+        reopened.profiles.suggestion().is_none(),
+        "two matches require a choice"
+    );
+    assert!(reopened.take_outgoing().is_empty());
+}
+
+#[test]
+fn profiles_refuse_a_new_author_missing_peer_or_revision_conflict_without_retry() {
+    use bifrost_gui::view_model::profiles::Edit;
+    let dir = support::ProfileDir::new();
+    let mut vm = dir.open();
+    vm.look.clouds = !vm.look.clouds;
+    vm.local(&Action::Profile(Edit::Save("Office".into())));
+    let mut vm = dir.open();
+    let mut doc = linked_doc(7);
+    doc.links[0].policy = Some(config::edge::Policy::default().into());
+    vm.apply(event(Msg::TopologyDoc(doc.clone())));
+    vm.local(&Action::Profile(Edit::Preview(0)));
+    doc.author_node_id = PEER_NODE.into();
+    let mut status = status_with("LOCAL");
+    status.layout_author = PEER_NODE.into();
+    vm.apply(event(Msg::Status(status.clone())));
+    vm.apply(event(Msg::TopologyDoc(doc.clone())));
+    let look = vm.look.clone();
+    vm.local(&Action::Profile(Edit::Apply));
+    assert!(vm.take_outgoing().is_empty());
+    assert_eq!(vm.look, look);
+    vm.local(&Action::Profile(Edit::Preview(0)));
+    vm.local(&Action::Profile(Edit::Apply));
+    let mut wire = vm.take_outgoing();
+    assert_eq!(wire.len(), 1);
+    let (id, Msg::UpdateTopology(set)) = wire.pop().unwrap() else {
+        panic!("expected a CAS edit")
+    };
+    assert_eq!(
+        set.expected_author,
+        config::node_id_from_hex(PEER_NODE).unwrap()
+    );
+    assert_eq!(set.expected_revision, 7);
+    vm.apply(answer(
+        id,
+        Msg::OpResult(protocol::ipc::OpResult {
+            ok: false,
+            error_code: "LAYOUT_CONFLICT".into(),
+        }),
+    ));
+    assert!(vm.take_outgoing().is_empty());
+    assert_eq!(vm.look, look);
+    assert!(!vm.profiles.busy());
+    vm.local(&Action::Profile(Edit::Preview(0)));
+    status.members.retain(|p| p.node_id != PEER_NODE);
+    vm.apply(event(Msg::Status(status)));
+    vm.local(&Action::Profile(Edit::Apply));
+    assert!(vm.take_outgoing().is_empty());
+    assert_eq!(vm.look, look);
+    doc.links.clear();
+    doc.members.retain(|n| n.node_id != PEER_NODE);
+    doc.forgotten_node_ids.push(PEER_NODE.into());
+    vm.apply(event(Msg::TopologyDoc(doc)));
+    vm.local(&Action::Profile(Edit::Preview(0)));
+    vm.local(&Action::Profile(Edit::Apply));
+    assert!(vm.take_outgoing().is_empty());
+    assert_eq!(vm.editor.nodes.len(), 1);
+}
+
+#[test]
+fn profiles_do_not_overwrite_another_window_or_unfamiliar_data_or_drop_a_name_without_confirmation()
+{
+    use bifrost_gui::view_model::profiles::Edit;
+    let dir = support::ProfileDir::new();
+    let mut first = dir.open();
+    let mut other = dir.open();
+    first.local(&Action::Profile(Edit::Save("Home".into())));
+    other.local(&Action::Profile(Edit::Save("Work".into())));
+    assert!(!other.outcome.unwrap().is_success());
+    first.local(&Action::Profile(Edit::Delete(0)));
+    assert_eq!(dir.open().profiles.names().collect::<Vec<_>>(), ["Home"]);
+    first.local(&Action::Profile(Edit::AskDelete(0)));
+    first.local(&Action::Profile(Edit::Back));
+    first.local(&Action::Profile(Edit::Delete(0)));
+    assert_eq!(dir.open().profiles.names().len(), 1);
+    first.local(&Action::Profile(Edit::AskDelete(0)));
+    first.local(&Action::Profile(Edit::Delete(0)));
+    assert_eq!(dir.open().profiles.names().len(), 0);
+    let path = dir.0.join("profiles.toml");
+    for raw in [
+        "version=2\nentries=[]",
+        "version=1\nentries=[]\nclipboard_enabled=true",
+        "invalid",
+    ] {
+        std::fs::write(&path, raw).unwrap();
+        let mut vm = dir.open();
+        vm.local(&Action::Profile(Edit::Save("Work".into())));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    }
+}
+
+#[test]
+fn profiles_require_confirmed_writes_and_cancel_pending_work_on_disconnect_or_deadline() {
+    use bifrost_gui::view_model::profiles::Edit;
+    let dir = support::ProfileDir::new();
+    let mut vm = dir.open();
+    let mut s = status_with("LOCAL");
+    s.members[1]
+        .pointer_profile
+        .as_mut()
+        .unwrap()
+        .motion_percent = 135;
+    vm.apply(event(Msg::Status(s)));
+    vm.look.reduce_motion = true;
+    vm.local(&Action::Profile(Edit::Save("Office".into())));
+    for disconnect in [true, false] {
+        let mut vm = dir.open();
+        vm.local(&Action::Profile(Edit::Preview(0)));
+        vm.local(&Action::Profile(Edit::Apply));
+        let (id, Msg::SetPointer(p)) = vm.take_outgoing().pop().unwrap() else {
+            panic!("missing tuning request")
+        };
+        assert_eq!(p.profile.unwrap().motion_percent, 135);
+        assert!(!vm.look.reduce_motion);
+        if disconnect {
+            vm.on_disconnected("fixture".into());
+        } else {
+            vm.tick(Instant::now() + Duration::from_secs(30));
+        }
+        vm.apply(answer(
+            id,
+            Msg::OpResult(protocol::ipc::OpResult {
+                ok: true,
+                ..Default::default()
+            }),
+        ));
+        assert!(!vm.profiles.busy());
+        assert!(vm.take_outgoing().is_empty());
+        assert!(!vm.look.reduce_motion);
+    }
+}
+
+#[test]
 fn marks_require_current_receipts_and_an_older_core_never_gets_a_new_command() {
     use bifrost_gui::view_model::alignment::Edit;
     use protocol::ipc::{GuiFeature, GuideResult};

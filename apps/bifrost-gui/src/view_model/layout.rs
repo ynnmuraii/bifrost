@@ -9,6 +9,15 @@ use super::{
 use crate::map::{self, DocLink, Pt, Rect};
 use ui_text::{fill, fill_named, text, Key};
 
+/// The core elides Free without protections. An unknown explicit policy is
+/// not equivalent to absence: don't overwrite it from this version of the UI.
+pub(crate) fn saved_policy(link: &protocol::ipc::LinkView) -> Option<config::edge::Policy> {
+    match &link.policy {
+        None => Some(config::edge::Policy::default()),
+        Some(policy) => config::edge::Policy::try_from(policy).ok(),
+    }
+}
+
 pub(super) fn map_from_view(doc: Option<&protocol::wire::MapDocument>) -> config::MapConfig {
     let Some(doc) = doc else {
         return config::MapConfig::default();

@@ -85,6 +85,60 @@ fn snapshot(revision: u64) -> ipc::AudioStatus {
     .unwrap()
 }
 
+#[test]
+fn profile_volume_only_touches_a_live_unmuted_listener_and_never_restores_media_or_grants() {
+    use bifrost_gui::view_model::{profiles::Edit, Action};
+    use support::{answer, ProfileDir, PEER_NODE};
+    let dir = ProfileDir::new();
+    let mut vm = dir.open();
+    let mut s = snapshot(10);
+    s.sessions[0].peer = config::node_id_from_hex(PEER_NODE).unwrap().to_vec();
+    s.sessions[0].muted = false;
+    vm.apply(event(Msg::AudioStatus(s.clone())));
+    vm.local(&Action::Profile(Edit::Save("Desk".into())));
+    let raw = std::fs::read_to_string(dir.0.join("profiles.toml")).unwrap();
+    assert!(
+        !raw.contains("Private title") && !raw.contains("allow_") && !raw.contains("session_id")
+    );
+    for muted in [false, true] {
+        let mut vm = dir.open();
+        s.revision += 1;
+        s.sessions[0].gain_percent = 52;
+        s.sessions[0].muted = muted;
+        vm.apply(event(Msg::AudioStatus(s.clone())));
+        vm.local(&Action::Profile(Edit::Preview(0)));
+        vm.local(&Action::Profile(Edit::Apply));
+        let mut messages = vm.take_outgoing();
+        if muted {
+            assert!(messages.is_empty());
+            continue;
+        }
+        assert_eq!(messages.len(), 1);
+        let (id, Msg::SetAudioPeerGain(g)) = messages.pop().unwrap() else {
+            panic!("only a gain change is permitted")
+        };
+        assert_eq!(g.peer_node_id, s.sessions[0].peer);
+        assert_eq!(g.expected_revision, s.revision);
+        assert_eq!(g.gain_percent, 65);
+        assert!(!g.muted);
+        vm.apply(answer(
+            id,
+            Msg::OpResult(ipc::OpResult {
+                ok: true,
+                ..Default::default()
+            }),
+        ));
+        let (read, Msg::GetAudioStatus(_)) = vm.take_outgoing().pop().unwrap() else {
+            panic!("must confirm playback")
+        };
+        s.sessions[0].gain_percent = 65;
+        s.revision += 1;
+        vm.apply(answer(read, Msg::AudioStatus(s.clone())));
+        assert!(vm.profiles.can_undo());
+        assert!(vm.take_outgoing().is_empty());
+    }
+}
+
 fn draw_audio_player(
     ctx: &bifrost_gui::egui::Context,
     vm: &bifrost_gui::view_model::ViewModel,

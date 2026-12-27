@@ -827,6 +827,176 @@ fn renaming_a_live_computer_updates_both_maps_without_repairing_or_moving_screen
     );
 }
 
+#[test]
+fn workspace_profile_round_trip_changes_the_shared_map_and_local_tuning_but_never_permissions() {
+    use bifrost_gui::view_model::{node_id_bytes, profiles::Edit, Request, Side};
+    use protocol::ipc;
+    let _serial = serial();
+    let lab = Lab::restored_owner_layout("profile");
+    let mut a = bridge_for(lab.a_root());
+    let mut b = bridge_for(lab.b_root());
+    let ready = |v: &ViewModel| {
+        v.status
+            .as_ref()
+            .filter(|s| {
+                s.connected
+                    && s.layout_editable
+                    && s.owner_node_id == lab.a_id
+                    && s.layout_pending_edits == 0
+                    && s.layout_revision > 0
+                    && s.layout_revision == v.editor.revision
+                    && s.layout_author.replace(':', "") == v.editor.author
+                    && v.editor.nodes.len() == 2
+                    && v.editor.save == Default::default()
+            })
+            .map(|_| ())
+    };
+    wait_for(&mut a, "owner screens", ready);
+    wait_for(&mut b, "follower screens", ready);
+    a.dispatch(
+        Action::PlacePeer {
+            node_id: lab.b_id.clone(),
+            side: Side::Right,
+        },
+        Instant::now(),
+    );
+    wait_for(&mut a, "new pair of edges", |v| {
+        ready(v).filter(|_| v.editor.links.len() == 1)
+    });
+    let link = a.view().editor.links[0].id.clone();
+    let live_mode = |v: &ViewModel| {
+        v.editor.links[0]
+            .policy
+            .as_ref()
+            .map(config::edge::Policy::try_from)
+            .transpose()
+            .unwrap()
+            .unwrap_or_default()
+            .mode
+    };
+    let tune = |a: &mut Bridge, mode, percent| {
+        let v = a.view();
+        let policy: ipc::EdgePolicy = config::edge::Policy {
+            mode,
+            ..Default::default()
+        }
+        .into();
+        a.dispatch(
+            Action::SetEdgeRule(ipc::SetEdgeRule {
+                revision: v.editor.revision,
+                author: node_id_bytes(&v.editor.author),
+                link_id: link.clone(),
+                policy: Some(policy.clone()),
+            }),
+            Instant::now(),
+        );
+        wait_for(a, "edge saved locally", |v| {
+            ready(v).filter(|_| {
+                live_mode(v) == mode && !v.inflight.iter().any(|r| r.request == Request::EdgeRule)
+            })
+        });
+        let profile = config::PointerProfile {
+            motion_percent: percent,
+            ..Default::default()
+        };
+        a.dispatch(
+            Action::SetPointer {
+                peer: lab.b_id.clone(),
+                profile,
+                operation: ipc::PointerOperation::Save,
+            },
+            Instant::now(),
+        );
+        wait_for(a, "pointer saved locally", |v| {
+            ready(v).filter(|_| {
+                v.status
+                    .as_ref()
+                    .unwrap()
+                    .members
+                    .iter()
+                    .any(|m| m.node_id == lab.b_id && m.pointer_profile == Some(profile.into()))
+                    && !v
+                        .inflight
+                        .iter()
+                        .any(|r| matches!(r.request, Request::Pointer(_)))
+            })
+        });
+    };
+    tune(&mut a, config::edge::Mode::Blocked, 135);
+    a.dispatch(Action::Profile(Edit::Save("Focus".into())), Instant::now());
+    assert_eq!(a.view().profiles.names().len(), 1, "{:?}", a.view().outcome);
+    let at = a.view().editor.applied_map.clone();
+    let base = a.view().editor.revision;
+    tune(&mut a, config::edge::Mode::Free, 100);
+    let i = a
+        .view()
+        .editor
+        .nodes
+        .iter()
+        .position(|n| n.node_id == lab.b_id)
+        .unwrap();
+    let pos = a.view().editor.placement[i];
+    a.dispatch(
+        Action::MoveNode {
+            node_id: lab.b_id.clone(),
+            x: pos.x,
+            y: pos.y + 24.,
+        },
+        Instant::now(),
+    );
+    a.dispatch(Action::DropNode(lab.b_id.clone()), Instant::now());
+    wait_for(&mut a, "adjusted map", |v| {
+        ready(v).filter(|_| v.editor.revision > base)
+    });
+    let other = a.view().editor.applied_map.clone();
+    assert_ne!(at, other);
+    let config_file = lab.a_root().join("config/config.toml");
+    let before = config::Config::load(&config_file).unwrap();
+    for (edit, expected, percent, mode) in [
+        (Edit::Preview(0), at, 135, config::edge::Mode::Blocked),
+        (Edit::Undo, other, 100, config::edge::Mode::Free),
+    ] {
+        let base = a.view().editor.revision;
+        a.dispatch(Action::Profile(edit), Instant::now());
+        assert!(!a.view().profiles.busy());
+        assert_eq!(base, a.view().editor.revision);
+        a.dispatch(Action::Profile(Edit::Apply), Instant::now());
+        wait_for(&mut a, "profile acknowledged", |v| {
+            (!v.profiles.busy()).then_some(())
+        });
+        assert!(
+            a.view().outcome.as_ref().is_some_and(|o| o.is_success()),
+            "{:?}",
+            a.view().outcome
+        );
+        assert!(a.view().editor.revision > base);
+        assert_eq!(expected, a.view().editor.applied_map);
+        assert_eq!(live_mode(a.view()), mode);
+        let revision = a.view().editor.revision;
+        wait_for(&mut b, "shared positions on follower", |v| {
+            ready(v).filter(|_| v.editor.revision == revision && v.editor.applied_map == expected)
+        });
+        let saved = config::Config::load(&config_file).unwrap();
+        assert_eq!(
+            saved
+                .input
+                .pointer_profiles
+                .get(&lab.b_id)
+                .copied()
+                .unwrap_or_default()
+                .motion_percent,
+            percent
+        );
+        assert_eq!(saved.files, before.files);
+        assert_eq!(saved.clipboard, before.clipboard);
+        assert_eq!(saved.audio, before.audio);
+        assert_eq!(b.view().status.as_ref().unwrap().owner_node_id, lab.a_id);
+        let peer = config::Config::load(lab.b_root().join("config/config.toml")).unwrap();
+        assert!(peer.input.edge_rules.is_empty());
+        assert!(peer.input.pointer_profiles.is_empty());
+    }
+}
+
 /// The owner's restored revision is the CAS base for the first edit from the layout screen.
 #[test]
 fn the_first_owner_layout_apply_reaches_both_windows() {

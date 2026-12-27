@@ -339,6 +339,11 @@ fn main() -> std::process::ExitCode {
             }
         } else {
             states.push((format!("{prefix}-main-{tag}"), mockup(theme, None, lang)));
+            if filter.as_ref().is_none_or(|f| f.contains("profile")) {
+                let (offer, preview) = profile_views(theme, lang);
+                states.push((format!("{prefix}-profile-offer-{tag}"), offer));
+                states.push((format!("{prefix}-profile-preview-{tag}"), preview));
+            }
             for vertical in [false, true] {
                 let mut align = mockup(theme, None, lang);
                 let mut status = align.status.take().unwrap();
@@ -1444,12 +1449,91 @@ fn real_snapshot(args: CliArgs) -> Result<ViewModel, String> {
     }
 }
 
+fn profile_views(theme: Theme, lang: ui_text::Lang) -> (ViewModel, ViewModel) {
+    use view_model::profiles::Edit;
+    let scratch =
+        std::env::temp_dir().join(format!("bifrost-shots-{}-profiles", std::process::id()));
+    std::fs::create_dir(&scratch).expect("isolated profile fixture");
+    let config = LocalConfig {
+        paths: Some(config::Paths::new(&scratch, &scratch, &scratch, None)),
+        ..Default::default()
+    };
+    let mut vm = mockup(theme, None, lang);
+    vm.profiles = ViewModel::new(vm.endpoint.clone(), config.clone()).profiles;
+    let mut status = vm.status.clone().unwrap();
+    status.members.retain(|p| p.node_id != *HTPC);
+    status.focus = "LOCAL".into();
+    status.active_peer.clear();
+    status.active_peer_node_id.clear();
+    status
+        .members
+        .iter_mut()
+        .find(|m| m.node_id == *LAPTOP)
+        .unwrap()
+        .pointer_profile
+        .as_mut()
+        .unwrap()
+        .motion_percent = 125;
+    vm.apply(event(Msg::Status(status.clone())));
+    let mut doc = ipc::TopologyDoc {
+        revision: 14,
+        author_node_id: WORKSTATION.clone(),
+        members: vec![
+            ipc::MemberTopology {
+                node_id: WORKSTATION.clone(),
+                display_name: "WORKSTATION".into(),
+                online: true,
+                displays: vec![display("DISPLAY1", 0., 0., 2560., 1440., true, true)],
+                ..Default::default()
+            },
+            ipc::MemberTopology {
+                node_id: LAPTOP.clone(),
+                display_name: "LAPTOP".into(),
+                online: true,
+                displays: vec![display("eDP-1", 0., 0., 1920., 1080., true, true)],
+                ..Default::default()
+            },
+        ],
+        links: vec![ipc::LinkView {
+            id: "profile-link".into(),
+            from: auto(&WORKSTATION, "LEFT"),
+            to: auto(&LAPTOP, "RIGHT"),
+            bidirectional: true,
+            active: true,
+            policy: Some(
+                config::edge::Policy {
+                    mode: config::edge::Mode::Smart,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    vm.apply(event(Msg::TopologyDoc(doc.clone())));
+    vm.local(&Action::Profile(Edit::Save(
+        ui_text::text(lang, ui_text::Key::ProfileSample).into(),
+    )));
+    let mut v = ViewModel::new(vm.endpoint, config);
+    v.look = vm.look;
+    v.apply(event(Msg::Status(status)));
+    doc.links[0].from = auto(&WORKSTATION, "RIGHT");
+    doc.links[0].to = auto(&LAPTOP, "LEFT");
+    v.apply(event(Msg::TopologyDoc(doc)));
+    let offer = v.clone();
+    v.local(&Action::Profile(Edit::Preview(0)));
+    std::fs::remove_dir_all(scratch).unwrap();
+    (offer, v)
+}
+
 fn modal_name(modal: Modal) -> &'static str {
     match modal {
         Modal::Pairs => "pairs",
         Modal::Keys => "keys",
         Modal::Clip => "clip",
         Modal::Files => "files",
+        Modal::Profiles => "profiles",
         Modal::Diag => "diag",
         Modal::Settings => "settings",
         Modal::Appearance => "appearance",

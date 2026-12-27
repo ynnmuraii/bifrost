@@ -12,7 +12,7 @@ use crate::{
     view_model::{layout::MapLink, Action, Modal, Request, ViewModel},
 };
 
-fn describe(mode: Mode) -> (Key, Key) {
+pub(in crate::ui) fn describe(mode: Mode) -> (Key, Key) {
     match mode {
         Mode::Free => (Key::EdgeFree, Key::EdgeFreeHint),
         Mode::Smart => (Key::EdgeSmart, Key::EdgeSmartHint),
@@ -46,10 +46,9 @@ pub(super) fn show(
     let Some(applied) = vm.editor.links.iter().find(|l| l.id == link.id) else {
         return;
     };
-    let Ok(value) = applied.policy.as_ref().map(Policy::try_from).transpose() else {
+    let Some(saved) = crate::view_model::layout::saved_policy(applied) else {
         return;
     };
-    let saved = value.unwrap_or_default();
     let lang = vm.look.language;
     let id = ui.id().with((
         "edge-policy",

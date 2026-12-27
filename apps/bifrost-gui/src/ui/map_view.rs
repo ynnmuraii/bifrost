@@ -1,6 +1,6 @@
 //! The monitor map, draggable computers, links and quiet placement feedback.
 
-mod edge_policy;
+pub(super) mod edge_policy;
 mod inspector;
 mod pointer;
 
@@ -642,6 +642,9 @@ fn header(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, rect: Rect, actions:
         );
     });
     if rect.height() > 380.0 && rect.width() > 550.0 && vm.editor.nodes.len() > 1 {
+        if super::profiles::suggestion(ui, pal, vm, rect, actions) {
+            return;
+        }
         let hint = ui.painter().layout(
             text(lang, Key::ArrangeMonitors).into(),
             font(13.0, fam::sans()),

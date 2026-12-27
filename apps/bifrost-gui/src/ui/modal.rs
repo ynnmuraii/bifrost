@@ -144,7 +144,7 @@ fn draw_contents(
     let clipboard_feedback = vm
         .outcome
         .as_ref()
-        .filter(|_| matches!(modal, Modal::Clip | Modal::Files))
+        .filter(|_| matches!(modal, Modal::Clip | Modal::Files | Modal::Profiles))
         .map(|outcome| {
             (
                 painter.layout(
@@ -251,6 +251,7 @@ fn draw_contents(
                 Modal::Keys => keys_body(ui, pal, vm, actions),
                 Modal::Clip => clip_body(ui, pal, vm, st, &mut relabel, actions),
                 Modal::Files => super::files::body(ui, pal, vm, actions),
+                Modal::Profiles => super::profiles::body(ui, pal, vm, actions),
                 Modal::Diag => super::diagnostics::body(ui, pal, vm, actions),
                 Modal::Settings => settings_body(ui, pal, vm, actions),
                 Modal::Appearance => super::appearance::body(ui, pal, vm, actions),

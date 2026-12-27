@@ -31,6 +31,7 @@ mod files;
 mod map_view;
 mod modal;
 mod phantom;
+mod profiles;
 mod rename;
 mod setup;
 mod theme;
@@ -523,6 +524,7 @@ fn section_icon(section: Modal) -> Icon {
         Modal::Keys => Icon::Keys,
         Modal::Clip => Icon::Clip,
         Modal::Files => Icon::Files,
+        Modal::Profiles => Icon::Profiles,
         Modal::Diag => Icon::Diag,
         Modal::Settings => Icon::Settings,
         Modal::Audio => Icon::Headphones,

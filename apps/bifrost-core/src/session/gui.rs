@@ -402,7 +402,11 @@ impl Session {
                 .map(|author| identity::fingerprint_grouped(&author))
                 .unwrap_or_default(),
             layout_pending_edits: u32::from(self.layout_state.pending().is_some()),
-            layout_editable: self.layout_editing_disabled.is_none(),
+            // A live link can precede the initial owner claim. Advertising
+            // edits during that gap sends a user's first drop to the offline
+            // pending slot instead of applying it.
+            layout_editable: self.layout_editing_disabled.is_none()
+                && (self.router.is_owner() || owner.is_some_and(|id| online.contains(&id))),
             active_layout: self.active_layout.clone(),
             agent_degraded_reason: self.agent_degraded_reason.clone(),
             agent_restart_circuit_open: self.agent_restart_circuit.is_open(),
@@ -3166,6 +3170,18 @@ mod pairing_publication_tests {
             crate::command::node_id_hex(&fixture.identity.node_id())
         );
         fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn editing_requires_a_reachable_coordinator_even_before_the_first_claim() {
+        let mut unowned = test_support::build("gui-no-owner").await;
+        assert!(!unowned.session.gui_status().await.layout_editable);
+        unowned.close().await;
+        let mut local = test_support::build_coordinator("gui-local-owner").await;
+        assert!(local.session.gui_status().await.layout_editable);
+        local.session.layout_editing_disabled = Some("newer layout pending".into());
+        assert!(!local.session.gui_status().await.layout_editable);
+        local.close().await;
     }
 
     /// Unowned by default: without a coordinator the exclusion survives and the rejoin is

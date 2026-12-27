@@ -850,9 +850,11 @@ fn the_wizard_opens_a_window_and_pushes_the_address_to_type() {
         "the window answers on the link listener's own port: pairing shares 47901"
     );
     assert_eq!(attempt.len(), 16, "an attempt_id is 16 bytes");
-    assert!(
-        opener.status().layout_editable || true,
-        "the window's link keeps working while it is open"
+    let status = opener.status();
+    assert_eq!(status.local_node_id, two.a_id);
+    assert_eq!(
+        status.layout_editable, status.is_owner,
+        "an unpaired computer cannot forward edits to any other coordinator"
     );
 }
 

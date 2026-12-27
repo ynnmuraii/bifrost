@@ -42,6 +42,7 @@ pub mod diagnostics;
 pub mod files;
 pub mod hotkeys;
 pub mod layout;
+pub mod profiles;
 pub mod setup;
 
 /// How long a request may stay unanswered before the window says «Служба не отвечает».
@@ -100,15 +101,17 @@ pub enum Modal {
     /// Audio configuration and privacy, independent of input ownership.
     Audio,
     Files,
+    Profiles,
 }
 
 impl Modal {
     /// Service sections in rail order; Appearance uses its dedicated open flag.
-    pub const ALL: [Modal; 7] = [
+    pub const ALL: [Modal; 8] = [
         Modal::Pairs,
         Modal::Keys,
         Modal::Clip,
         Modal::Files,
+        Modal::Profiles,
         Modal::Diag,
         Modal::Settings,
         Modal::Audio,
@@ -121,6 +124,7 @@ impl Modal {
             Modal::Keys => text(lang, Key::Keys),
             Modal::Clip => text(lang, Key::Clipboard),
             Modal::Files => text(lang, Key::Files),
+            Modal::Profiles => text(lang, Key::WorkspaceProfiles),
             Modal::Diag => text(lang, Key::Diagnostics),
             Modal::Settings => text(lang, Key::Settings),
             Modal::Appearance => text(lang, Key::Appearance2),
@@ -135,6 +139,7 @@ impl Modal {
             Modal::Keys => text(lang, Key::TheInputServiceSHotkeys),
             Modal::Clip => text(lang, Key::CopyHerePasteThere),
             Modal::Files => text(lang, Key::FileSubtitle),
+            Modal::Profiles => text(lang, Key::ProfileSubtitle),
             Modal::Diag => text(lang, Key::AReportForTroubleshooting),
             Modal::Settings => text(lang, Key::AddressAndService),
             Modal::Appearance => text(lang, Key::ThemeAndBackground),
@@ -257,6 +262,7 @@ pub enum Request {
     RenameComputer,
     Pointer(ipc::PointerOperation),
     EdgeRule,
+    Profile,
     ActivityOwnership,
     Keyboard,
     Files,
@@ -338,6 +344,7 @@ impl Request {
             Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
+            Request::Profile => text(lang, Key::WorkspaceProfiles),
             Request::ActivityOwnership => text(lang, Key::ActivitySource),
             Request::Keyboard => text(lang, Key::InputLanguage),
             Request::Files => text(lang, Key::Files),
@@ -994,6 +1001,7 @@ pub struct ViewModel {
     pub hotkeys_error: Option<String>,
     /// The editor's model.
     pub editor: LayoutEditor,
+    pub profiles: profiles::Shelf,
     pub alignment: Option<Box<alignment::Alignment>>,
     /// The pairing screen's state.
     pub pairing: Pairing,
@@ -1087,6 +1095,7 @@ impl ViewModel {
                 why: text(lang, Key::TheServiceHasNotAnsweredYet).to_owned(),
             },
             core: None,
+            profiles: profiles::Shelf::load(&config),
             config,
             modal: None,
             look: crate::gui_settings::Look::default(),
@@ -1175,6 +1184,7 @@ impl ViewModel {
             status.edge_pause_minutes = 0;
         }
         self.inflight.clear();
+        self.profiles.disconnected();
         self.audio.reset();
         self.audio_player.replace_cards(Vec::new(), false);
         // History belongs to the lost core session, not to the last known status.
@@ -1248,6 +1258,7 @@ impl ViewModel {
                     Request::SendClipboardHistory => Duration::from_secs(32),
                     Request::CopyClipboardHistory => Duration::from_secs(5),
                     Request::RenameComputer
+                    | Request::Profile
                     | Request::EdgeRule
                     | Request::Pointer(ipc::PointerOperation::Save) => {
                         config::lock::ACQUIRE_TIMEOUT + REQUEST_TIMEOUT
@@ -1318,6 +1329,10 @@ impl ViewModel {
             .find(|entry| entry.id == id)
             .and_then(|entry| entry.pairing_attempt);
         let request = self.take_inflight(id);
+        if request == Some(Request::Profile) {
+            self.profile_reply(id, Msg::OpResult(ipc::OpResult::default()));
+            return;
+        }
         if request == Some(Request::ShowGuides) {
             self.guides_result(id, ipc::GuideResult::default());
             return;
@@ -1464,6 +1479,7 @@ impl ViewModel {
     /// Ages the deadlines; called once per frame.
     pub fn tick(&mut self, now: Instant) {
         self.tick_audio(now);
+        self.check_profile_deadline(now);
         if let Some(setup::Page::Check { id, until, .. }) =
             self.pairing.guide.as_ref().map(|g| g.page)
         {
@@ -1609,6 +1625,16 @@ impl ViewModel {
         // `TopologyDoc`) and still carries the `request_id` it answers, so
         // those requests are retired here; the write half answers with an `OpResult`, which
         // is the one message that has to name its request to be understood.
+        if self.profiles.busy()
+            && self
+                .inflight
+                .iter()
+                .any(|r| r.request == Request::Profile && r.id == frame.request_id)
+        {
+            self.take_inflight(frame.request_id);
+            self.profile_reply(frame.request_id, msg);
+            return;
+        }
         if let Msg::FileSelection(selection) = msg {
             self.selected_clipboard_file(frame.request_id, selection.path);
             return;
@@ -1928,6 +1954,7 @@ impl ViewModel {
         }
         let reloaded = std::mem::take(&mut self.editor.save.reloading);
         self.fold_topology(doc);
+        self.match_profiles();
         self.reconcile_alignment();
         if reloaded {
             // The conflict's retry: the latest draft, on top of the document just read.
@@ -2136,6 +2163,10 @@ impl ViewModel {
             ));
             return;
         };
+        if request == Request::Profile {
+            self.profile_reply(request_id, Msg::OpResult(result));
+            return;
+        }
         if request == Request::ShowGuides {
             self.guides_result(request_id, ipc::GuideResult::default());
             return;
@@ -2852,10 +2883,15 @@ impl ViewModel {
     pub fn local(&mut self, action: &Action) {
         match action {
             Action::File(edit) => self.edit_files(edit),
+            Action::Profile(edit) => self.profile_action(edit),
             Action::Audio(action) => self.audio_action(action, Instant::now()),
             Action::OpenAudioPlayer => self.audio_player.open = true,
             Action::ToggleModal(Modal::Appearance) => self.local(&Action::ToggleAppearance),
             Action::ToggleModal(modal) => {
+                if self.modal == Some(Modal::Profiles) || *modal == Modal::Profiles {
+                    self.profiles.close();
+                    self.outcome = None;
+                }
                 if self.modal == Some(Modal::Files) || *modal == Modal::Files {
                     self.settings.files = files::Draft::default();
                     self.outcome = None;
@@ -2964,6 +3000,9 @@ impl ViewModel {
             Action::DropPaddle => self.drop_paddle(),
             Action::CancelDrag => self.restore_placement(),
             Action::CloseModal => {
+                if self.modal == Some(Modal::Profiles) {
+                    self.profiles.close();
+                }
                 if self.modal == Some(Modal::Files) {
                     self.settings.files = files::Draft::default();
                 }
@@ -3154,6 +3193,7 @@ pub enum Action {
     SetActivityOwnership(bool),
     SetKeyboard(ipc::KeyboardPreference),
     File(files::Edit),
+    Profile(profiles::Edit),
     PauseEdges(u32),
     PauseClipboard(u32),
     QuitDesktop,
@@ -4915,7 +4955,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
         Request::CopyFile => text(lang, Key::FileCopyConfirmed).into(),
-        Request::ReadFile => request.label(lang).to_owned(),
+        Request::ReadFile | Request::Profile => request.label(lang).to_owned(),
         Request::Files
         | Request::Keyboard
         | Request::ActivityOwnership

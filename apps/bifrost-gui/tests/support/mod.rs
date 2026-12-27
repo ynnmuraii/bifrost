@@ -28,6 +28,37 @@ pub fn view() -> ViewModel {
     )
 }
 
+/// Explicit isolated GUI storage for profile persistence tests.
+pub struct ProfileDir(pub std::path::PathBuf);
+impl ProfileDir {
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "bifrost-profiles-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    pub fn open(&self) -> ViewModel {
+        let config = LocalConfig {
+            paths: Some(config::Paths::new(&self.0, &self.0, &self.0, None)),
+            ..Default::default()
+        };
+        let mut vm = ViewModel::new(view().endpoint, config);
+        vm.apply(event(Msg::Status(status_with("LOCAL"))));
+        vm.apply(event(Msg::TopologyDoc(two_node_doc(7))));
+        vm
+    }
+}
+impl Drop for ProfileDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A frame carrying one message; `request_id` is 0 for events, as the contract says.
 pub fn event(msg: Msg) -> GuiFrame {
     GuiFrame {

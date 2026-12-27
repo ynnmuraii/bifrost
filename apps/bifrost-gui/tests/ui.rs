@@ -441,6 +441,88 @@ fn connected() -> ViewModel {
 }
 
 #[test]
+fn profile_offer_on_reconnection_leaves_the_map_title_and_add_action_visible() {
+    use bifrost_gui::view_model::profiles::Edit;
+    use ui_text::{text, Key};
+    let dir = support::ProfileDir::new();
+    let mut saved = dir.open();
+    saved.look.reduce_motion = true;
+    saved.local(&Action::Profile(Edit::Save(
+        "Студия у окна — основной монитор".into(),
+    )));
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let mut vm = dir.open();
+        vm.look.language = lang;
+        let mut doc = two_node_doc(7);
+        doc.members[1].online = false;
+        vm.apply(event(Msg::TopologyDoc(doc)));
+        assert!(vm.profiles.suggestion().is_none());
+        vm.apply(event(Msg::TopologyDoc(two_node_doc(7))));
+        let mut h = Harness::new();
+        let size = egui::vec2(760., 520.);
+        h.frame(&vm, false, size, vec![]);
+        let frame = h.frame(&vm, false, size, vec![]);
+        let pos = |label: &str| {
+            frame
+                .visible_texts
+                .iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .1
+        };
+        let preview = pos(text(lang, Key::ProfilePreview));
+        assert!(preview.top() > pos(&vm.map_title()).bottom());
+        assert!(preview.top() > pos(text(lang, Key::AddComputer)).bottom());
+        let out = h.frame(&vm, false, size, click_at(preview.center())).output;
+        assert_eq!(out.actions, vec![Action::Profile(Edit::Preview(0))]);
+    }
+}
+
+#[test]
+fn profile_preview_cancel_and_confirm_are_distinct_gestures_in_both_languages() {
+    use bifrost_gui::view_model::profiles::Edit;
+    use ui_text::{text, Key};
+    for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+        let dir = support::ProfileDir::new();
+        let mut vm = dir.open();
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        vm.look.field = FieldMode::Off;
+        vm.local(&Action::ToggleModal(Modal::Profiles));
+        vm.local(&Action::Profile(Edit::Name("Studio".into())));
+        let mut h = Harness::new();
+        let click = |h: &mut Harness, vm: &mut ViewModel, k| {
+            h.settle(vm, false);
+            let at = text_position(h, vm, text(lang, k));
+            let acts = h.frame(vm, false, SIZE, click_at(at)).output.actions;
+            assert_eq!(acts.len(), 1, "{k:?} {acts:?}");
+            vm.local(&acts[0]);
+        };
+        click(&mut h, &mut vm, Key::ProfileSave);
+        vm.look.field = FieldMode::Attract;
+        click(&mut h, &mut vm, Key::ProfilePreview);
+        let frame = h.settle(&vm, false);
+        expect(
+            &frame,
+            &[
+                "Studio",
+                text(lang, Key::ProfilePrivacy),
+                text(lang, Key::Apply),
+            ],
+        );
+        click(&mut h, &mut vm, Key::Cancel);
+        assert_eq!(vm.look.field, FieldMode::Attract);
+        click(&mut h, &mut vm, Key::ProfilePreview);
+        click(&mut h, &mut vm, Key::Apply);
+        assert_eq!(vm.look.field, FieldMode::Off);
+        click(&mut h, &mut vm, Key::ProfileUndo);
+        click(&mut h, &mut vm, Key::Apply);
+        assert_eq!(vm.look.field, FieldMode::Attract);
+        assert!(vm.take_outgoing().is_empty());
+    }
+}
+
+#[test]
 fn the_main_screen_prioritises_screens_and_reserves_pairing_for_add_computer() {
     let mut vm = connected();
     let mut harness = Harness::new();
