@@ -20,7 +20,8 @@ enum Walk {
 }
 
 pub(super) struct Trial {
-    pub(super) topology: Topology,
+    // None observes the existing route. It cannot be turned into a layout edit.
+    pub(super) topology: Option<Topology>,
     pub(super) until: u64,
     base: Pair,
     index: usize,
@@ -47,7 +48,7 @@ impl Trial {
     }
 
     fn document(&self, current: &config::TopologyConfig) -> Result<String, &'static str> {
-        let tested = &self.topology.links[self.index];
+        let tested = &self.topology.as_ref().ok_or("BAD_REQUEST")?.links[self.index];
         let mut edited = current.clone();
         let authored = edited
             .links
@@ -71,7 +72,7 @@ fn preview(
     topology: &Topology,
     local: NodeId,
     request: &ipc::TryTransition,
-) -> Result<(Topology, usize, NodeId), &'static str> {
+) -> Result<(Option<Topology>, usize, NodeId), &'static str> {
     let (index, link) = topology
         .links
         .iter()
@@ -85,6 +86,12 @@ fn preview(
     } else {
         return Err("TRIAL_NO_LINK");
     };
+    if request.observe_only {
+        if request.from.is_some() || request.to.is_some() {
+            return Err("BAD_REQUEST");
+        }
+        return Ok((None, index, peer));
+    }
     let span = |end: &geometry::Endpoint, span: Option<&ipc::TrialSpan>| {
         let span = span.ok_or("BAD_REQUEST")?;
         let display = topology
@@ -108,14 +115,14 @@ fn preview(
     trial.links[index].source.segment = from;
     trial.links[index].target.segment = to;
     geometry::validate_topology(&trial).map_err(|_| "TRIAL_SPAN")?;
-    Ok((trial, index, peer))
+    Ok((Some(trial), index, peer))
 }
 
 impl Session {
     pub(super) fn routing_topology(&self) -> Option<&Topology> {
         self.trial
             .as_ref()
-            .map(|trial| &trial.topology)
+            .and_then(|trial| trial.topology.as_ref())
             .or(self.topology.as_ref())
     }
 
@@ -130,7 +137,9 @@ impl Session {
         match self.prepare_trial(id, client, out, &request) {
             Ok(trial) => {
                 let ready = trial.progress(TrialStage::Ready, self.now_ms());
-                self.edges.cancel();
+                if trial.topology.is_some() {
+                    self.edges.cancel();
+                }
                 self.trial = Some(Box::new(trial));
                 ready
             }
@@ -212,9 +221,14 @@ impl Session {
             .filter(|trial| trial.client == client && trial.id == request.trial_id)
             .ok_or("TRIAL_ENDED")?;
         if !request.keep {
-            self.edges.cancel();
+            if trial.topology.is_some() {
+                self.edges.cancel();
+            }
             self.trial = None;
             return Ok(None);
+        }
+        if trial.topology.is_none() {
+            return Err("BAD_REQUEST");
         }
         if trial.walk != Walk::Confirmed || self.router.focus() != fr::FocusState::Local {
             return Err("TRIAL_NOT_RETURNED");
@@ -271,7 +285,9 @@ impl Session {
                         })
                     {
                         trial.walk = Walk::Confirmed;
-                        trial.report(TrialStage::Returned, now);
+                        if trial.topology.is_some() {
+                            trial.report(TrialStage::Returned, now);
+                        }
                     }
                 }
             }
@@ -294,7 +310,9 @@ impl Session {
         let trial = self.trial.as_mut().expect("active trial");
         if now >= trial.until {
             trial.report(TrialStage::Expired, now);
-            self.edges.cancel();
+            if trial.topology.is_some() {
+                self.edges.cancel();
+            }
             self.trial = None;
             return;
         }
@@ -310,6 +328,12 @@ impl Session {
             return;
         }
         match trial.walk {
+            Walk::Confirmed
+                if trial.topology.is_none() && self.router.focus() == fr::FocusState::Local =>
+            {
+                trial.report(TrialStage::Returned, now);
+                self.trial = None;
+            }
             Walk::Leaving(id)
                 if self
                     .router
@@ -382,10 +406,30 @@ mod tests {
     }
 
     #[test]
+    fn observing_an_existing_crossing_neither_substitutes_spans_nor_accepts_an_unrelated_peer() {
+        let (a, b) = (NodeId::new([1; 32]), NodeId::new([2; 32]));
+        let source = pair(a, b);
+        let mut observe = ipc::TryTransition {
+            observe_only: true,
+            link_id: "desk".into(),
+            ..Default::default()
+        };
+        assert_eq!(preview(&source, b, &observe), Ok((None, 0, a)));
+        assert_eq!(
+            preview(&source, NodeId::new([3; 32]), &observe),
+            Err("TRIAL_NO_LINK")
+        );
+        observe.from = request().from;
+        assert_eq!(preview(&source, a, &observe), Err("BAD_REQUEST"));
+    }
+
+    #[test]
     fn only_the_owner_endpoints_are_adjusted_and_the_real_resolver_maps_both_directions() {
         let (a, b) = (NodeId::new([1; 32]), NodeId::new([2; 32]));
         let original = pair(a, b);
-        let (live, _, _) = preview(&original, a, &request()).unwrap();
+        let (Some(live), _, _) = preview(&original, a, &request()).unwrap() else {
+            panic!("a span trial must have an overlay");
+        };
         let outside = Position::new("panel", 1920.0, 300.0);
         assert!(geometry::resolve_transition(&original, &a, &outside).is_some());
         assert!(geometry::resolve_transition(&live, &a, &outside).is_none());

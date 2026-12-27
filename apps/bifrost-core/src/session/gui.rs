@@ -317,6 +317,7 @@ impl Session {
                 ipc::GuiFeature::Pointer as i32,
                 ipc::GuiFeature::EdgeRules as i32,
                 ipc::GuiFeature::DesktopControls as i32,
+                ipc::GuiFeature::CheckCrossing as i32,
             ],
             role: if self.router.is_owner() {
                 "owner".to_owned()

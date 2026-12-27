@@ -279,6 +279,17 @@ fn bridge_details(
             }
         }
         if !link.disabled {
+            if vm
+                .editor
+                .links
+                .iter()
+                .any(|edge| edge.id == link.id && vm.can_check(edge))
+                && widgets::small_button(ui, pal, text(lang, Key::GuideCheck), true).clicked()
+            {
+                actions.push(Action::Setup(crate::view_model::setup::Edit::Check(
+                    link.id.clone(),
+                )));
+            }
             super::edge_policy::show(ui, pal, vm, link, actions);
         }
         let action = if link.disabled {

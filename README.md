@@ -27,9 +27,11 @@ The app has English and Russian interfaces, light and dark themes, a system tray
 ## Get started
 
 1. [Install Bifrost](#download--install) on both computers and open it on the same trusted LAN.
-2. Choose **Add computer** and select **Connect** next to a discovered computer, or enter its address. **Accept** the request on the other screen, then compare the six-digit codes and confirm on **both** computers only if they match.
-3. Arrange the screens on the map and connect their edges. Choose **Take control** on the computer whose keyboard you want to use, then move across a linked edge. The window and tray show where input goes. **Return control here** brings it back, even if the other computer disconnects.
+2. On first launch, select **Connect** next to the other computer or enter its address manually. From the map, use **Add computer**. **Accept** opens a request, not a trusted connection. Compare all six digits and confirm on **both** computers only if they match.
+3. On the computer whose keyboard you want to use, choose **Take control** if needed, then select the side where the other screen sits. **Start check** and move across the indicated edge and back. The guide finishes only after an actual round trip. A shortcut or a disconnect does not count. **Return control here** is still available for safety.
 4. Test **Emergency release** before relying on remote input. Enable clipboard sharing if you want it; system audio remains off until you set it up separately.
+
+You can skip setup with **Go to map**. Arrange larger groups on the map. Select a bridge on the controlling computer and choose **Check crossing** to repeat the check. It watches the existing link for up to a minute without changing the route, granting permissions or adjusting your layout.
 
 Select a display or bridge to see its properties beside the map. The local display shows this computer’s address. Click the zoom percentage to fit the screens again; **Esc** closes the properties panel.
 

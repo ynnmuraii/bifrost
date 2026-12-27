@@ -1427,6 +1427,16 @@ fn the_pairing_wizard_pairs_two_cores_through_the_view_model() {
         (view.connection_label() == "Служба работает").then_some(())
     });
 
+    for view in [&mut left, &mut right] {
+        wait_for(view, "fresh unpaired status", |vm| {
+            vm.workspace()
+                .filter(|w| w.peers().next().is_none())
+                .map(|_| ())
+        });
+        view.dispatch(Action::ToggleDock, Instant::now());
+        assert!(view.view().pairing.guide.is_some());
+    }
+
     // 1. «Открыть окно сопряжения» on the left computer. The address is core's own — the
     //    window cannot guess it, which is why it arrives as a push.
     left.dispatch(Action::StartPairing { window_s: 120 }, Instant::now());
@@ -1561,6 +1571,11 @@ fn the_pairing_wizard_pairs_two_cores_through_the_view_model() {
     let right_status = wait_for(&mut right, "the right window's live link", live);
     assert_eq!(left_status.members[0].display_name, "right");
     assert_eq!(right_status.members[0].display_name, "left");
+    for (gui, peer) in [(&left, &lab.b_id), (&right, &lab.a_id)] {
+        let guide = gui.view().pairing.guide.as_ref().unwrap();
+        assert_eq!(&guide.peer, peer);
+        assert_eq!(guide.page, bifrost_gui::view_model::setup::Page::Place);
+    }
     for (root, side) in [(lab.a_root(), "left"), (lab.b_root(), "right")] {
         assert_eq!(links(root), 1, "the {side} core links without a restart");
     }

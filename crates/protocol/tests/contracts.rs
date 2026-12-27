@@ -1165,6 +1165,17 @@ fn local_trial_features_are_absent_on_old_cores_and_progress_is_correlated() {
     use prost::Message;
     let legacy = ipc::Status::decode([0x20, 1].as_slice()).unwrap();
     assert!(legacy.connected && legacy.features.is_empty());
+    assert!(
+        !ipc::TryTransition::decode([0x0a, 1, b'x'].as_slice())
+            .unwrap()
+            .observe_only
+    );
+    let observe = ipc::TryTransition {
+        observe_only: true,
+        ..Default::default()
+    };
+    assert_eq!(observe.encode_to_vec(), [0x30, 1]);
+    round_trip(Channel::Ipc, observe);
     let current = ipc::Status {
         features: vec![
             ipc::GuiFeature::Rename as i32,

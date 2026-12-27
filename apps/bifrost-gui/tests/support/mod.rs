@@ -74,6 +74,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
             ipc::GuiFeature::Pointer as i32,
             ipc::GuiFeature::EdgeRules as i32,
             ipc::GuiFeature::DesktopControls as i32,
+            ipc::GuiFeature::CheckCrossing as i32,
         ],
         discovery_enabled: true,
         accept_pairing_requests: true,

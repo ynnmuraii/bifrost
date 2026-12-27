@@ -898,14 +898,27 @@ impl ViewModel {
         let Some((here, there)) = self.simple_pair() else {
             return;
         };
-        if self.editor.nodes[there].node_id != node_id || !self.editor.links.is_empty() {
+        if self.editor.nodes[there].node_id != node_id {
+            return;
+        }
+        if let Some(guide) = &mut self.pairing.guide {
+            if guide.page != super::setup::Page::Place
+                || guide.peer != node_id
+                || !self.status.as_ref().is_some_and(|s| s.is_owner)
+            {
+                return;
+            }
+            guide.page = super::setup::Page::Placed(side);
+        } else if !self.editor.links.is_empty() {
             return;
         }
         let e = &mut self.editor;
         let at = map::adjacent(&e.shapes[here], e.placement[here], &e.shapes[there], side);
         if at == e.placement[there] {
-            // An unlinked pair may already be drawn at the suggested position.
-            self.save_map_edit();
+            // A pair with no authored link may already be drawn on this side.
+            if e.links.is_empty() {
+                self.save_map_edit();
+            }
         } else {
             e.placement[there] = at;
             self.drop_node(node_id);

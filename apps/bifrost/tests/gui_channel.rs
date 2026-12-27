@@ -408,6 +408,67 @@ fn shared_layout(a: &mut Window, b: &mut Window) -> protocol::ipc::TopologyDoc {
 }
 
 #[test]
+fn setup_observes_the_actual_edge_without_changing_the_route_or_counting_a_manual_return() {
+    use gui_frame::Msg;
+    use protocol::ipc::{FinishTransition, GetTopology, GuiFeature, TrialStage, TryTransition};
+    let _guard = common::serial();
+    let h = Harness::start_fault_controls(false, false);
+    h.wait_linked();
+    let mut ui = Window::open(&gui_endpoint_of(&h.a.root));
+    let doc = shared_layout(&mut ui, &mut Window::open(&gui_endpoint_of(&h.b.root)));
+    assert!(ui
+        .status()
+        .features
+        .contains(&(GuiFeature::CheckCrossing as i32)));
+    let request = TryTransition {
+        link_id: doc.links[0].id.clone(),
+        expected_revision: doc.revision,
+        expected_author: config::node_id_from_hex(&doc.author_node_id)
+            .unwrap()
+            .to_vec(),
+        observe_only: true,
+        ..Default::default()
+    };
+    let id = ui.send(Msg::TryTransition(request));
+    assert!(
+        matches!(ui.await_answer(id),Msg::TransitionProgress(p) if p.stage()==TrialStage::Ready)
+    );
+    assert!(
+        matches!(ui.request(Msg::FinishTransition(FinishTransition{trial_id:id,keep:true})),Msg::OpResult(r) if !r.ok)
+    );
+    let progress = |event: &Msg| match event {
+        Msg::TransitionProgress(p) if p.trial_id == id => Some(p.stage()),
+        _ => None,
+    };
+    for manual in [true, false] {
+        h.a.wait_dry_capture("Observe");
+        h.a.seed_dry_pointer(1600., 540.);
+        h.a.hold_dry_pointer(1960., 540.);
+        assert_eq!(ui.wait_event("walk to peer", progress), TrialStage::Away);
+        if manual {
+            h.return_to_local();
+            assert_eq!(
+                ui.wait_event("manual return resets proof", progress),
+                TrialStage::Ready
+            );
+        } else {
+            h.a.hold_dry_pointer(1300., 540.);
+            assert_eq!(
+                ui.wait_event("matching return through the edge", progress),
+                TrialStage::Returned
+            );
+        }
+    }
+    assert_eq!(ui.status().focus, "LOCAL");
+    assert!(
+        matches!(ui.request(Msg::FinishTransition(FinishTransition{trial_id:id,keep:true})),Msg::OpResult(r) if !r.ok)
+    );
+    assert!(
+        matches!(ui.request(Msg::GetTopology(GetTopology{})),Msg::TopologyDoc(after) if after.links==doc.links && after.revision==doc.revision)
+    );
+}
+
+#[test]
 fn a_crossing_is_temporary_until_the_same_window_confirms_a_real_round_trip() {
     use gui_frame::Msg;
     use protocol::ipc::{FinishTransition, GetTopology, TrialSpan, TrialStage, TryTransition};
@@ -439,6 +500,7 @@ fn a_crossing_is_temporary_until_the_same_window_confirms_a_real_round_trip() {
             .to_vec(),
         from: span(link.from.as_ref().unwrap()),
         to: span(link.to.as_ref().unwrap()),
+        observe_only: false,
     };
     let finish = |trial_id, keep| Msg::FinishTransition(FinishTransition { trial_id, keep });
     let marks = ui.request(Msg::ShowGuides(protocol::ipc::ShowGuides {

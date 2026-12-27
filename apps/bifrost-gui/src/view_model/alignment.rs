@@ -106,6 +106,7 @@ impl Alignment {
             expected_author: node_id_bytes(&self.base.1),
             from: end(0),
             to: end(1),
+            observe_only: false,
         })
     }
 

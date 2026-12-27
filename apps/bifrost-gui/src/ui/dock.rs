@@ -246,7 +246,6 @@ fn request_status(
     rect: Rect,
     actions: &mut Vec<Action>,
 ) -> f32 {
-    let lang = vm.look.language;
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt("pair-request")
@@ -257,21 +256,34 @@ fn request_status(
             .layout(Layout::top_down(Align::Min)),
     );
     child.set_clip_rect(ui.clip_rect());
+    request(&mut child, pal, vm, actions);
+    let bottom = child.min_rect().bottom() + 10.0;
+    ui.painter().line_segment(
+        [
+            Pos2::new(rect.left(), bottom),
+            Pos2::new(rect.right(), bottom),
+        ],
+        pal.hairline(),
+    );
+    bottom - rect.top()
+}
+
+pub(super) fn request(
+    child: &mut egui::Ui,
+    pal: &Palette,
+    vm: &ViewModel,
+    actions: &mut Vec<Action>,
+) {
+    let lang = vm.look.language;
     if let Some(request) = &vm.incoming_pair_request {
         widgets::text(
-            &mut child,
+            child,
             &fill(lang, Key::PairingRequestWants, &[&request.display_name]),
             15.0,
             fam::sans_medium(),
             pal.ink,
         );
-        widgets::text(
-            &mut child,
-            &request.fingerprint,
-            11.0,
-            fam::mono(),
-            pal.ink2,
-        );
+        widgets::text(child, &request.fingerprint, 11.0, fam::mono(), pal.ink2);
         child.horizontal(|ui| {
             for (label, accept) in [
                 (Key::PairingRequestAccept, true),
@@ -297,10 +309,10 @@ fn request_status(
             "disabled" => text(lang, Key::PairingRequestDisabled).into(),
             _ => text(lang, Key::PairingRequestFailed).into(),
         };
-        widgets::text(&mut child, &line, 14.0, fam::sans(), pal.ink);
+        widgets::wrapped(child, &line, 14.0, fam::sans(), pal.ink);
         if request.state == "waiting"
             && widgets::small_button(
-                &mut child,
+                child,
                 pal,
                 text(lang, Key::Cancel),
                 vm.connection.is_connected(),
@@ -310,15 +322,6 @@ fn request_status(
             actions.push(Action::CancelPairingRequest);
         }
     }
-    let bottom = child.min_rect().bottom() + 10.0;
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left(), bottom),
-            Pos2::new(rect.right(), bottom),
-        ],
-        pal.hairline(),
-    );
-    bottom - rect.top()
 }
 
 fn discovered(
@@ -582,7 +585,7 @@ pub(super) fn remotely_usable_address(address: &str) -> bool {
 }
 
 /// B: the pairing window and its countdown.
-fn window(
+pub(super) fn window(
     ui: &mut egui::Ui,
     pal: &Palette,
     vm: &ViewModel,
@@ -590,7 +593,9 @@ fn window(
     actions: &mut Vec<Action>,
 ) {
     let lang = vm.look.language;
-    cell_head(ui, pal, "B", text(lang, Key::PairingWindow));
+    if vm.active_guide().is_none() {
+        cell_head(ui, pal, "B", text(lang, Key::PairingWindow));
+    }
     match (&vm.pairing.window, vm.pairing.window_deadline) {
         (Some(window), Some(deadline)) => {
             let usable_address = remotely_usable_address(&window.address);
@@ -674,9 +679,11 @@ fn window(
 }
 
 /// C: dial an address.
-fn dial(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
+pub(super) fn dial(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
     let lang = vm.look.language;
-    cell_head(ui, pal, "C", text(lang, Key::ConnectByAddress2));
+    if vm.active_guide().is_none() {
+        cell_head(ui, pal, "C", text(lang, Key::ConnectByAddress2));
+    }
     widgets::text(
         ui,
         text(lang, Key::TheAddressFromTheOtherComputerSScreen),
@@ -816,9 +823,17 @@ fn code_row(ui: &mut egui::Ui, pal: &Palette, digits: [&str; 6], wait: bool, lit
 }
 
 /// D: the code to compare, the wait for it, or the pair that was made.
-fn code(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, now: Instant, actions: &mut Vec<Action>) {
+pub(super) fn code(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    vm: &ViewModel,
+    now: Instant,
+    actions: &mut Vec<Action>,
+) {
     let lang = vm.look.language;
-    cell_head(ui, pal, "D", text(lang, Key::PairingCode));
+    if vm.active_guide().is_none() {
+        cell_head(ui, pal, "D", text(lang, Key::PairingCode));
+    }
     if let Some(prompt) = &vm.pairing.prompt {
         let name = if prompt.peer_name.is_empty() {
             text(lang, Key::ComputerTitle)

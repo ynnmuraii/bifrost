@@ -41,6 +41,7 @@ pub mod alignment;
 pub mod diagnostics;
 pub mod hotkeys;
 pub mod layout;
+pub mod setup;
 
 /// How long a request may stay unanswered before the window says «Служба не отвечает».
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -247,6 +248,7 @@ pub enum Request {
     FindCursor,
     TryTransition,
     FinishTransition,
+    CheckCrossing,
     RenameComputer,
     Pointer(ipc::PointerOperation),
     EdgeRule,
@@ -320,6 +322,7 @@ impl Request {
             Request::FindCursor => text(lang, Key::FindCursor),
             Request::ShowGuides => text(lang, Key::ShowGuides),
             Request::TryTransition | Request::FinishTransition => text(lang, Key::AlignTransition),
+            Request::CheckCrossing => text(lang, Key::GuideCheck),
             Request::RenameComputer => text(lang, Key::RenameComputer),
             Request::Pointer(_) => text(lang, Key::PointerSpeed),
             Request::EdgeRule => text(lang, Key::EdgeBehavior),
@@ -727,6 +730,7 @@ pub struct Inflight {
 /// The pairing screen's state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Pairing {
+    pub guide: Option<Box<setup::Guide>>,
     /// Temporary UI, not a preference to reopen at every launch.
     pub expanded: bool,
     /// The last `PairingWindow` the core pushed (`open: false` clears it).
@@ -1160,6 +1164,7 @@ impl ViewModel {
         self.pairing.window = None;
         self.pairing.prompt = None;
         self.pairing.ceremony_id = None;
+        self.pairing.guide = None;
         self.pairing.window_deadline = None;
         self.pairing.dialing = false;
         self.pairing.paired = None;
@@ -1277,6 +1282,10 @@ impl ViewModel {
         let request = self.take_inflight(id);
         if request == Some(Request::ShowGuides) {
             self.guides_result(id, ipc::GuideResult::default());
+            return;
+        }
+        if request == Some(Request::CheckCrossing) {
+            self.check_failed(id, Key::TrialEnded);
             return;
         }
         if let Some(request @ (Request::TryTransition | Request::FinishTransition)) = request {
@@ -1417,6 +1426,13 @@ impl ViewModel {
     /// Ages the deadlines; called once per frame.
     pub fn tick(&mut self, now: Instant) {
         self.tick_audio(now);
+        if let Some(setup::Page::Check { id, until, .. }) =
+            self.pairing.guide.as_ref().map(|g| g.page)
+        {
+            if now >= until {
+                self.check_failed(id, Key::TrialExpired);
+            }
+        }
         self.silent = self
             .inflight
             .iter()
@@ -1568,7 +1584,11 @@ impl ViewModel {
                 self.audio.accept_artwork(artwork);
             }
             Msg::GuideResult(result) => self.guides_result(frame.request_id, result),
-            Msg::TransitionProgress(progress) => self.alignment_progress(progress),
+            Msg::TransitionProgress(progress) => {
+                if !self.check_progress(&progress) {
+                    self.alignment_progress(progress);
+                }
+            }
             Msg::QuitDesktop(_) if frame.request_id == 0 => self.settings.quit_desktop = true,
             Msg::Status(status) => self.apply_status(status),
             Msg::TopologyDoc(doc) => self.apply_topology(doc),
@@ -1599,6 +1619,9 @@ impl ViewModel {
                     attempt.is_some_and(|attempt| prompt.attempt_id.as_slice() == attempt)
                 });
                 if current && (terminal || cancelled) {
+                    if paired {
+                        self.setup_verdict(true, attempt.is_some());
+                    }
                     self.finish_pairing(paired);
                     if paired && !result.peer_name.is_empty() {
                         self.pairing.paired = Some(result.peer_name.clone());
@@ -1661,6 +1684,14 @@ impl ViewModel {
                 }
                 self.pairing.ceremony_id = ceremony_id;
                 self.pairing.expanded = true;
+                if let Some(guide) = self.pairing.guide.as_mut() {
+                    if matches!(guide.page, setup::Page::Find | setup::Page::Manual) {
+                        guide.identify(&prompt.peer_fingerprint);
+                    } else {
+                        self.edit_setup(&setup::Edit::Close);
+                        self.pairing.expanded = true;
+                    }
+                }
                 self.push_log(fill(
                     lang,
                     Key::PairingOffersACodeToCompare,
@@ -1817,6 +1848,10 @@ impl ViewModel {
         // A status announces a revision, not its links. Advance the CAS base only when its
         // TopologyDoc arrives; otherwise a queued drop could race ahead on stale geometry.
         self.status = Some(status);
+        if self.settings.first_run && self.pairing.guide.is_none() {
+            self.first_pair();
+            self.settings.first_run = false;
+        }
         self.refresh_audio_peer_names();
     }
 
@@ -1997,6 +2032,9 @@ impl ViewModel {
     /// screen until «Готово».
     fn finish_pairing(&mut self, paired: bool) {
         let lang = self.look.language;
+        if !paired {
+            self.setup_verdict(false, false);
+        }
         let name = self
             .pairing
             .prompt
@@ -2040,6 +2078,19 @@ impl ViewModel {
         };
         if request == Request::ShowGuides {
             self.guides_result(request_id, ipc::GuideResult::default());
+            return;
+        }
+        if request == Request::CheckCrossing {
+            if !result.ok {
+                self.check_failed(
+                    request_id,
+                    if result.error_code == "TRIAL_BUSY" {
+                        Key::TrialBusy
+                    } else {
+                        Key::TrialBlocked
+                    },
+                );
+            }
             return;
         }
         if matches!(request, Request::TryTransition | Request::FinishTransition) {
@@ -2754,7 +2805,16 @@ impl ViewModel {
                 self.settings.pointer = Some((peer.clone(), *profile))
             }
             Action::RenameComputer(name) => self.settings.rename_draft = Some(name.clone()),
-            Action::ToggleDock => self.pairing.expanded = !self.pairing.expanded,
+            Action::ToggleDock => {
+                self.pairing.expanded = !self.pairing.expanded;
+                if self.pairing.expanded
+                    && self.pairing.window.is_none()
+                    && self.pairing.prompt.is_none()
+                {
+                    self.first_pair();
+                }
+            }
+            Action::Setup(edit) => self.edit_setup(edit),
             // «Открыть окно сопряжения»: the window of the rail closes and the dock, which
             // shows the address and the code, is brought out if it was folded.
             Action::StartPairing { .. } => {
@@ -2833,6 +2893,7 @@ impl ViewModel {
                 self.look.hidden_discovered.remove(node_id);
             }
             Action::DonePairing => {
+                self.edit_setup(&setup::Edit::Close);
                 self.pairing.expanded = false;
                 self.pairing.paired = None;
                 self.pairing.ceremony_id = None;
@@ -3126,6 +3187,7 @@ pub enum Action {
     ToggleAppearance,
     /// Slide the pairing dock in or out.
     ToggleDock,
+    Setup(setup::Edit),
     /// A computer drag ended: save the layout it made.
     DropNode(String),
     SetBridgeEnabled {
@@ -4725,6 +4787,7 @@ fn success_text(lang: Lang, request: Request) -> String {
         Request::TryTransition | Request::FinishTransition => {
             text(lang, Key::AlignTransition).to_owned()
         }
+        Request::CheckCrossing => request.label(lang).to_owned(),
         Request::RenameComputer => text(lang, Key::ComputerRenamed).to_owned(),
         Request::EdgeRule => text(lang, Key::EdgeSaved).to_owned(),
         Request::PauseEdges | Request::QuitDesktop => request.label(lang).to_owned(),

@@ -30,6 +30,7 @@ mod map_view;
 mod modal;
 mod phantom;
 mod rename;
+mod setup;
 mod theme;
 mod theme_wave;
 mod update;
@@ -250,11 +251,25 @@ pub fn draw(ui: &mut egui::Ui, vm: &ViewModel, st: &mut UiState, env: Env) -> Ou
         );
         return out;
     }
-    let mut wants = map_view::draw(ui, &pal, vm, st, map, env, t, &mut out.actions);
-    if dock_h > 0.0 {
-        dock::draw(ui, &pal, vm, dock_rect, narrow, env.now, &mut out.actions);
-    }
-    rail_draw(ui, &pal, vm, rail, &mut out.actions);
+    let mut wants = if let Some(guide) = vm.active_guide() {
+        setup::show(
+            ui,
+            Rect::from_min_max(top.left_bottom(), full.max),
+            &pal,
+            vm,
+            guide,
+            env.now,
+            &mut out.actions,
+        );
+        None
+    } else {
+        let wants = map_view::draw(ui, &pal, vm, st, map, env, t, &mut out.actions);
+        if dock_h > 0.0 {
+            dock::draw(ui, &pal, vm, dock_rect, narrow, env.now, &mut out.actions);
+        }
+        rail_draw(ui, &pal, vm, rail, &mut out.actions);
+        wants
+    };
     topbar(ui, &pal, vm, top, narrow, &mut out.actions);
     if out
         .actions

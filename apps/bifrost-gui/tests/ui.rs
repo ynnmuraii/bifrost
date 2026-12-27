@@ -662,6 +662,222 @@ fn a_link_whose_display_is_missing_is_named_on_the_map() {
 }
 
 #[test]
+fn first_connection_goes_from_discovery_to_sas_then_only_the_verified_pair_can_be_positioned() {
+    use bifrost_gui::view_model::{
+        setup::{Edit, Page},
+        Request, Side,
+    };
+    use ui_text::{text, Key, Lang};
+    for (lang, theme) in [(Lang::Ru, Theme::Dark), (Lang::En, Theme::Light)] {
+        let mut vm = view();
+        vm.look.language = lang;
+        vm.look.theme = theme;
+        vm.settings.first_run = true;
+        let mut status = status_with("LOCAL");
+        status.members.clear();
+        status.connected = false;
+        status.discovered_peers = vec![ipc::DiscoveredPeer {
+            node_id: PEER_NODE.into(),
+            display_name: "LAPTOP".into(),
+            system_name: "Linux".into(),
+            address: "192.168.1.12:47901".into(),
+            supports_pairing_requests: true,
+            ..Default::default()
+        }];
+        vm.apply(event(Msg::Status(status.clone())));
+        let mut h = Harness::new();
+        let frame = h.settle(&vm, false);
+        expect(
+            &frame,
+            &[
+                text(lang, Key::GuideFind),
+                "LAPTOP",
+                text(lang, Key::Connect),
+            ],
+        );
+        assert!(!shows(&frame, "192.168.1.12:47901"));
+        let click = |h: &mut Harness, vm: &ViewModel, k| {
+            h.settle(vm, false);
+            let at = text_position(h, vm, text(lang, k));
+            h.frame(vm, false, SIZE, click_at(at)).output.actions
+        };
+        assert!(click(&mut h, &vm, Key::GuideManual).contains(&Action::Setup(Edit::Manual(true))));
+        vm.local(&Action::Setup(Edit::Manual(true)));
+        expect(
+            &h.settle(&vm, false),
+            &[
+                text(lang, Key::OpenThePairingWindow2),
+                text(lang, Key::ConnectByAddress2),
+            ],
+        );
+        vm.local(&Action::Setup(Edit::Manual(false)));
+        let connect = Action::connect_discovered(&status.discovered_peers[0]);
+        assert!(click(&mut h, &vm, Key::Connect).contains(&connect));
+        vm.local(&connect);
+        let mut prompt = pairing_prompt();
+        prompt.peer_fingerprint = vec!["bb22"; 16].join(":");
+        vm.apply(event(Msg::PairingPrompt(prompt.clone())));
+        let frame = h.settle(&vm, false);
+        expect(
+            &frame,
+            &[
+                text(lang, Key::GuideCompare),
+                text(lang, Key::GuideCompareHint),
+            ],
+        );
+        assert!(
+            click(&mut h, &vm, Key::YesTheyMatch).contains(&Action::Answer {
+                attempt_id: prompt.attempt_id.clone(),
+                approve: true
+            })
+        );
+        let id = vm.begin_request(Request::PairingAnswer, Instant::now());
+        vm.apply(support::answer(
+            id,
+            Msg::OpResult(ipc::OpResult {
+                ok: true,
+                ..Default::default()
+            }),
+        ));
+        expect(&h.settle(&vm, false), &[text(lang, Key::GuideWaiting)]);
+        let result = |ceremony_id| {
+            event(Msg::PairingResult(ipc::PairingResult {
+                outcome: ipc::PairingOutcome::Paired as i32,
+                peer_name: "LAPTOP".into(),
+                ceremony_id,
+                ..Default::default()
+            }))
+        };
+        vm.apply(result(vec![99; 16]));
+        assert_eq!(vm.pairing.guide.as_ref().unwrap().page, Page::Find);
+        vm.apply(result(prompt.attempt_id));
+        expect(
+            &h.settle(&vm, false),
+            &[text(lang, Key::GuideWaitingForPeer)],
+        );
+        let mut wrong = status_with("LOCAL");
+        wrong.members[1].node_id = "cc".repeat(32);
+        wrong.members[1].display_name = "LAPTOP".into();
+        vm.apply(event(Msg::Status(wrong)));
+        vm.apply(event(Msg::TopologyDoc(two_node_doc(2))));
+        expect(
+            &h.settle(&vm, false),
+            &[text(lang, Key::GuideWaitingForPeer)],
+        );
+        vm.apply(event(Msg::Status(status_with("LOCAL"))));
+        let place = Action::PlacePeer {
+            node_id: PEER_NODE.into(),
+            side: Side::Left,
+        };
+        assert!(click(&mut h, &vm, Key::Left).contains(&place));
+        vm.local(&place);
+        assert!(vm.editor.save.sent.is_some());
+        assert_eq!(
+            vm.pairing.guide.as_ref().unwrap().page,
+            Page::Placed(Side::Left)
+        );
+        vm.local(&Action::Setup(Edit::Close));
+        assert!(vm.pairing.guide.is_none());
+        vm.apply(event(Msg::Status(status_with("LOCAL"))));
+        assert!(vm.pairing.guide.is_none());
+    }
+}
+
+#[test]
+fn checking_a_bridge_needs_a_matching_round_trip_and_never_grants_optional_permissions() {
+    use bifrost_gui::view_model::setup::{Edit, Page};
+    use ui_text::{text, Key};
+    let mut vm = connected();
+    let lang = vm.look.language;
+    let mut doc = two_node_doc(15);
+    doc.links.push(ipc::LinkView {
+        id: "cross".into(),
+        from: Some(ipc::EndpointView {
+            node_id: SELF_NODE.into(),
+            edge: "RIGHT".into(),
+            ..Default::default()
+        }),
+        to: Some(ipc::EndpointView {
+            node_id: PEER_NODE.into(),
+            edge: "LEFT".into(),
+            ..Default::default()
+        }),
+        active: true,
+        bidirectional: true,
+        ..Default::default()
+    });
+    vm.apply(event(Msg::TopologyDoc(doc)));
+    let start = Action::Setup(Edit::Check("cross".into()));
+    let s = vm.status.as_mut().unwrap();
+    s.clipboard_enabled = false;
+    s.features.clear();
+    vm.local(&start);
+    assert!(vm.take_outgoing().is_empty());
+    let mut s = status_with("LOCAL");
+    s.clipboard_enabled = false;
+    s.capabilities_unavailable.push("CAPTURE".into());
+    vm.apply(event(Msg::Status(s.clone())));
+    vm.local(&start);
+    assert!(vm.take_outgoing().is_empty());
+    s.capabilities_unavailable.clear();
+    vm.apply(event(Msg::Status(s.clone())));
+    vm.local(&start);
+    let sent = vm.take_outgoing();
+    let [(id, Msg::TryTransition(request))] = sent.as_slice() else {
+        panic!("expected one read-only crossing check")
+    };
+    assert!(request.observe_only && request.from.is_none() && request.to.is_none());
+    let progress = |trial_id, stage| {
+        event(Msg::TransitionProgress(ipc::TransitionProgress {
+            trial_id,
+            stage,
+            remaining_ms: 59000,
+        }))
+    };
+    let mut h = Harness::new();
+    vm.apply(support::answer(
+        *id,
+        progress(*id, ipc::TrialStage::Ready as i32).msg.unwrap(),
+    ));
+    expect(&h.settle(&vm, false), &[text(lang, Key::GuideOut)]);
+    vm.apply(progress(*id, ipc::TrialStage::Away as i32));
+    expect(&h.settle(&vm, false), &[text(lang, Key::GuideReturn)]);
+    vm.apply(progress(*id + 1, ipc::TrialStage::Returned as i32));
+    assert!(!shows(
+        &h.settle(&vm, false),
+        text(lang, Key::GuideCompleted)
+    ));
+    vm.apply(progress(*id, ipc::TrialStage::Ready as i32));
+    assert!(!shows(
+        &h.settle(&vm, false),
+        text(lang, Key::GuideCompleted)
+    ));
+    vm.apply(progress(*id, ipc::TrialStage::Away as i32));
+    vm.apply(progress(*id, ipc::TrialStage::Returned as i32));
+    assert!(matches!(
+        vm.pairing.guide.as_ref().unwrap().page,
+        Page::Done(_)
+    ));
+    let frame = h.settle(&vm, false);
+    expect(
+        &frame,
+        &[
+            text(lang, Key::GuideCompleted),
+            text(lang, Key::Autostart),
+            Modal::Audio.title(lang),
+            Modal::Clip.title(lang),
+        ],
+    );
+    assert!(!vm.settings.autostart && !vm.status.as_ref().unwrap().clipboard_enabled);
+    assert!(vm.take_outgoing().is_empty());
+    s.capabilities_unavailable.push("CAPTURE".into());
+    vm.apply(event(Msg::Status(s)));
+    let frame = h.settle(&vm, false);
+    assert!(!shows(&frame, text(lang, Key::GuideCompleted)));
+    expect(&frame, &[text(lang, Key::GuideWaitAccess)]);
+}
+
+#[test]
 fn setup_from_a_bridge_has_working_marks_keyboard_cancel_and_an_actual_try_request() {
     use bifrost_gui::view_model::alignment::Edit;
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {

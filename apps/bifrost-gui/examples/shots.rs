@@ -384,6 +384,55 @@ fn main() -> std::process::ExitCode {
                     ..Default::default()
                 });
                 align.apply(event(Msg::TopologyDoc(doc)));
+                if !vertical {
+                    use view_model::setup::{Guide, Page};
+                    let mut setup = align.clone();
+                    let mut fresh = setup.status.clone().unwrap();
+                    fresh.members.clear();
+                    fresh.connected = false;
+                    fresh.discovered_peers = vec![ipc::DiscoveredPeer {
+                        node_id: LAPTOP.to_owned(),
+                        display_name: "LAPTOP".into(),
+                        system_name: "Linux".into(),
+                        address: "192.168.1.24:47901".into(),
+                        supports_pairing_requests: true,
+                        ..Default::default()
+                    }];
+                    setup.apply(event(Msg::Status(fresh)));
+                    setup.pairing.expanded = true;
+                    setup.pairing.guide = Some(Box::default());
+                    states.push((format!("{prefix}-guide-find-{tag}"), setup.clone()));
+                    setup.apply(event(Msg::PairingPrompt(ipc::PairingPrompt {
+                        attempt_id: vec![7; 16],
+                        sas_code: "482913".into(),
+                        peer_name: "LAPTOP".into(),
+                        peer_fingerprint: LAPTOP.to_owned(),
+                        sas_ceremony_version: 1,
+                        ..Default::default()
+                    })));
+                    states.push((format!("{prefix}-guide-confirm-{tag}"), setup));
+                    for (step, page) in [
+                        ("place", Page::Place),
+                        (
+                            "return",
+                            Page::Check {
+                                id: 1,
+                                side: view_model::Side::Left,
+                                stage: ipc::TrialStage::Away,
+                                until: std::time::Instant::now()
+                                    + std::time::Duration::from_secs(60),
+                            },
+                        ),
+                        ("finish", Page::Done(view_model::Side::Top)),
+                    ] {
+                        let mut view = align.clone();
+                        view.pairing.guide = Some(Box::new(Guide {
+                            peer: LAPTOP.to_owned(),
+                            page,
+                        }));
+                        states.push((format!("{prefix}-guide-{step}-{tag}"), view));
+                    }
+                }
                 use view_model::alignment::Edit;
                 align.local(&Action::Align(Edit::Open("desk".into())));
                 align.local(&Action::Align(Edit::Mark(0, 0.73)));
@@ -1918,6 +1967,7 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             ipc::GuiFeature::Pointer as i32,
             ipc::GuiFeature::EdgeRules as i32,
             ipc::GuiFeature::DesktopControls as i32,
+            ipc::GuiFeature::CheckCrossing as i32,
         ],
         local_node_id: WORKSTATION.to_owned(),
         discovery_enabled: true,

@@ -4311,7 +4311,7 @@ impl Session {
         let topology = self
             .trial
             .as_ref()
-            .map(|trial| &trial.topology)
+            .and_then(|trial| trial.topology.as_ref())
             .or(self.topology.as_ref());
         let frame = self.edgefx.sample(topology, &self.node_id, position, now);
         self.send_edgefx(frame).await;
