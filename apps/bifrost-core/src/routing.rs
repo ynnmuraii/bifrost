@@ -378,7 +378,7 @@ pub const fn button_to_u32(button: MouseButton) -> u32 {
 
 /// What an incoming agent frame means for the loop.
 #[derive(Debug, Clone, PartialEq)]
-pub enum AgentSignal {
+pub enum AgentSignal<'a> {
     /// Feed the FSM.
     Fsm(fr::AgentEvent),
     /// A local condition the FSM models as `LocalInput`.
@@ -390,7 +390,7 @@ pub enum AgentSignal {
     /// has to know which display the step happened on to resolve it against the layout
     /// document. `input_model::InputEvent` carries no display id, so the wire event is
     /// what travels here and the session converts it for the `InputBatch` it forwards.
-    Captured(ipc::CapturedBatch),
+    Captured(&'a ipc::CapturedBatch),
     /// The agent's display set changed.
     Displays(ipc::DisplaysReport),
     /// A portal dialog is expected because no persisted grant was available.
@@ -605,7 +605,10 @@ impl AgentContext {
 }
 
 /// Interprets one agent frame.
-pub fn agent_signal(frame: &ipc::agent_frame::Msg, context: &mut AgentContext) -> AgentSignal {
+pub fn agent_signal<'a>(
+    frame: &'a ipc::agent_frame::Msg,
+    context: &mut AgentContext,
+) -> AgentSignal<'a> {
     use ipc::agent_frame::Msg;
     match frame {
         // `Ready` is the reply to `PrepareInject` when one is outstanding, and the
@@ -626,7 +629,7 @@ pub fn agent_signal(frame: &ipc::agent_frame::Msg, context: &mut AgentContext) -
             Some(lease_id) => AgentSignal::Fsm(fr::AgentEvent::CaptureReady { lease_id }),
             None => AgentSignal::Ignored,
         },
-        Msg::Captured(batch) => AgentSignal::Captured(batch.clone()),
+        Msg::Captured(batch) => AgentSignal::Captured(batch),
         Msg::PhysicalPressed(pressed) => AgentSignal::Fsm(fr::AgentEvent::PressedState {
             keys: pressed
                 .keys
@@ -796,7 +799,7 @@ pub fn agent_note(message: &ipc::agent_frame::Msg) -> Option<String> {
 }
 
 /// `SessionEvent` → the FSM's local input.
-pub fn session_signal(kind: i32) -> AgentSignal {
+pub fn session_signal(kind: i32) -> AgentSignal<'static> {
     match ipc::SessionEventKind::try_from(kind) {
         Ok(
             ipc::SessionEventKind::SessionEventSuspend | ipc::SessionEventKind::SessionEventLock,
@@ -1378,7 +1381,7 @@ mod tests {
             // The wire form is kept on purpose: the display id is what the edge trigger
             // needs and `input_model::InputEvent` has no room for it.
             AgentSignal::Captured(events) => {
-                let events = events.events;
+                let events = &events.events;
                 assert_eq!(events.len(), 1);
                 match events[0].ev.as_ref() {
                     Some(ipc::local_event::Ev::Key(key)) => {
@@ -1447,12 +1450,9 @@ mod tests {
             events: Vec::new(),
             hook_edges: None,
         };
-        let signal = agent_signal(
-            &ipc::agent_frame::Msg::Captured(batch.clone()),
-            &mut AgentContext::default(),
-        );
-        match signal {
-            AgentSignal::Captured(captured) => assert_eq!(captured, batch),
+        let message = ipc::agent_frame::Msg::Captured(batch.clone());
+        match agent_signal(&message, &mut AgentContext::default()) {
+            AgentSignal::Captured(captured) => assert_eq!(captured, &batch),
             other => panic!("expected captured activation, got {other:?}"),
         }
     }
@@ -2362,15 +2362,12 @@ mod input_safety_tests {
                 fr::TransitionRefusal::PhysicalStateUnknown,
             ),
         ] {
-            let signal = agent_signal(
-                &ipc::agent_frame::Msg::PhysicalPressed(ipc::PhysicalPressed {
-                    keys,
-                    buttons: Vec::new(),
-                    known,
-                }),
-                &mut context,
-            );
-            let AgentSignal::Fsm(event) = signal else {
+            let frame = ipc::agent_frame::Msg::PhysicalPressed(ipc::PhysicalPressed {
+                keys,
+                buttons: Vec::new(),
+                known,
+            });
+            let AgentSignal::Fsm(event) = agent_signal(&frame, &mut context) else {
                 panic!("snapshot was not decoded")
             };
             router.handle(1, fr::Input::Agent(event));

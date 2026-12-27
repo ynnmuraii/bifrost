@@ -56,24 +56,21 @@ pub fn is_motion(event: &InputEvent) -> bool {
 /// * consecutive **relative** deltas are summed (dropping one would lose movement);
 /// * a run never spans a non-motion event, and absolute and relative runs are not merged
 ///   with each other.
-pub fn coalesce_motion(events: Vec<InputEvent>) -> Vec<InputEvent> {
-    let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
-    for event in events {
-        match (out.last_mut(), event) {
-            (Some(InputEvent::PointerAbsolute(previous)), InputEvent::PointerAbsolute(next)) => {
-                *previous = next;
-            }
-            (
-                Some(InputEvent::PointerRelative { dx, dy }),
-                InputEvent::PointerRelative { dx: ndx, dy: ndy },
-            ) => {
-                *dx = dx.saturating_add(ndx);
-                *dy = dy.saturating_add(ndy);
-            }
-            (_, event) => out.push(event),
+pub fn coalesce_motion(mut events: Vec<InputEvent>) -> Vec<InputEvent> {
+    // dedup_by passes the later event first and retains the earlier slot.
+    events.dedup_by(|later, previous| match (later, previous) {
+        (InputEvent::PointerAbsolute(next), InputEvent::PointerAbsolute(last)) => {
+            *last = *next;
+            true
         }
-    }
-    out
+        (InputEvent::PointerRelative { dx: x, dy: y }, InputEvent::PointerRelative { dx, dy }) => {
+            *dx = dx.saturating_add(*x);
+            *dy = dy.saturating_add(*y);
+            true
+        }
+        _ => false,
+    });
+    events
 }
 
 /// Merges several already-contiguous motion batches into one event list.
@@ -83,17 +80,14 @@ pub fn merge_motion_batches(batches: Vec<Vec<InputEvent>>) -> Vec<InputEvent> {
 
 /// Splits an `InputBatch` into coalescible motion or guaranteed discrete/control vocabulary.
 pub fn outbound_of(message: fr::Message) -> Outbound {
-    match (&message, classify(&message)) {
+    match (classify(&message), message) {
         (
+            MessageClass::Motion,
             fr::Message::InputBatch {
                 lease_id, events, ..
             },
-            MessageClass::Motion,
-        ) => Outbound::Motion {
-            lease_id: *lease_id,
-            events: events.clone(),
-        },
-        _ => Outbound::Guaranteed(message),
+        ) => Outbound::Motion { lease_id, events },
+        (_, other) => Outbound::Guaranteed(other),
     }
 }
 

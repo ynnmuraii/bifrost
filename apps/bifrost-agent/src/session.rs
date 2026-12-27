@@ -630,7 +630,13 @@ async fn loop_forever<S: AsyncRead + AsyncWrite + Unpin>(
                         ).await?;
                     }
                 }
+                let event=if held_lease.source_kind==Some(input_model::CaptureKind::Remote) {
+                    drain_ready_motion(event,&mut batch,||backend.try_source_event())
+                } else {event};
                 if let Some(event) = event {
+                    if !batch.is_empty() && matches!(event,Event::HotkeyPressed{..}) {
+                        flush_captured(link,&mut batch,&mut at_edge,&mut activation,&mut last_capture_batch_log,now,backend.hook_edges()).await?;
+                    }
                     handle_backend_event(
                         link,
                         backend,
@@ -1988,6 +1994,25 @@ async fn flush_captured<S: AsyncRead + AsyncWrite + Unpin>(
     }))
     .await?;
     Ok(())
+}
+
+/// A burst never waits for another sample. Preserve intermediate positions for
+/// edge detection, stop at the first discrete event and yield to IPC every 32.
+fn drain_ready_motion(
+    mut event: Option<Event>,
+    batch: &mut Vec<LocalEvent>,
+    mut next: impl FnMut() -> Option<Event>,
+) -> Option<Event> {
+    while let Some(Event::Input(input @ input_model::InputEvent::PointerAbsolute(_))) = event {
+        if let Some(sample) = crate::events::to_local_event(&input, monotonic_us()) {
+            batch.push(sample);
+        }
+        if batch.len() >= 32 {
+            return None;
+        }
+        event = next();
+    }
+    event
 }
 
 /// Handles one backend event.
@@ -3703,6 +3728,46 @@ mod tests {
         assert_eq!(harness.clipboard.applied_version, 0);
         std::fs::write(dir.join("in.txt"), "remote").unwrap();
         assert!(harness.backend.clipboard_change().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn buffered_motion_is_bounded_and_stops_before_a_click_or_emergency() {
+        use input_model::{InputEvent, KeyState, MouseButton, Position};
+        let pointer = |x| {
+            Event::Input(InputEvent::PointerAbsolute(Position::new(
+                f64::from(x),
+                100.0,
+            )))
+        };
+        let click = InputEvent::Button {
+            button: MouseButton::Left,
+            state: KeyState::Down,
+        };
+        let mut input =
+            (0..35)
+                .map(pointer)
+                .chain([Event::Input(click), pointer(40), Event::Emergency]);
+        let mut batch = Vec::new();
+        assert!(drain_ready_motion(input.next(), &mut batch, || input.next()).is_none());
+        assert_eq!(batch.len(), 32);
+        assert!(
+            matches!(batch.last().and_then(backend::to_input_event),Some(InputEvent::PointerAbsolute(p)) if p.x==31.0)
+        );
+        batch.clear();
+        let edge = drain_ready_motion(input.next(), &mut batch, || input.next());
+        assert!(matches!(edge,Some(Event::Input(e)) if e==click));
+        assert_eq!(
+            batch
+                .iter()
+                .filter_map(backend::to_input_event)
+                .collect::<Vec<_>>(),
+            [32.0, 33.0, 34.0].map(|x| InputEvent::PointerAbsolute(Position::new(x, 100.0)))
+        );
+        batch.clear();
+        assert!(matches!(
+            drain_ready_motion(input.next(), &mut batch, || input.next()),
+            Some(Event::Emergency)
+        ));
     }
 
     #[cfg(target_os = "windows")]

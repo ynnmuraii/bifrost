@@ -1322,6 +1322,7 @@ impl Session {
         let step_log_rate = logging::LogRateLimit::new();
         let now = self.now_ms();
         let mut planned_wake_ms = self.next_deadline(now).max(now);
+        let mut next_input_snapshot = now;
         loop {
             self.observe_loop_wake(&mut planned_wake_ms);
             self.service_clock().await;
@@ -1380,6 +1381,8 @@ impl Session {
             self.observe_loop_wake(&mut planned_wake_ms);
             let step_started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
             let link_backlog = self.link_events.len();
+            let input_only = step.is_input_sample();
+            let before_focus = self.router.focus();
 
             match step {
                 Step::Link(None) => {
@@ -1486,9 +1489,15 @@ impl Session {
             self.publish_default_layout().await;
             self.service_trial();
             self.service_cues();
-            // Once per turn, and only what changed: the GUI's `Status` and, on a new revision,
-            // the document its editor works on.
-            self.publish_gui_state().await;
+            // A high-rate mouse must not rebuild the whole tray/map snapshot per sample.
+            // Focus changes and all control turns bypass the presentation cadence.
+            if !input_only
+                || before_focus != self.router.focus()
+                || self.now_ms() >= next_input_snapshot
+            {
+                self.publish_gui_state().await;
+                next_input_snapshot = self.now_ms().saturating_add(32);
+            }
             let elapsed = step_started.map_or(Duration::ZERO, |start| start.elapsed());
             if elapsed >= Duration::from_millis(25)
                 && tracing::enabled!(tracing::Level::DEBUG)
@@ -3959,13 +3968,24 @@ impl Session {
                         );
                     }
                 }
-                if let Some(lease) = self.router.lease().source() {
-                    if lease.state == fr::SourceState::Remote {
-                        self.input_diagnostics.for_lease(lease.lease_id);
-                        self.input_diagnostics.hook = batch.hook_edges;
-                        for event in batch.events.iter().filter_map(routing::input_event_of) {
-                            self.input_diagnostics.captured.record(&event);
-                        }
+                if let Some(lease) = self
+                    .router
+                    .lease()
+                    .source()
+                    .filter(|lease| lease.is_active())
+                {
+                    self.input_diagnostics.for_lease(lease.lease_id);
+                    self.input_diagnostics.hook = batch.hook_edges;
+                    // Pointer samples never enter the pressed / wheel edge counters.
+                    for event in batch
+                        .events
+                        .iter()
+                        .filter(|event| {
+                            !matches!(event.ev, Some(protocol::ipc::local_event::Ev::Pointer(_)))
+                        })
+                        .filter_map(routing::input_event_of)
+                    {
+                        self.input_diagnostics.captured.record(&event);
                     }
                 }
                 if batch.at_edge {
@@ -4109,6 +4129,11 @@ impl Session {
             self.local_pointer = Some(position.clone());
             if remote {
                 self.track_remote(motion, diagnostic).await;
+                // Remaining samples are in the old virtual coordinate system.
+                // They cannot replace the local return point or jump to the next peer.
+                if self.remote_node.is_none() {
+                    break;
+                }
             } else {
                 self.track_local(position, motion).await;
             }
@@ -4537,7 +4562,11 @@ impl Session {
             self.seed_remote_input_position();
             self.track_pointer(segment, diagnostic).await;
             // A crossing may end the lease halfway through the capture batch.
-            if before.is_none() || before != self.remote_input_lease() {
+            if before != self.remote_input_lease() {
+                self.report_input_flow(false, segment.len());
+                return;
+            }
+            if before.is_none() {
                 self.report_input_flow(false, segment.len());
                 continue;
             }
@@ -5643,6 +5672,23 @@ enum Step {
     PendingResolution(Option<PendingResolution>),
     Audio(bool),
     Tick,
+}
+
+impl Step {
+    fn is_input_sample(&self) -> bool {
+        matches!(
+            self,
+            Self::Agent(Ok(protocol::ipc::AgentFrame {
+                msg: Some(Msg::Captured(_) | Msg::InjectResult(_) | Msg::PhysicalPressed(_)),
+                ..
+            })) | Self::Link(Some(LinkEvent::Message {
+                message: transport::convert::Inbound::Focus(
+                    fr::Message::InputBatch { .. } | fr::Message::InjectAck { .. }
+                ),
+                ..
+            }))
+        )
+    }
 }
 
 /// What one control request produced.

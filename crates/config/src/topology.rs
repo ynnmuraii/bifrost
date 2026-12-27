@@ -290,7 +290,7 @@ fn endpoint(config: &EndpointConfig, node: geometry::NodeId) -> geometry::Endpoi
     }
     geometry::Endpoint::new(
         node,
-        geometry::DisplayId::new(config.display.clone()),
+        geometry::DisplayId::new(config.display.as_str()),
         config.edge.to_geometry(),
         geometry::Segment::new(config.start, config.end),
     )

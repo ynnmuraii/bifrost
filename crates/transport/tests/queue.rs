@@ -146,6 +146,34 @@ fn absolute_positions_collapse_to_the_last_and_relative_deltas_sum() {
 }
 
 #[test]
+fn high_polling_rate_preserves_signed_displacement_and_the_last_point_before_each_edge() {
+    let mut events = Vec::new();
+    let mut expected = Vec::new();
+    for group in 0..1000 {
+        for _ in 0..8 {
+            events.push(rel(-3, 4));
+        }
+        let anchor = f64::from(group);
+        events.extend([abs(anchor, 0.0), abs(anchor, 0.25), abs(anchor, 0.75)]);
+        let edge = match group % 4 {
+            0 => InputEvent::Scroll { h120: -30, v120: 0 },
+            1 => InputEvent::Button {
+                button: MouseButton::Left,
+                state: KeyState::Down,
+            },
+            2 => InputEvent::Scroll { h120: 0, v120: 15 },
+            _ => InputEvent::Button {
+                button: MouseButton::Left,
+                state: KeyState::Up,
+            },
+        };
+        events.push(edge);
+        expected.extend([rel(-24, 32), abs(anchor, 0.75), edge]);
+    }
+    assert_eq!(coalesce_motion(events), expected);
+}
+
+#[test]
 fn relative_sums_saturate_instead_of_wrapping() {
     // Dropping a delta would lose movement, and wrapping would move the cursor the wrong
     // way, so the sum saturates.

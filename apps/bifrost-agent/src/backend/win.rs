@@ -624,8 +624,7 @@ impl Win {
             .collect()
     }
 
-    pub async fn next_event(&mut self) -> Option<Event> {
-        self.report_capture_stats(false);
+    pub(super) fn try_source_event(&mut self) -> Option<Event> {
         if self.pending_source_seed {
             self.pending_source_seed = false;
             if let Some(event) = self
@@ -664,6 +663,14 @@ impl Win {
                 }
                 return motion.normalize(mode, event).map(Event::Input);
             }
+        }
+        None
+    }
+
+    pub async fn next_event(&mut self) -> Option<Event> {
+        self.report_capture_stats(false);
+        if let Some(event) = self.try_source_event() {
+            return Some(event);
         }
         if let Some((detector, capture)) = &mut self.detector {
             match capture.try_recv() {

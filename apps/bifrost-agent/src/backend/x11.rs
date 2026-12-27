@@ -495,7 +495,7 @@ impl X11 {
             .collect()
     }
 
-    pub async fn next_event(&mut self) -> Option<Event> {
+    pub(super) fn try_source_event(&mut self) -> Option<Event> {
         if let Some(event) = self.pending_hotkeys.pop_front() {
             return Some(event);
         }
@@ -523,6 +523,13 @@ impl X11 {
                     })
                 }
             }
+        }
+        None
+    }
+
+    pub async fn next_event(&mut self) -> Option<Event> {
+        if let Some(event) = self.try_source_event() {
+            return Some(event);
         }
         if let Some((detector, capture)) = &mut self.detector {
             match capture.next_event(Some(Duration::ZERO)) {

@@ -803,18 +803,11 @@ impl LinkHandle {
             Ok(overwritten) => {
                 self.dropped_motion
                     .fetch_add(overwritten, Ordering::Relaxed);
-                self.metrics
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .increment(Counter::MotionOverwritten, overwritten);
-                self.metrics
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .increment(Counter::Coalesced, overwritten);
-                self.metrics
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .increment(Counter::QueueHighWater, self.queue.depth() as u64);
+                let depth = self.queue.depth() as u64;
+                let mut metrics = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+                metrics.increment(Counter::MotionOverwritten, overwritten);
+                metrics.increment(Counter::Coalesced, overwritten);
+                metrics.increment(Counter::QueueHighWater, depth);
                 Ok(())
             }
             Err(error) => self.admit(Err(error)),
@@ -935,10 +928,11 @@ impl LinkHandle {
             Ok(overwritten) => {
                 self.dropped_motion
                     .fetch_add(overwritten, Ordering::Relaxed);
+                let depth = self.queue.depth() as u64;
                 let mut metrics = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
                 metrics.increment(Counter::MotionOverwritten, overwritten);
                 metrics.increment(Counter::Coalesced, overwritten);
-                metrics.increment(Counter::QueueHighWater, self.queue.depth() as u64);
+                metrics.increment(Counter::QueueHighWater, depth);
                 for _ in 0..sample_count {
                     metrics.unknown(Stage::CaptureToEnqueue);
                 }

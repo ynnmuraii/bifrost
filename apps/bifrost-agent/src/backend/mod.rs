@@ -783,6 +783,17 @@ impl Backend {
         }
     }
 
+    /// Already-buffered source samples only. Never wait for the next polling tick.
+    pub(crate) fn try_source_event(&mut self) -> Option<Event> {
+        match self {
+            #[cfg(windows)]
+            Backend::Win(backend) => backend.try_source_event(),
+            #[cfg(target_os = "linux")]
+            Backend::X11(backend) => backend.try_source_event(),
+            _ => None,
+        }
+    }
+
     /// The next captured event, if any.
     ///
     /// Always returns within a few milliseconds so the session loop stays one

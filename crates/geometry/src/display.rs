@@ -12,6 +12,7 @@
 //!   never applied implicitly.
 
 use core::fmt;
+use std::sync::Arc;
 
 /// Tolerance for geometric comparisons, in logical units.
 pub const GEOMETRY_EPSILON: f64 = 1e-6;
@@ -58,11 +59,11 @@ impl fmt::Display for NodeId {
 /// Stable means: it survives reconnects and re-layouts (an EDID hash or a
 /// connector name), it is *not* an index.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct DisplayId(String);
+pub struct DisplayId(Arc<str>);
 
 impl DisplayId {
     /// Wraps a stable identifier.
-    pub fn new(id: impl Into<String>) -> Self {
+    pub fn new(id: impl Into<Arc<str>>) -> Self {
         Self(id.into())
     }
 
@@ -74,13 +75,13 @@ impl DisplayId {
 
 impl From<&str> for DisplayId {
     fn from(id: &str) -> Self {
-        Self(id.to_owned())
+        Self::new(id)
     }
 }
 
 impl From<String> for DisplayId {
     fn from(id: String) -> Self {
-        Self(id)
+        Self::new(id)
     }
 }
 

@@ -864,7 +864,7 @@ pub fn display_from_ipc(info: &ipc::DisplayInfo) -> Option<Display> {
         return None;
     }
     Some(Display {
-        id: DisplayId::new(info.id.clone()),
+        id: DisplayId::new(info.id.as_str()),
         logical_bounds: logical,
         native_bounds: native,
         rotation: Rotation::from_degrees(u16::try_from(info.rotation).unwrap_or(0))
@@ -920,7 +920,7 @@ pub fn display_from_wire(display: &wire::Display) -> Option<Display> {
         return None;
     }
     Some(Display {
-        id: DisplayId::new(display.id.clone()),
+        id: DisplayId::new(display.id.as_str()),
         logical_bounds: logical,
         native_bounds: native,
         rotation: Rotation::from_degrees(u16::try_from(display.rotation_degrees).unwrap_or(0))
