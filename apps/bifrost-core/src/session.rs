@@ -583,6 +583,7 @@ pub struct Session {
     hotkey_status: Vec<protocol::ipc::HotkeyBinding>,
     hotkey_pending: Option<hotkeys::Pending>,
     hotkey_queue: std::collections::VecDeque<crate::gui::Request>,
+    next_clipboard_panel_ms: u64,
     /// The edge-effect frames for the agent's overlay (rate-limited, ~30 Hz).
     edgefx: crate::edgefx::Emitter,
     /// The layout document's revision discipline (KVM-072): CAS, floor, pending.
@@ -868,6 +869,7 @@ impl Session {
             hotkey_status: Vec::new(),
             hotkey_pending: None,
             hotkey_queue: std::collections::VecDeque::new(),
+            next_clipboard_panel_ms: 0,
             edgefx: crate::edgefx::Emitter::new(true),
             layout_state,
             applied_wire: None,

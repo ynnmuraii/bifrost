@@ -15,11 +15,12 @@ pub enum HotkeyAction {
     GameGuardToggle,
     FindCursor,
     ArmEdge,
+    QuickClipboard,
 }
 
 impl HotkeyAction {
     /// Registration slots are in IPC order. Slot zero is always the autonomous release.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::EmergencyRelease,
         Self::SwitchNext,
         Self::ReturnLocal,
@@ -27,6 +28,7 @@ impl HotkeyAction {
         Self::GameGuardToggle,
         Self::FindCursor,
         Self::ArmEdge,
+        Self::QuickClipboard,
     ];
     pub const LEGACY_COUNT: usize = 5;
 
@@ -40,6 +42,7 @@ impl HotkeyAction {
             Self::GameGuardToggle => Wire::GameGuardToggle,
             Self::FindCursor => Wire::FindCursor,
             Self::ArmEdge => Wire::ArmEdge,
+            Self::QuickClipboard => Wire::QuickClipboard,
         }
     }
 
@@ -59,6 +62,7 @@ impl HotkeyAction {
             Self::GameGuardToggle => "game_guard_toggle",
             Self::FindCursor => "find_cursor",
             Self::ArmEdge => "arm_edge",
+            Self::QuickClipboard => "quick_clipboard",
         }
     }
 
@@ -71,6 +75,7 @@ impl HotkeyAction {
             Self::GameGuardToggle => "input.hotkeys.game_guard_toggle",
             Self::FindCursor => "input.hotkeys.find_cursor",
             Self::ArmEdge => "input.hotkeys.arm_edge",
+            Self::QuickClipboard => "input.hotkeys.quick_clipboard",
         }
     }
 }
@@ -88,6 +93,8 @@ pub struct HotkeyBindings {
     pub find_cursor: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub arm_edge: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub quick_clipboard: String,
 }
 
 impl Default for HotkeyBindings {
@@ -100,6 +107,7 @@ impl Default for HotkeyBindings {
             game_guard_toggle: "Ctrl+Alt+Shift+G".to_owned(),
             find_cursor: String::new(),
             arm_edge: String::new(),
+            quick_clipboard: String::new(),
         }
     }
 }
@@ -114,6 +122,7 @@ impl HotkeyBindings {
             HotkeyAction::GameGuardToggle => &self.game_guard_toggle,
             HotkeyAction::FindCursor => &self.find_cursor,
             HotkeyAction::ArmEdge => &self.arm_edge,
+            HotkeyAction::QuickClipboard => &self.quick_clipboard,
         }
     }
 
@@ -126,6 +135,7 @@ impl HotkeyBindings {
             HotkeyAction::GameGuardToggle => &mut self.game_guard_toggle,
             HotkeyAction::FindCursor => &mut self.find_cursor,
             HotkeyAction::ArmEdge => &mut self.arm_edge,
+            HotkeyAction::QuickClipboard => &mut self.quick_clipboard,
         } = chord;
     }
 

@@ -44,6 +44,7 @@ mod core_exit;
 pub mod gui_settings;
 pub mod headless_update;
 pub mod map;
+mod quick;
 mod quiet;
 mod system_look;
 pub mod ui;
@@ -66,8 +67,11 @@ pub const TITLE: &str = "Bifrost";
 /// after the `gui` token. Start the client and resolve the window settings before
 /// creating the native surface so the first frame uses the saved geometry.
 pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
-    let (updated, background) = startup_flags(&mut args);
+    let (updated, background, clipboard) = startup_flags(&mut args);
     let paths = view_model::CliArgs::parse(&args);
+    if clipboard {
+        return quick::run(paths);
+    }
     init_logging(&paths);
     let tray_args: Vec<std::ffi::OsString> = paths.flags().into_iter().map(Into::into).collect();
     let login = if background {
@@ -236,7 +240,8 @@ mod tests {
     }
 }
 
-fn startup_flags(args: &mut Vec<String>) -> (bool, bool) {
+fn startup_flags(args: &mut Vec<String>) -> (bool, bool, bool) {
+    let mut clipboard = false;
     let mut updated = false;
     let mut background = false;
     let mut value = false;
@@ -247,6 +252,7 @@ fn startup_flags(args: &mut Vec<String>) -> (bool, bool) {
         match arg.as_str() {
             "--updated" => updated = true,
             "--login" | "--tray" => background = true,
+            "--clipboard" => clipboard = true,
             other => {
                 value = config::PATH_FLAGS.contains(&other);
                 return true;
@@ -254,7 +260,11 @@ fn startup_flags(args: &mut Vec<String>) -> (bool, bool) {
         }
         false
     });
-    (updated, background && !updated)
+    (
+        updated,
+        background && !updated,
+        clipboard && !updated && !background,
+    )
 }
 
 #[cfg(test)]
@@ -262,25 +272,36 @@ mod startup_tests {
     #[test]
     fn quiet_flags_never_eat_a_path_or_hide_an_update_restart() {
         let mut path = vec!["--root".into(), "--tray".into()];
-        assert_eq!(super::startup_flags(&mut path), (false, false));
+        assert_eq!(super::startup_flags(&mut path), (false, false, false));
         assert_eq!(path, ["--root", "--tray"]);
         let mut args = vec!["--tray".into(), "--root=office".into()];
-        assert_eq!(super::startup_flags(&mut args), (false, true));
+        assert_eq!(super::startup_flags(&mut args), (false, true, false));
         assert_eq!(args, ["--root=office"]);
         args.extend(["--login".into(), "--updated".into()]);
-        assert_eq!(super::startup_flags(&mut args), (true, false));
+        assert_eq!(super::startup_flags(&mut args), (true, false, false));
         assert_eq!(args, ["--root=office"]);
+    }
+
+    #[test]
+    fn panel_is_an_explicit_role_not_a_path_component_or_login_window() {
+        let mut args = vec!["--root".into(), "--clipboard".into()];
+        assert_eq!(super::startup_flags(&mut args), (false, false, false));
+        args.push("--clipboard".into());
+        assert_eq!(super::startup_flags(&mut args), (false, false, true));
+        assert_eq!(args, ["--root", "--clipboard"]);
+        args.extend(["--login".into(), "--clipboard".into()]);
+        assert_eq!(super::startup_flags(&mut args), (false, true, false));
     }
 
     #[test]
     fn login_is_explicit_and_not_forwarded_to_restarts() {
         let mut manual = vec!["--root".into(), "scratch folder".into()];
-        assert_eq!(super::startup_flags(&mut manual), (false, false));
+        assert_eq!(super::startup_flags(&mut manual), (false, false, false));
         let mut login = vec!["--login".into(), "--root".into(), "scratch folder".into()];
-        assert_eq!(super::startup_flags(&mut login), (false, true));
+        assert_eq!(super::startup_flags(&mut login), (false, true, false));
         assert_eq!(login, manual);
         login.push("--updated".into());
-        assert_eq!(super::startup_flags(&mut login), (true, false));
+        assert_eq!(super::startup_flags(&mut login), (true, false, false));
         assert_eq!(login, manual);
     }
 }

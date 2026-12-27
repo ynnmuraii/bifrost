@@ -738,6 +738,11 @@ fn clipboard_history_copy_acknowledgment_is_local_and_localized() {
         vm.outcome.as_ref().unwrap().text,
         ui_text::text(ui_text::Lang::En, ui_text::Key::TheTextIsCopied),
     );
+    // A following failure must not be announced as the previous confirmed item.
+    vm.local(&Action::CopyClipboardHistory(5));
+    let id = vm.begin_request(Request::CopyClipboardHistory, Instant::now());
+    verdict(&mut vm, id, Some("CLIPBOARD_SUPERSEDED"));
+    assert!(!vm.outcome.as_ref().unwrap().is_success());
 }
 
 /// The «служба не запущена» banner: one button, and the wait it belongs to.

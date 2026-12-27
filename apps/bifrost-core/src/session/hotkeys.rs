@@ -213,6 +213,33 @@ impl Session {
     pub(super) async fn dispatch_hotkey(&mut self, action: i32) {
         match ipc::HotkeyAction::try_from(action) {
             Ok(ipc::HotkeyAction::FindCursor) => self.find_cursor(None).await,
+            Ok(ipc::HotkeyAction::QuickClipboard)
+                if !self.hotkeys.quick_clipboard.is_empty()
+                    && self.router.focus() == fr::FocusState::Local
+                    && self.now_ms() >= self.next_clipboard_panel_ms =>
+            {
+                self.next_clipboard_panel_ms = self.now_ms().saturating_add(500);
+                let paths = self.paths.clone();
+                // No text, addresses or results in argv. A launched child attaches
+                // to this same service and cannot grant clipboard sharing.
+                tokio::task::spawn_blocking(move || {
+                    let mut flags = Vec::new();
+                    for (flag, dir) in [
+                        ("--config-dir", Some(paths.config_dir())),
+                        ("--data-dir", Some(paths.data_dir())),
+                        ("--state-dir", Some(paths.state_dir())),
+                        ("--runtime-dir", paths.runtime_dir()),
+                    ] {
+                        if let Some(dir) = dir {
+                            flags.push(flag.into());
+                            flags.push(dir.as_os_str().to_owned());
+                        }
+                    }
+                    if let Err(error) = bifrost_desktop::show_clipboard(&flags) {
+                        tracing::warn!(%error,"cannot open clipboard panel");
+                    }
+                });
+            }
             Ok(ipc::HotkeyAction::ArmEdge) if !self.hotkeys.arm_edge.is_empty() => {
                 self.edges.released_chord(self.now_ms())
             }

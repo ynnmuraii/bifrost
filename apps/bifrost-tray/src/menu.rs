@@ -14,6 +14,7 @@ pub(crate) enum Action {
     /// A peer id or the empty string for Local. Never toggle a stale lease.
     Switch(String),
     Claim,
+    QuickClipboard,
     DisableClipboard,
     PauseClipboard(u32),
     FindCursor,
@@ -87,6 +88,7 @@ pub(crate) fn items(
         {
             items.push(item(Key::FindCursor, Some(Action::FindCursor)));
         }
+        items.push(item(Key::QuickClipboard, Some(Action::QuickClipboard)));
         if workspace.can_pause_clipboard() {
             if let Some(label) = workspace.clipboard_pause_note(lang) {
                 items.push(Item {

@@ -103,6 +103,51 @@ struct Fit {
     position: Option<[i32; 2]>,
 }
 
+pub(crate) const PANEL_SIZE: [f32; 2] = [492., 438.];
+
+impl Screen {
+    fn panel_fit(self, cursor: [i32; 2]) -> ([i32; 2], [u32; 2]) {
+        let logical = |n: f32| (f64::from(n) * self.scale).round() as u32;
+        let mut position = [0; 2];
+        let mut size = [0; 2];
+        for i in 0..2 {
+            let margin = logical(if i == 0 { 10. } else { 44. }).min(self.size[i] / 5);
+            let space = self.size[i] - 2 * margin;
+            size[i] = logical(PANEL_SIZE[i]).min(space);
+            let low = self.origin[i].saturating_add(margin as i32);
+            let high = low.saturating_add((space - size[i]) as i32);
+            let offset = logical(14.) as i32;
+            let near = cursor[i].saturating_add(offset);
+            let far = cursor[i]
+                .saturating_sub(offset)
+                .saturating_sub(size[i] as i32);
+            position[i] = if near <= high { near } else { far }.clamp(low, high);
+        }
+        (position, size)
+    }
+}
+
+pub(crate) fn position_panel(window: &Window) {
+    if window.outer_position().is_err() {
+        return;
+    }
+    let Some(point) = bifrost_desktop::cursor_position() else {
+        return;
+    };
+    let Some(screen) = window
+        .available_monitors()
+        .map(Screen::from)
+        .find(|m| m.contains(point))
+    else {
+        return;
+    };
+    let ([x, y], [w, h]) = screen.panel_fit(point);
+    window.set_outer_position(PhysicalPosition::new(x, y));
+    if window.inner_size() != PhysicalSize::new(w, h) {
+        let _ = window.request_inner_size(PhysicalSize::new(w, h));
+    }
+}
+
 /// Called before the first paint. Wayland placement belongs to the compositor.
 pub(crate) fn restore(window: &Window, saved: Option<Placement>) {
     let screen = saved
@@ -174,6 +219,24 @@ pub(crate) fn observe(ctx: &egui::Context, last: Option<Placement>) -> Option<Pl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_panel_stays_on_the_pointer_display_at_each_corner_and_scale() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let screen = Screen {
+                origin: [-1280, -120],
+                size: [1280, 720],
+                scale,
+            };
+            for x in [-1280, -640, -1] {
+                for y in [-120, 240, 599] {
+                    let (p, size) = screen.panel_fit([x, y]);
+                    assert!(screen.contains(p));
+                    assert!(screen.contains([p[0] + size[0] as i32 - 1, p[1] + size[1] as i32 - 1]));
+                }
+            }
+        }
+    }
 
     #[test]
     fn negative_monitors_restore_in_physical_space_and_removed_displays_recover_onscreen() {

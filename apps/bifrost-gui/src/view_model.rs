@@ -1004,6 +1004,7 @@ pub struct ViewModel {
     pub clipboard_history: Vec<ipc::ClipboardHistoryEntry>,
     /// IDs only. Query text is owned by the open panel, not by the model or settings.
     pub(crate) history_matches: Option<Vec<u64>>,
+    pub(crate) clipboard_copy_confirmed: bool,
     /// The last finished operation, shown as a toast until [`TOAST_FOR`] runs out.
     pub outcome: Option<Outcome>,
     /// The shared Appearance modal is open; `modal` is empty while this flag is set.
@@ -1095,6 +1096,7 @@ impl ViewModel {
             app_versions: Default::default(),
             clipboard_history: Vec::new(),
             history_matches: None,
+            clipboard_copy_confirmed: false,
             outcome: None,
             appearance_open: false,
             flash: None,
@@ -2191,6 +2193,9 @@ impl ViewModel {
                 self.set_outcome(Outcome::info(text(lang, Key::ClipboardCopyQueued)));
                 return;
             }
+            if request == Request::CopyClipboardHistory {
+                self.clipboard_copy_confirmed = true;
+            }
             let line = success_text(lang, request);
             // A toggle shows its own state; a sentence under it says nothing new.
             if !matches!(
@@ -2880,6 +2885,7 @@ impl ViewModel {
                 self.pairing.expanded = true;
             }
             Action::SearchHistory(_) => self.history_matches = None,
+            Action::CopyClipboardHistory(_) => self.clipboard_copy_confirmed = false,
             Action::SetClipboard(enabled) => self.settings.clipboard_pending = Some(*enabled),
             Action::SetClipboardImages(enabled) => {
                 self.settings.clipboard_images_pending = Some(*enabled);
@@ -3847,6 +3853,10 @@ impl Bridge {
     /// the *next* pass — which is why the window asks for one immediately instead of waiting
     /// out its own repaint interval.
     pub fn pump(&mut self) -> bool {
+        self.pump_for(false)
+    }
+
+    pub(crate) fn pump_for(&mut self, clipboard_only: bool) -> bool {
         let mut arrived = false;
         for event in self.client.drain() {
             arrived = true;
@@ -3856,6 +3866,14 @@ impl Bridge {
                     pid,
                     unit,
                 } => {
+                    if clipboard_only {
+                        self.view.on_connected(&endpoint);
+                        let now = Instant::now();
+                        let id = self.view.begin_request(Request::GetStatus, now);
+                        self.send_request(id, Msg::GetStatus(ipc::GetStatus {}));
+                        self.dispatch(Action::RefreshClipboardHistory, now);
+                        continue;
+                    }
                     // systemd Restart= may already have supplied the replacement.
                     if self.restart_wait.is_some()
                         && self.restart_unit.is_some()
@@ -3878,9 +3896,26 @@ impl Bridge {
                     self.dispatch(Action::Refresh, Instant::now());
                 }
                 GuiEvent::Disconnected { why } => {
+                    if clipboard_only && self.view.connection.is_connected() {
+                        self.view.settings.quit_desktop = true;
+                    }
                     self.view.on_disconnected(why);
                 }
                 GuiEvent::Frame(frame) => {
+                    if clipboard_only
+                        && !matches!(
+                            frame.msg,
+                            Some(
+                                Msg::Status(_)
+                                    | Msg::ClipboardHistory(_)
+                                    | Msg::ClipboardMatches(_)
+                                    | Msg::OpResult(_)
+                                    | Msg::QuitDesktop(_)
+                            )
+                        )
+                    {
+                        continue;
+                    }
                     self.view.apply(*frame);
                     self.send_outgoing();
                 }

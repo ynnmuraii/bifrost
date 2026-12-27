@@ -169,6 +169,9 @@ fn bindings_round_trip_and_action_access() {
     bindings.set(HotkeyAction::ArmEdge, "Ctrl+Super+F".into());
     assert!(bindings.validate().is_err());
     bindings.set(HotkeyAction::ArmEdge, "Super+Ctrl+E".into());
+    bindings.set(HotkeyAction::QuickClipboard, "Ctrl+Super+E".into());
+    assert!(bindings.validate().is_err());
+    bindings.set(HotkeyAction::QuickClipboard, "Ctrl+Super+V".into());
     bindings.validate().unwrap();
     let text = toml::to_string(&bindings).unwrap();
     assert_eq!(toml::from_str::<HotkeyBindings>(&text).unwrap(), bindings);

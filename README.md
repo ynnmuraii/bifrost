@@ -249,6 +249,8 @@ For routed input, capable peers acknowledge application before the first press i
 
 If ownership changes while a clipboard-follow delivery is being requested, the former owner is refused and the current item can be requested again on a later entry.
 
+**Quick clipboard:** open it from the tray, assign an optional shortcut under **Keys → Quick clipboard**, or run `bifrost gui --clipboard` while the service is running. The shortcut opens a small history panel when input is local. On Windows and X11 it opens next to the pointer, on Wayland the compositor places it. It does not open the main window, start a service or enable sharing. Enter copies plain text and closes the panel once the OS confirms the copy. Paste in the desired app. Esc or moving focus away dismisses the panel.
+
 **Search history:** press Ctrl+F in **Clipboard** and type part of a text or computer name. Search covers the full text, not just the preview, and ignores case. Use Up/Down to select a result and Enter to copy it. Search runs locally, returns only matching item numbers and never sends the query to a peer. History contains at most 30 text entries, in memory for this session only.
 
 **Copy** in clipboard history puts the full plain text on this computer only. Bifrost waits for the system clipboard to accept it before reporting success. Paste it in your chosen app; Bifrost does not send keystrokes to whatever window happens to have focus. If a write cannot be confirmed, check the clipboard before pasting.

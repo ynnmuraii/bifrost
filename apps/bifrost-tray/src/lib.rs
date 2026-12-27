@@ -268,6 +268,12 @@ async fn worker(
 fn offline_action(action: Option<Action>, flags: &[OsString]) -> bool {
     match action {
         None | Some(Action::Exit) => true,
+        Some(Action::QuickClipboard) => {
+            if let Err(error) = bifrost_desktop::show_clipboard(flags) {
+                eprintln!("bifrost tray: {error}");
+            }
+            false
+        }
         Some(action @ (Action::Open | Action::OpenAudioPlayer | Action::OpenAudioSettings)) => {
             let mut launch = flags.to_vec();
             if let Some((argument, destination)) = navigation(&action) {

@@ -77,6 +77,24 @@ fn two_isolated_x_servers_confirm_guides_without_a_lease_then_find_the_active_po
     assert!(
         matches!(left.request(assign("")),Msg::HotkeysResult(r) if r.success && r.bindings.iter().any(|b|b.action==find_id && b.chord.is_empty() && !b.available))
     );
+    let quick = ipc::HotkeyAction::QuickClipboard as i32;
+    for chord in ["Ctrl+Alt+J", ""] {
+        let result = left.request(Msg::SetHotkey(ipc::SetHotkey {
+            action: quick,
+            chord: chord.into(),
+        }));
+        assert!(
+            matches!(result,Msg::HotkeysResult(r) if r.success && r.bindings.iter().any(|b|b.action==quick && b.available!=chord.is_empty()))
+        );
+        assert_eq!(
+            config::Config::load(h.a.root.join("config/config.toml"))
+                .unwrap()
+                .input
+                .hotkeys
+                .quick_clipboard,
+            chord
+        );
+    }
     // AgentReady can precede both desktop manifests. A live mTLS connection alone
     // is not yet a pair of displays that the owner can arrange.
     let ready = |doc: &ipc::TopologyDoc| {

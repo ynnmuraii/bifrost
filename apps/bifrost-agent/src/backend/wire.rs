@@ -73,6 +73,7 @@ mod hotkey_tests {
         }
         wire.truncate(config::HotkeyAction::LEGACY_COUNT);
         assert!(hotkeys_from_wire(&wire).unwrap().find_cursor.is_empty());
+        assert!(hotkeys_from_wire(&wire).unwrap().quick_clipboard.is_empty());
         wire.push(wire[0].clone());
         assert!(hotkeys_from_wire(&wire).is_err());
         wire.pop();

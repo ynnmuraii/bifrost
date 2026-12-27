@@ -118,6 +118,7 @@ fn shortcut_action(id: &str) -> Option<config::HotkeyAction> {
         "game_guard_toggle" => Some(HotkeyAction::GameGuardToggle),
         "find_cursor" => Some(HotkeyAction::FindCursor),
         "arm_edge" => Some(HotkeyAction::ArmEdge),
+        "quick_clipboard" => Some(HotkeyAction::QuickClipboard),
         _ => None,
     }
 }
@@ -161,6 +162,11 @@ async fn register_shortcuts(
             "arm_edge",
             "Bifrost: allow an edge crossing",
             &bindings.arm_edge,
+        ),
+        (
+            "quick_clipboard",
+            "Bifrost: open clipboard history",
+            &bindings.quick_clipboard,
         ),
     ];
     let requested: Vec<_> = requested
@@ -1664,6 +1670,7 @@ mod activation_tests {
             ("game_guard_toggle", HotkeyAction::GameGuardToggle),
             ("find_cursor", HotkeyAction::FindCursor),
             ("arm_edge", HotkeyAction::ArmEdge),
+            ("quick_clipboard", HotkeyAction::QuickClipboard),
         ] {
             assert_eq!(shortcut_action(id), Some(action));
         }

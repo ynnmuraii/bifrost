@@ -517,6 +517,7 @@ enum HotkeyAction {
   HOTKEY_ACTION_GAME_GUARD_TOGGLE = 5;
   HOTKEY_ACTION_FIND_CURSOR = 6;
   HOTKEY_ACTION_ARM_EDGE = 7;
+  HOTKEY_ACTION_QUICK_CLIPBOARD = 8;
 }
 message HotkeyBinding {
   HotkeyAction action = 1;

@@ -183,6 +183,7 @@ impl X11 {
             game_guard_toggle: String::new(),
             find_cursor: String::new(),
             arm_edge: String::new(),
+            quick_clipboard: String::new(),
         })?;
         Ok(backend)
     }

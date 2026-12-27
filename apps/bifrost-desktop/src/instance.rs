@@ -49,6 +49,23 @@ pub fn acquire_launcher() -> io::Result<InstanceOutcome> {
     acquire_named(Role::Gui, "bifrost-launcher", false)
 }
 
+const CLIPBOARD_WINDOW: &str = "bifrost-clipboard";
+
+/// The panel has no main window, service or tray of its own.
+pub fn acquire_clipboard() -> io::Result<InstanceOutcome> {
+    acquire_named(Role::Gui, CLIPBOARD_WINDOW, true)
+}
+
+pub fn show_clipboard(flags: &[OsString]) -> io::Result<()> {
+    if platform::signal_role(CLIPBOARD_WINDOW, Role::Gui).is_ok() {
+        return Ok(());
+    }
+    let mut args = Vec::with_capacity(flags.len() + 1);
+    args.push(OsString::from("--clipboard"));
+    args.extend_from_slice(flags);
+    spawn_role(Role::Gui, &args)
+}
+
 fn acquire_named(role: Role, namespace: &str, signal: bool) -> io::Result<InstanceOutcome> {
     match platform::acquire(role, namespace)? {
         Some(platform) => Ok(InstanceOutcome::Started(InstanceGuard {

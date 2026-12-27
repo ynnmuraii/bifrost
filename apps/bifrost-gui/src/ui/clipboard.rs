@@ -24,8 +24,120 @@ pub struct HistoryPanel {
 }
 
 impl HistoryPanel {
+    /// The small window deliberately has no configuration, pairing or remote input controls.
+    pub(crate) fn panel(
+        &mut self,
+        ui: &mut Ui,
+        pal: &Palette,
+        vm: &ViewModel,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        let lang = vm.look.language;
+        let mut close = !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let rect = ui.ctx().content_rect();
+        ui.painter().rect(
+            rect,
+            0.,
+            pal.bg,
+            egui::Stroke::new(1., pal.line),
+            egui::StrokeKind::Inside,
+        );
+        let mut panel = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("quick-panel")
+                .max_rect(rect.shrink(16.)),
+        );
+        let page = &mut panel;
+        page.spacing_mut().item_spacing = Vec2::new(8., 8.);
+        page.horizontal(|ui| {
+            widgets::text(
+                ui,
+                text(lang, Key::QuickClipboard),
+                20.,
+                fam::sans_semibold(),
+                pal.ink,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                close |=
+                    widgets::small_button(ui, pal, text(lang, Key::ClosePanel), true).clicked();
+            });
+        });
+        let Some(ws) = vm.workspace() else {
+            widgets::wrapped(
+                page,
+                text(
+                    lang,
+                    if vm.connection.is_connected() {
+                        Key::QuickClipboardLoading
+                    } else {
+                        Key::QuickClipboardOffline
+                    },
+                ),
+                14.,
+                fam::sans(),
+                pal.ink,
+            );
+            return close;
+        };
+        let pending = |kind| vm.inflight.iter().any(|r| r.request == kind);
+        let busy = if pending(Request::CopyClipboardHistory) {
+            Some(Key::ClipboardCopyProgress)
+        } else if pending(Request::SendClipboardHistory) {
+            Some(Key::ClipboardSendProgress)
+        } else if pending(Request::GetClipboardHistory) {
+            Some(Key::QuickClipboardLoading)
+        } else {
+            None
+        };
+        if let Some(message) = busy {
+            widgets::hint(page, pal, text(lang, message));
+        } else if let Some(result) = &vm.outcome {
+            let notice = widgets::wrapped(
+                page,
+                &result.text,
+                13.,
+                fam::sans_medium(),
+                if result.is_success() {
+                    pal.ink
+                } else {
+                    pal.accent_ink
+                },
+            );
+            page.ctx().accesskit_node_builder(notice.id, |node| {
+                node.set_live(egui::accesskit::Live::Polite)
+            });
+        } else if !ws.0.clipboard_enabled && ws.0.clipboard_pause_minutes.is_none() {
+            widgets::hint(page, pal, text(lang, Key::TheSharedClipboardIsOff));
+        } else if !vm.clipboard_history.is_empty() {
+            widgets::hint(page, pal, text(lang, Key::QuickClipboardUse));
+        }
+        let compact = page.available_height() < 305.;
+        if !compact {
+            pause(page, pal, vm, actions);
+            self.controls(page, pal, vm, actions);
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("quick-results")
+            .auto_shrink([false, true])
+            .show(page, |ui| {
+                if compact {
+                    pause(ui, pal, vm, actions);
+                    self.controls(ui, pal, vm, actions);
+                }
+                if let Some(next) = self.rows(ui, pal, vm, actions) {
+                    ui.ctx().request_repaint_after(next);
+                }
+            });
+        close
+    }
+
     fn search_id() -> egui::Id {
         egui::Id::new("history-find")
+    }
+
+    pub(crate) fn focus(&mut self) {
+        self.focus_search = true;
     }
 
     pub(crate) fn clear(&mut self, ctx: &egui::Context) {
@@ -364,7 +476,7 @@ impl HistoryPanel {
     }
 }
 
-pub(super) fn pause(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
+pub(crate) fn pause(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec<Action>) {
     let Some(ws) = vm.workspace().filter(|w| w.can_pause_clipboard()) else {
         return;
     };
