@@ -49,6 +49,7 @@ pub mod ui;
 pub mod updater;
 pub mod updater_runtime;
 pub mod view_model;
+mod window;
 
 // The tests draw the screens with the very same `egui` the window uses, so the version is
 // re-exported instead of being repeated in `[dev-dependencies]` (where it could drift).
@@ -61,11 +62,8 @@ pub const TITLE: &str = "Bifrost";
 
 /// Opens the window and returns when it is closed. This is the `gui` role of the one
 /// `bifrost` executable (`apps/bifrost`); `args` is argv after the program name and
-/// after the `gui` token, and the window reads its global flags (`--root`, …) from the process
-/// command line itself (`view_model::cli_args_from_env`, which ignores what it does not know).
-///
-/// Everything the window needs before its first frame — the directories, the endpoint,
-/// `config.toml`, the client thread — is resolved by [`app::GuiApp::new`].
+/// after the `gui` token. Start the client and resolve the window settings before
+/// creating the native surface so the first frame uses the saved geometry.
 pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
     let (updated, background) = startup_flags(&mut args);
     let paths = view_model::CliArgs::parse(&args);
@@ -109,7 +107,11 @@ pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
                 }
             });
     }
-    let options = app::native_options();
+    let (mut view, client) = view_model::boot(paths);
+    if let Some(paths) = &view.config.paths {
+        view.look = gui_settings::load(&gui_settings::path_in(paths.config_dir()));
+    }
+    let options = app::native_options(view.look.window);
     let result = eframe::run_native(
         TITLE,
         options,
@@ -126,7 +128,12 @@ pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
             })?;
-            Ok(Box::new(app::GuiApp::new(cc, updated, login)))
+            Ok(Box::new(app::GuiApp::new(
+                cc,
+                (view, client),
+                updated,
+                login,
+            )))
         }),
     );
     if updater_runtime::RESTART.load(std::sync::atomic::Ordering::Acquire) {

@@ -32,13 +32,15 @@ use crate::view_model::{self, Bridge};
 pub(crate) static QUIT_DESKTOP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The window's options: the size the mockup was drawn for, and the smallest it stays usable at.
-pub fn native_options() -> eframe::NativeOptions {
+/// Size the GL surface before creating the window. Resizing only in the creation
+/// callback can expose the unused part of the old back buffer on the first frame.
+pub(crate) fn native_options(saved: Option<gui_settings::Placement>) -> eframe::NativeOptions {
     let (width, height, rgba) = bifrost_desktop::assets::icon_rgba();
+    let initial = saved.map_or(crate::window::INITIAL, |p| p.size.map(f32::from));
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_inner_size(initial)
+            .with_min_inner_size(crate::window::MIN)
             .with_title(crate::TITLE)
             .with_app_id("bifrost")
             .with_icon(egui::IconData {
@@ -58,6 +60,8 @@ pub struct GuiApp {
     look_file: Option<PathBuf>,
     /// The look as last written, so a file is written only when it changes.
     saved_look: Look,
+    window: Option<gui_settings::Placement>,
+    save_window_at: Option<Instant>,
     /// The minimised flag `egui` reported last frame, so a change is logged exactly once.
     ///
     /// The other half of the diagnosis: a window that minimises *without* a
@@ -72,8 +76,13 @@ impl GuiApp {
     /// Every failure before the first frame — the directories, the endpoint, a broken
     /// `config.toml` — is carried into the view model and shown in the top bar, because a
     /// window that refuses to open cannot tell its user anything.
-    pub fn new(cc: &eframe::CreationContext<'_>, updated: bool, login: bool) -> Self {
-        let (mut view, client) = view_model::boot(view_model::cli_args_from_env());
+    pub(crate) fn new(
+        cc: &eframe::CreationContext<'_>,
+        boot: (view_model::ViewModel, view_model::GuiClient),
+        updated: bool,
+        login: bool,
+    ) -> Self {
+        let (mut view, client) = boot;
         ui::install_fonts(&cc.egui_ctx);
         // The client thread repaints the window when — and only when — it has something to say.
         let ctx = cc.egui_ctx.clone();
@@ -87,8 +96,9 @@ impl GuiApp {
             .paths
             .as_ref()
             .map(|paths| gui_settings::path_in(paths.config_dir()));
-        if let Some(file) = &look_file {
-            view.look = gui_settings::load(file);
+        let window = view.look.window;
+        if let Some(native) = cc.winit_window() {
+            crate::window::restore(native, window);
         }
         let saved_look = view.look.clone();
         crate::audio::consume_navigation(&mut view, true);
@@ -103,8 +113,26 @@ impl GuiApp {
             ui: UiState::new(Instant::now()),
             look_file,
             saved_look,
+            window,
+            save_window_at: None,
             reported_minimized: None,
             updater: crate::updater_runtime::Runtime::new(),
+        }
+    }
+
+    fn remember_window(&mut self, ctx: &egui::Context, now: Instant) {
+        let current = crate::window::observe(ctx, self.window);
+        if self.window != current {
+            self.window = current;
+            self.save_window_at = Some(now + Duration::from_millis(350));
+        }
+        if let Some(when) = self.save_window_at {
+            if when <= now {
+                self.bridge.view_mut().look.window = self.window;
+                self.save_window_at = None;
+            } else {
+                ctx.request_repaint_after(when - now);
+            }
         }
     }
 
@@ -123,6 +151,11 @@ impl GuiApp {
 }
 
 impl eframe::App for GuiApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.bridge.view_mut().look.window = self.window;
+        self.save_look();
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Root UI paints an opaque background; transparent popup corners must stay clear.
         [0.0; 4]
@@ -130,6 +163,7 @@ impl eframe::App for GuiApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
+        self.remember_window(ui.ctx(), now);
         let arrived = self.bridge.pump();
         if self.bridge.view().settings.quit_desktop {
             QUIT_DESKTOP.store(true, std::sync::atomic::Ordering::Release);

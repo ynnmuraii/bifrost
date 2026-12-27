@@ -4740,13 +4740,6 @@ fn failure_text(lang: Lang, request: Request, code: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------- boot helpers
-
-/// The GUI's own arguments, read from the process command line.
-pub fn cli_args_from_env() -> CliArgs {
-    CliArgs::parse(std::env::args().skip(1))
-}
-
 #[cfg(test)]
 mod restart_tests {
     use super::*;

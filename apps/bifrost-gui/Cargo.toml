@@ -56,8 +56,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `default`, and `wayland-dlopen` is the one that matters for the Linux build — without it
 # `wayland-backend` links `libwayland-client` at build time and the CI runner would need
 # `libwayland-dev`, while with it the library is loaded at runtime exactly as x11-dl and
-# glutin are (so `build-essential` stays the only system dependency). winit is never named in
-# this crate's code; the entry exists for its features.
+# glutin are. The window also uses winit's current monitor bounds to restore its position.
 winit = "0.30.13"
 # `CREATE_NO_WINDOW`, so the service this window starts has no console to flash: the value is
 # the one Windows documents, and taking it from the same crate the core does keeps it that way.

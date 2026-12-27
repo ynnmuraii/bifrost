@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use crate::window::Placement;
 use serde::{Deserialize, Serialize};
 use ui_text::Lang;
 
@@ -267,6 +268,8 @@ pub struct Look {
     pub hidden_discovered: HiddenDiscovered,
     /// The popup player's remembered sizes and expand state.
     pub player: PlayerGeometry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<Placement>,
 }
 
 /// The furthest the map may be panned, in points.
@@ -323,6 +326,7 @@ impl Default for Look {
             skipped_update: None,
             hidden_discovered: HiddenDiscovered::default(),
             player: PlayerGeometry::default(),
+            window: None,
         }
     }
 }
@@ -369,6 +373,7 @@ struct Stored {
     pace: Option<Pace>,
     /// The player's geometry, absent in a file written before the player could be resized.
     player: PlayerGeometry,
+    window: Option<Placement>,
 }
 
 impl Default for Stored {
@@ -389,6 +394,7 @@ impl Default for Stored {
             speed: None,
             pace: None,
             player: PlayerGeometry::default(),
+            window: None,
         }
     }
 }
@@ -413,6 +419,7 @@ impl From<Stored> for Look {
             skipped_update: stored.skipped_update,
             hidden_discovered: stored.hidden_discovered,
             player: stored.player,
+            window: stored.window,
         }
     }
 }
@@ -499,6 +506,11 @@ mod tests {
             check_updates: false,
             skipped_update: Some([0, 1, 4]),
             player: PlayerGeometry::default(),
+            window: Some(Placement {
+                size: [1000, 620],
+                position: Some([-1244, 82]),
+                maximized: false,
+            }),
             hidden_discovered: {
                 let mut ids = HiddenDiscovered::default();
                 ids.insert(&"ab".repeat(32));
