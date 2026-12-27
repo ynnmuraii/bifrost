@@ -41,6 +41,7 @@ pub mod alignment;
 pub mod diagnostics;
 pub mod files;
 pub mod hotkeys;
+pub mod lan;
 pub mod layout;
 pub mod profiles;
 pub mod setup;
@@ -837,7 +838,7 @@ pub struct Settings {
     /// What `ExportDiagnostics` answered.
     pub export: Option<Outcome>,
     /// «Адрес в локальной сети»: what the file names, and what may be picked.
-    pub lan: Lan,
+    pub lan: lan::Lan,
     /// The service controls, including graceful stop for cores started elsewhere.
     pub service: Service,
     /// `true` while «Настройки созданы автоматически» waits for «Понятно».
@@ -850,66 +851,14 @@ pub struct Settings {
     pub autostart_error: Option<String>,
 }
 
-/// «Адрес этого компьютера в локальной сети»: the address the file names, and the ones
-/// that may be picked instead of it.
-///
-/// The current value lives in [`LocalConfig::listen_address`] — one copy of the truth, read
-/// from `config.toml` and written back by «Применить» — so this is only the part of the
-/// block that is not the file's own.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Lan {
-    /// The addresses this computer has, best first (`first_run::lan_addresses`).
-    pub candidates: Vec<String>,
-    /// The address picked in the dropdown; `None` until the user picks one.
-    pub choice: Option<String>,
-    /// What «Применить» answered, in words.
-    pub applied: Option<Outcome>,
-}
-
-impl Lan {
-    /// Addresses the computer has plus a valid address named in its config. Loopback is
-    /// never a LAN address, even when an older config still names it.
-    pub fn options(&self, current: &str) -> Vec<String> {
-        let mut options: Vec<String> = self
-            .candidates
-            .iter()
-            .filter(|address| is_lan_address(address))
-            .cloned()
-            .collect();
-        if is_lan_address(current) && !options.iter().any(|option| option == current) {
-            options.push(current.to_owned());
-        }
-        options
-    }
-
-    /// The picked address, or the valid configured address, or a replacement for a bad one.
-    pub fn selected<'a>(&'a self, current: &'a str) -> Option<&'a str> {
-        if let Some(choice) = self.choice.as_deref() {
-            if choice == config::first_run::AUTO_ADAPTER
-                || (is_lan_address(choice)
-                    && (choice == current || self.candidates.iter().any(|c| c == choice)))
-            {
-                return Some(choice);
-            }
-        }
-        if current == config::first_run::AUTO_ADAPTER || is_lan_address(current) {
-            return Some(current);
-        }
-        if current.is_empty() {
-            return None;
-        }
-        self.candidates
-            .iter()
-            .find(|c| is_lan_address(c))
-            .map(String::as_str)
-    }
-}
-
-/// Only a parsed, non-loopback IPv4 address can be offered as a LAN address.
+/// A stored local or wildcard bind is never a remote LAN destination.
 fn is_lan_address(address: &str) -> bool {
-    address
-        .parse::<std::net::Ipv4Addr>()
-        .is_ok_and(|address| !address.is_loopback())
+    address.parse::<std::net::Ipv4Addr>().is_ok_and(|address| {
+        !address.is_loopback()
+            && !address.is_unspecified()
+            && !address.is_multicast()
+            && !address.is_link_local()
+    })
 }
 
 /// The service, and the last word the window had about it.
@@ -1572,9 +1521,9 @@ impl ViewModel {
                 self.core = Some(core);
                 self.report_created_config();
                 if self.settings.service.restart.take().is_some() {
-                    self.settings.service.line = Some(Outcome::done("Служба перезапущена"));
-                    // The sentence «Применить» was waiting for: the address is in the file
-                    // *and* in use, because the fresh core is the one holding it.
+                    self.settings.service.line =
+                        Some(Outcome::done(text(lang, Key::ServiceRestarted)));
+                    // A restart is not proof of a bind; the live Status owns the endpoint.
                     if self
                         .settings
                         .lan
@@ -1583,7 +1532,7 @@ impl ViewModel {
                         .is_some_and(Outcome::is_success)
                     {
                         self.settings.lan.applied =
-                            Some(Outcome::done("Адрес сохранён, служба перезапущена"));
+                            Some(Outcome::done(text(lang, Key::AddressSavedServiceRestarted)));
                     }
                 }
             }
@@ -1954,7 +1903,8 @@ impl ViewModel {
             l.follows_profile
                 && !l.waiting_for_adapter
                 && is_lan_address(&l.address)
-                && self.settings.lan.applied.is_none()
+                && !self.settings.lan.saving
+                && self.settings.service.restart.is_none()
                 && self.config.listen_address != l.address
         }) {
             self.config.listen_address.clone_from(&listener.address);
@@ -3119,8 +3069,7 @@ impl ViewModel {
             Action::SelectRevoke(node_id) => {
                 self.settings.revoke = node_id.clone();
             }
-            Action::SelectLanAddress(address) => self.settings.lan.choice = Some(address.clone()),
-            Action::ApplyLanAddress => self.apply_lan_address(),
+            Action::SelectLanAddress(address) => self.settings.lan.select(address),
             // «Перезапустить службу» is not a fold: it decides against the pid the window
             // holds and asks for a process to be stopped, so `Bridge::dispatch` drives it.
             Action::RestartCore => {}
@@ -3147,53 +3096,6 @@ impl ViewModel {
             return Some(config::first_run::AUTO_ADAPTER);
         }
         self.settings.lan.selected(&self.config.listen_address)
-    }
-
-    /// «Применить» on the LAN address: writes `network.listen_address`, says what happened.
-    ///
-    /// The write goes through the config crate's own writer (`first_run::set_listen_address`),
-    /// so the file this window otherwise only reads is changed by the code that owns its
-    /// rules. A host with no resolved directories or no chosen address is refused in words
-    /// rather than guessed at, and a failed write is a sentence with the reason in it.
-    fn apply_lan_address(&mut self) {
-        let lang = self.look.language;
-        let chosen = self.selected_listener().unwrap_or_default();
-        let automatic = chosen == config::first_run::AUTO_ADAPTER;
-        let address = chosen.parse::<std::net::Ipv4Addr>().ok();
-        if !automatic && address.is_none() {
-            self.settings.lan.applied = Some(Outcome::failed(text(
-                lang,
-                Key::NoAddressIsSelectedPickOneInTheListAndPressApplyAgain,
-            )));
-            return;
-        }
-        let Some(paths) = self.config.paths.as_ref() else {
-            self.settings.lan.applied = Some(Outcome::failed(text(
-                lang,
-                Key::TheSettingsDirectoriesAreUnknownRestartTheWindowWithoutSpecialFlags,
-            )));
-            return;
-        };
-        let result = match address {
-            Some(ip) => config::first_run::set_listen_address(paths, ip).map(|()| ip),
-            None => config::first_run::set_automatic_listener(paths),
-        };
-        match result {
-            Ok(address) => {
-                self.push_log(format!("Адрес этого компьютера: {address}"));
-                self.config.listen_address = address.to_string();
-                self.config.automatic_lan = automatic;
-                self.settings.lan.choice = None;
-                self.settings.lan.applied = Some(Outcome::done(text(lang, Key::TheAddressIsSaved)));
-            }
-            Err(why) => {
-                self.settings.lan.applied = Some(Outcome::failed(fill(
-                    lang,
-                    Key::TheAddressWasNotSaved,
-                    &[&short_error(&why)],
-                )));
-            }
-        }
     }
 
     /// Restart any connected core gracefully; an owned PID is only a timeout fallback.
@@ -3463,6 +3365,8 @@ pub enum Action {
     },
     /// Choose the member to revoke.
     SelectRevoke(Option<String>),
+    /// Refresh the local list even when the core cannot start.
+    RefreshLan,
     /// Pick the LAN address the dropdown shows.
     SelectLanAddress(String),
     /// Write `network.listen_address` and restart the service behind it.
@@ -3831,6 +3735,14 @@ impl Bridge {
     }
 
     fn dispatch_one(&mut self, action: Action, now: Instant) {
+        if self.view.settings.lan.saving
+            && matches!(
+                action,
+                Action::StopCore | Action::RestartCore | Action::StartCore
+            )
+        {
+            return;
+        }
         // The local half first: none of the local actions care whether the wire half below
         // succeeds.
         self.view.local(&action);
@@ -3890,19 +3802,12 @@ impl Bridge {
                 }
                 Err(error) => self.view.settings.autostart_error = Some(error.to_string()),
             },
-            // «Применить» has already written the file above (`local`), and a saved address
-            // is not in use until the core that reads it is the fresh one.
-            Action::ApplyLanAddress
-                if self
-                    .view
-                    .settings
-                    .lan
-                    .applied
-                    .as_ref()
-                    .is_some_and(Outcome::is_success) =>
+            Action::ToggleModal(Modal::Settings) | Action::RefreshLan
+                if self.view.modal == Some(Modal::Settings) =>
             {
-                self.restart_core(now);
+                self.lan_request(false)
             }
+            Action::ApplyLanAddress => self.lan_request(true),
             _ => {}
         }
     }
@@ -4095,6 +4000,11 @@ impl Bridge {
                 GuiEvent::NotSent { id } => self.view.on_not_sent(id),
                 GuiEvent::CoreStarted { started } => self.view.on_core_started(started),
                 GuiEvent::Diagnostics(scan) => self.view.settings.scan = scan,
+                GuiEvent::Lan(reply) => {
+                    if self.view.lan_reply(reply) {
+                        self.restart_core(Instant::now());
+                    }
+                }
                 GuiEvent::LinkOpened(id, ok) => self.view.link_opened(id, ok),
             }
         }
@@ -4111,6 +4021,7 @@ impl Bridge {
 /// One message from the client thread to the window.
 #[derive(Debug)]
 pub enum GuiEvent {
+    Lan(Option<lan::Reply>),
     Diagnostics(diagnostics::Scan),
     LinkOpened(u64, bool),
     /// The link is up; the greeting frames follow.
@@ -4148,6 +4059,7 @@ pub enum GuiEvent {
 /// What the client thread is told to do.
 #[derive(Debug)]
 enum Command {
+    Lan(lan::Job),
     Diagnose(Lang),
     OpenLink(u64, bifrost_desktop::web_link::WebLink),
     /// Put one request on the wire.
@@ -4385,6 +4297,7 @@ async fn worker(
                     None => return,
                     Some(Command::ConnectAgain) => break,
                     Some(Command::Diagnose(lang)) => diagnostics::start(&launch,lang,&events),
+                    Some(Command::Lan(job)) => job.start(&events),
                     Some(Command::OpenLink(id,_))=>{let _=events.send(GuiEvent::LinkOpened(id,false)).await;}
                     Some(Command::StartCore(unit)) => {
                         let started = launch_core_in_unit(&launch, unit.as_deref());
@@ -4456,6 +4369,7 @@ where
             }
             Step::Command(Some(Command::ConnectAgain)) => return None,
             Step::Command(Some(Command::OpenLink(id, link))) => web_links::open(id, link, events),
+            Step::Command(Some(Command::Lan(job))) => job.start(events),
             Step::Command(Some(Command::Diagnose(lang))) => {
                 diagnostics::start(launch, lang, events)
             }
@@ -4479,6 +4393,7 @@ where
 async fn answer_offline(command: Command, launch: &Launch, events: &Events) {
     match command {
         Command::Diagnose(lang) => diagnostics::start(launch, lang, events),
+        Command::Lan(job) => job.start(events),
         Command::OpenLink(id, _) => {
             let _ = events.send(GuiEvent::LinkOpened(id, false)).await;
         }
@@ -4648,17 +4563,6 @@ mod process_tests {
     }
 }
 
-/// The addresses this computer has, best first — what «Настройки» offers to pick from.
-///
-/// Plain text because the screens draw strings and never an address type: the config crate
-/// decides which addresses are worth offering.
-pub fn lan_addresses() -> Vec<String> {
-    config::first_run::lan_addresses()
-        .into_iter()
-        .map(|address| address.to_string())
-        .collect()
-}
-
 fn launch_core_in_unit(launch: &Launch, unit: Option<&str>) -> Result<StartedCore, String> {
     let Some(unit) = unit else {
         return launch_core(launch);
@@ -4755,11 +4659,7 @@ pub fn boot_with_program(args: CliArgs, program: PathBuf) -> (ViewModel, GuiClie
     let config = LocalConfig::load(&paths);
     let (endpoint, transport) = resolve_endpoint(&paths);
     let client = GuiClient::start(transport, launch);
-    let mut view = ViewModel::new(endpoint, config);
-    // The addresses this computer really has: the dropdown of «Настройки» offers them, and
-    // the address the file names is added next to them by the screen itself.
-    view.settings.lan.candidates = lan_addresses();
-    (view, client)
+    (ViewModel::new(endpoint, config), client)
 }
 
 // ---------------------------------------------------------------- text helpers

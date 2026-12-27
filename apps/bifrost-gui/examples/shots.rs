@@ -564,6 +564,10 @@ fn main() -> std::process::ExitCode {
             let mut paused = mockup(theme, Some(Modal::Settings), lang);
             paused.status.as_mut().unwrap().edge_pause_minutes = 14;
             states.push((format!("{prefix}-paused-{tag}"), paused));
+            let mut lost = mockup(theme, Some(Modal::Settings), lang);
+            lost.local(&Action::SelectLanAddress("192.168.1.24".into()));
+            lost.settings.lan.replace(Vec::new());
+            states.push((format!("{prefix}-lan-lost-{tag}"), lost));
             let mut edge = mockup(theme, None, lang);
             edge.editor.links[0].policy = Some(
                 config::edge::Policy {
@@ -2161,7 +2165,21 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
         ..Look::default()
     };
     vm.on_connected("pipe");
-    vm.settings.lan.candidates = vec!["192.168.1.24".to_owned(), "10.0.0.5".to_owned()];
+    vm.settings.lan.replace(
+        ["192.168.1.24", "10.0.0.5"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ip)| config::Candidate {
+                address: ip.parse().unwrap(),
+                index: i as u32 + 1,
+                name: ["Ethernet", "Wi-Fi"][i].into(),
+                adapter_id: None,
+                prefix_len: 24,
+                is_up: true,
+                has_default_route: i == 0,
+            })
+            .collect(),
+    );
     let member = |id: &str, name: &str, online: bool, owner: bool| ipc::MemberStatus {
         app_version: String::new(),
         remote_update: false,

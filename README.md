@@ -4,6 +4,8 @@
 
 Keep your computers separate. Move between their screens over your LAN without changing the keyboard under your hands.
 
+This guide covers the **0.6.0 development branch**. [What changed](CHANGELOG.md) includes the setup guide, crossing calibration and file transfers. The published download below is **0.5.2**, not a 0.6.0 release.
+
 **[Download Bifrost 0.5.2](https://github.com/ynnmuraii/bifrost/releases/latest)** · [Get started](#get-started) · [Platform support](#platform-support) · [Русская инструкция](packaging/README_RU.txt)
 
 <picture>
@@ -267,6 +269,8 @@ If ownership changes while a clipboard-follow delivery is being requested, the f
 
 **Settings → LAN address.** Selecting an address pins its adapter when the OS supplies an identity. After DHCP, Bifrost accepts a single replacement on that adapter in the same `/24`, not just any address in that subnet. A legacy profile learns the pin while the original address is present. If the address is already gone, the adapter changed or Linux randomized its hardware address, select the address again. **Auto (no VPN)** explicitly allows another eligible LAN adapter. VPN addresses remain manual. With no suitable LAN on first run, Bifrost listens only on loopback until you select an address.
 
+Opening **Settings** refreshes the network list. After plugging in a dock or changing Wi-Fi, choose **Refresh** without reopening the window. If an address has disappeared or moved to another adapter, select it again. **Apply** checks the choice again before saving and restarting the service. Refreshing alone never changes your connection.
+
 Turning off discovery stops multicast, not DHCP recovery. When a selected adapter changes address, Bifrost moves the input and optional clipboard listeners and uses the new address for future audio sessions. An explicit `run --listen` override stays fixed and is never saved as the new selection.
 
 If you sign in before the selected adapter is ready, the service and tray can start locally. **Waiting for network** means Bifrost is waiting for that adapter or your explicit Auto selection. It won’t open the input port or dial saved peers until it can bind an eligible address. The pairing panel and display details show the service’s live address, not one left over from a previous connection.
@@ -417,8 +421,6 @@ Input still shares one reliable TLS/TCP stream: packet loss can cause retransmis
 Run CLI commands from cmd/PowerShell (also inside Windows Terminal), or use `cmd /c` in hosts that launch the windowed executable directly; without a console or redirected output, Bifrost exits with code 69 and records the launch hint in the configured core log.
 
 ## Development
-
-The **0.6.0 development branch** focuses on arranging and moving between screens, understanding where input goes, and everyday controls without editing configuration files. The download links above refer to the published version, not a 0.6.0 release. See the [changelog](CHANGELOG.md) for implemented changes.
 
 Use [Rust via rustup](https://rustup.rs/) with the repository's toolchain (Rust 1.99 or newer). Windows needs the MSVC C++ build tools and Windows SDK.
 

@@ -48,6 +48,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Address changes on the selected network adapter no longer depend on LAN discovery. Looking for the adapter and saving its address no longer block input.
 - If the selected network isn’t ready at sign-in, Bifrost waits without switching to another network. The window and tray show when it is waiting, and pairing uses the current address.
 - Windows and Linux network notifications prompt an immediate adapter check. If the selected adapter disappears, Bifrost releases its ports and reconnects when it returns. A busy clipboard port no longer prevents input on a selected LAN.
+- Refresh the address list in Settings after changing networks. Bifrost checks the selected adapter again before saving, without freezing the window.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
 
 ### Русский
@@ -94,6 +95,7 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Bifrost подхватывает новый адрес выбранного адаптера, даже если поиск компьютеров выключен. Проверка адаптеров и сохранение адреса больше не задерживают ввод.
 - Если сеть при входе в систему ещё недоступна, Bifrost дожидается выбранного адаптера. Окно и трей показывают ожидание, а при сопряжении виден действующий адрес.
 - При уведомлении от Windows или Linux Bifrost сразу перепроверяет сеть. При потере выбранного адаптера программа освобождает порты и подключается после его возврата. Занятый порт буфера больше не мешает управлению по выбранной сети.
+- После смены сети список адресов можно обновить в настройках. Перед сохранением Bifrost перепроверит выбранный адаптер, не блокируя окно.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
 
 ## 0.5.3 — 2026-12-11

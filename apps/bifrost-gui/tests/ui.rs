@@ -2216,6 +2216,35 @@ fn pairing_displays_the_bound_endpoint_without_persisting_an_override_or_a_stale
 }
 
 #[test]
+fn settings_offer_a_fresh_network_scan_without_forgetting_a_disconnected_selection() {
+    use ui_text::{text, Key, Lang};
+    for (lang, theme) in [(Lang::En, Theme::Dark), (Lang::Ru, Theme::Light)] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.theme = theme;
+        vm.look.reduce_motion = true;
+        vm.local(&Action::ToggleModal(Modal::Settings));
+        vm.settings.lan.replace(support::networks(&["192.168.1.7"]));
+        vm.local(&Action::SelectLanAddress("192.168.1.7".into()));
+        let mut h = Harness::new();
+        h.settle(&vm, false);
+        let pos = text_position(&mut h, &vm, text(lang, Key::Refresh));
+        assert_eq!(
+            h.frame(&vm, false, SIZE, click_at(pos)).output.actions,
+            [Action::RefreshLan]
+        );
+        vm.settings.lan.replace(support::networks(&["192.168.1.8"]));
+        let frame = h.settle(&vm, false);
+        expect(&frame, &["192.168.1.7", text(lang, Key::LanChoiceChanged)]);
+        assert!(!vm.settings.lan.available("192.168.1.7"));
+        vm.local(&Action::SelectLanAddress("192.168.1.8".into()));
+        let frame = h.settle(&vm, false);
+        expect(&frame, &["192.168.1.8", "LAN 1"]);
+        assert!(!shows(&frame, text(lang, Key::LanChoiceChanged)));
+    }
+}
+
+#[test]
 fn automatic_lan_keeps_the_choice_localized_across_themes() {
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
         for theme in [Theme::Light, Theme::Dark] {
@@ -2437,7 +2466,9 @@ fn diagnostics_offer_a_real_crossing_for_an_unlinked_pair_on_each_side() {
 #[test]
 fn every_modal_shows_its_own_real_data() {
     let mut vm = connected();
-    vm.settings.lan.candidates = vec!["192.168.1.24".to_owned(), "10.0.0.5".to_owned()];
+    vm.settings
+        .lan
+        .replace(support::networks(&["192.168.1.24", "10.0.0.5"]));
     let cases: [(Modal, &[&str]); 5] = [
         (
             Modal::Pairs,

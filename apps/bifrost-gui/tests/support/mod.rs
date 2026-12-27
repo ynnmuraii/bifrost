@@ -28,6 +28,21 @@ pub fn view() -> ViewModel {
     )
 }
 
+pub fn networks(ips: &[&str]) -> Vec<config::Candidate> {
+    ips.iter()
+        .enumerate()
+        .map(|(i, ip)| config::Candidate {
+            index: i as u32 + 1,
+            name: format!("LAN {}", i + 1),
+            adapter_id: Some(format!("adapter-{i}")),
+            address: ip.parse().unwrap(),
+            prefix_len: 24,
+            is_up: true,
+            has_default_route: i == 0,
+        })
+        .collect()
+}
+
 /// Explicit isolated GUI storage for profile persistence tests.
 pub struct ProfileDir(pub std::path::PathBuf);
 impl ProfileDir {

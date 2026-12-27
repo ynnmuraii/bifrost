@@ -847,6 +847,7 @@ pub fn select(
     ui: &mut Ui,
     pal: &Palette,
     id: &str,
+    label: &str,
     shown: &str,
     options: &[String],
 ) -> Option<usize> {
@@ -854,7 +855,7 @@ pub fn select(
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 44.0;
         ui.spacing_mut().button_padding = Vec2::new(12.0, 0.0);
-        egui::ComboBox::from_id_salt(id)
+        let combo = egui::ComboBox::from_id_salt(id)
             .width(220.0)
             .height(260.0)
             .selected_text(egui::RichText::new(shown).size(14.0).color(pal.ink))
@@ -865,6 +866,10 @@ pub fn select(
                     }
                 }
             });
+        // Some readers expose the combo's name but not its current text value.
+        ui.ctx().accesskit_node_builder(combo.response.id, |node| {
+            node.set_label(format!("{label}: {shown}"));
+        });
     });
     picked
 }
@@ -882,6 +887,14 @@ mod accessibility_tests {
         let mut output = ctx.run_ui(Default::default(), |ui| {
             button(ui, &pal, "Connect", Kind::Solid, true);
             seg(ui, &pal, &["Light", "Dark"], 0);
+            select(
+                ui,
+                &pal,
+                "network",
+                "LAN address",
+                "192.168.1.10",
+                &["192.168.1.10".into()],
+            );
         });
         output.textures_delta.clear();
         let tree = output.platform_output.accesskit_update.unwrap();
@@ -890,6 +903,10 @@ mod accessibility_tests {
         }));
         assert!(tree.nodes.iter().any(|(_, node)| {
             node.role() == egui::accesskit::Role::RadioButton && node.label() == Some("Light")
+        }));
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::ComboBox
+                && node.label() == Some("LAN address: 192.168.1.10")
         }));
     }
 }

@@ -1862,6 +1862,11 @@ fn the_window_restarts_its_core_and_applies_a_lan_address() {
     std::fs::create_dir_all(root.join("config")).expect("config directory");
     let ports = free_ports(2);
     write_config(&root, ports[0], ports[1], "restart", false);
+    config::lock::update_locked(&root.join("config/config.toml"), |cfg| {
+        cfg.discovery.enabled = false;
+        cfg.pairing.accept_requests = false;
+    })
+    .unwrap();
     let mut bridge = bridge_for(&root);
 
     bridge.dispatch(Action::StartCore, Instant::now());
@@ -1889,10 +1894,20 @@ fn the_window_restarts_its_core_and_applies_a_lan_address() {
         "restart must launch a new core process"
     );
 
-    let address = config::first_run::lan_addresses()
-        .into_iter()
-        .next()
-        .expect("the host has a LAN address for the apply scenario");
+    bridge.dispatch(
+        Action::ToggleModal(bifrost_gui::view_model::Modal::Settings),
+        Instant::now(),
+    );
+    let address = wait_for(&mut bridge, "finish refreshing local addresses", |v| {
+        let lan = &v.settings.lan;
+        if lan.scanning {
+            return None;
+        }
+        lan.candidates
+            .iter()
+            .find(|c| lan.available(&c.ip))
+            .map(|c| c.ip.parse::<std::net::Ipv4Addr>().unwrap())
+    });
     assert!(!address.is_loopback(), "the LAN candidate is not loopback");
     bridge.dispatch(
         Action::SelectLanAddress(address.to_string()),
@@ -1900,7 +1915,25 @@ fn the_window_restarts_its_core_and_applies_a_lan_address() {
     );
     // An attached window has no owned PID; Apply must still shut down gracefully.
     bridge.view_mut().core = None;
+    let held = config::FileLock::acquire(&root.join("config/config.toml")).unwrap();
     bridge.dispatch(Action::ApplyLanAddress, Instant::now());
+    assert!(bridge.view().settings.lan.saving && bridge.view().settings.service.restart.is_none());
+    bridge.dispatch(Action::Refresh, Instant::now());
+    wait_for(
+        &mut bridge,
+        "status still works while the file is locked",
+        |v| v.inflight.is_empty().then_some(()),
+    );
+    drop(held);
+    wait_for(&mut bridge, "address saved before restart", |v| {
+        (v.settings
+            .lan
+            .applied
+            .as_ref()
+            .is_some_and(|s| s.is_success())
+            && v.settings.service.restart.is_some())
+        .then_some(())
+    });
     let saved =
         config::Config::load(root.join("config/config.toml")).expect("Apply writes a valid config");
     assert_eq!(saved.network.listen_address, address.to_string());
@@ -1912,6 +1945,13 @@ fn the_window_restarts_its_core_and_applies_a_lan_address() {
             (view.connection.is_connected()
                 && view.status.is_some()
                 && view.inflight.is_empty()
+                && view
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.local_listener.as_ref())
+                    .is_some_and(|l| {
+                        l.address == address.to_string() && l.port == u32::from(ports[0])
+                    })
                 && count_lines(view, "Служба работает") >= 3)
                 .then(|| view.core.as_ref()?.pid.filter(|pid| *pid != second_pid))
                 .flatten()

@@ -1458,18 +1458,36 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
         });
     });
     settings_row(ui, pal, text(lang, Key::LANAddress), false, |ui| {
-        let mut options = vm.settings.lan.options(&vm.config.listen_address);
+        let lan = &vm.settings.lan;
+        let busy = lan.scanning
+            || lan.saving
+            || vm.settings.service.restart.is_some()
+            || vm.settings.service.stopping.is_some();
+        let mut options = lan.options(&vm.config.listen_address);
         let auto = text(lang, Key::AutomaticLan);
         let auto_index = options.len();
         options.push(auto.to_owned());
         let selected = vm.selected_listener().unwrap_or_default();
+        let available = vm.can_apply_lan(selected);
         widgets::duo(ui, |ui| {
             let shown = match selected {
                 "" => "—",
                 config::first_run::AUTO_ADAPTER => auto,
                 ip => ip,
             };
-            if let Some(i) = widgets::select(ui, pal, "set-addr", shown, &options) {
+            if let Some(i) = ui
+                .add_enabled_ui(!busy, |ui| {
+                    widgets::select(
+                        ui,
+                        pal,
+                        "set-addr",
+                        text(lang, Key::LANAddress),
+                        shown,
+                        &options,
+                    )
+                })
+                .inner
+            {
                 let choice = if i == auto_index {
                     config::first_run::AUTO_ADAPTER
                 } else {
@@ -1482,13 +1500,36 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
                 pal,
                 text(lang, Key::Apply),
                 Kind::Plain,
-                !selected.is_empty(),
+                !busy && available,
                 actions,
                 || Action::ApplyLanAddress,
             );
+            act(
+                ui,
+                pal,
+                text(lang, Key::Refresh),
+                Kind::Link,
+                !busy,
+                actions,
+                || Action::RefreshLan,
+            );
         });
-        if let Some(applied) = &vm.settings.lan.applied {
+        if lan.scanning {
+            widgets::hint(ui, pal, text(lang, Key::ScanningNetworks));
+        } else if lan.saving {
+            widgets::hint(ui, pal, text(lang, Key::Applying));
+        } else if let Some(applied) = &lan.applied {
             widgets::wrapped(ui, &applied.line(lang), 13.0, fam::sans(), pal.ink);
+        } else if !selected.is_empty() && !available {
+            widgets::wrapped(
+                ui,
+                text(lang, Key::LanChoiceChanged),
+                13.,
+                fam::sans(),
+                pal.accent_ink,
+            );
+        } else if let Some(address) = lan.address(selected) {
+            widgets::hint(ui, pal, &address.name);
         }
         widgets::hint(
             ui,
@@ -1504,7 +1545,9 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
         );
     });
     settings_row(ui, pal, text(lang, Key::Service), false, |ui| {
-        let busy = vm.settings.service.restart.is_some() || vm.settings.service.stopping.is_some();
+        let busy = vm.settings.service.restart.is_some()
+            || vm.settings.service.stopping.is_some()
+            || vm.settings.lan.saving;
         widgets::duo(ui, |ui| {
             act(
                 ui,

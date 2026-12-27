@@ -2558,7 +2558,9 @@ fn paths_of(dir: &std::path::Path) -> config::Paths {
 fn the_address_list_keeps_the_value_from_the_file_and_adds_what_this_computer_has() {
     let mut vm = view();
     vm.config.listen_address = "10.0.0.5".to_owned();
-    vm.settings.lan.candidates = vec!["192.168.1.10".to_owned(), "10.0.0.7".to_owned()];
+    vm.settings
+        .lan
+        .replace(support::networks(&["192.168.1.10", "10.0.0.7"]));
 
     // The file names an address this computer does not have: it is in the list anyway, so the
     // value the user would lose by opening the dropdown is still offered to them.
@@ -2599,7 +2601,9 @@ fn the_address_list_keeps_the_value_from_the_file_and_adds_what_this_computer_ha
 fn a_loopback_config_value_is_neither_offered_nor_selected() {
     let mut vm = view();
     vm.config.listen_address = "127.0.0.1".to_owned();
-    vm.settings.lan.candidates = vec!["192.168.1.10".to_owned(), "127.0.0.1".to_owned()];
+    vm.settings
+        .lan
+        .replace(support::networks(&["192.168.1.10", "127.0.0.1"]));
 
     assert_eq!(
         vm.settings.lan.options(&vm.config.listen_address),
@@ -2623,10 +2627,17 @@ fn automatic_lan_preserves_the_actual_address_and_an_explicit_choice_replaces_it
     .unwrap();
     let mut vm = view();
     vm.config = bifrost_gui::view_model::LocalConfig::load(&paths);
+    vm.settings
+        .lan
+        .replace(support::networks(&["192.168.1.10"]));
     assert_eq!(vm.selected_listener(), Some("auto"));
     assert_eq!(vm.config.listen_address, "192.168.1.10");
     vm.local(&Action::SelectLanAddress("192.168.1.10".into()));
-    vm.local(&Action::ApplyLanAddress);
+    let reply = vm
+        .lan_job()
+        .unwrap()
+        .run(|| support::networks(&["192.168.1.10"]));
+    vm.lan_reply(Some(reply));
     let saved = config::Config::load(paths.config_file()).unwrap();
     assert_ne!(saved.network.listen_adapter.as_deref(), Some("auto"));
     assert_eq!(vm.selected_listener(), Some("192.168.1.10"));
@@ -2639,10 +2650,16 @@ fn the_address_button_writes_the_file_and_says_so() {
     let dir = settings_dir("127.0.0.1");
     vm.config.paths = Some(paths_of(&dir));
     vm.config.listen_address = "127.0.0.1".to_owned();
-    vm.settings.lan.candidates = vec!["192.168.1.10".to_owned(), "10.0.0.7".to_owned()];
+    vm.settings
+        .lan
+        .replace(support::networks(&["192.168.1.10", "10.0.0.7"]));
     vm.local(&Action::SelectLanAddress("192.168.1.10".to_owned()));
 
-    vm.local(&Action::ApplyLanAddress);
+    let reply = vm
+        .lan_job()
+        .unwrap()
+        .run(|| support::networks(&["192.168.1.10"]));
+    vm.lan_reply(Some(reply));
 
     // The write went through the configuration's own writer: the file still loads, and it
     // names the address that was picked.
@@ -2670,10 +2687,16 @@ fn an_address_that_cannot_be_written_is_said_in_words() {
     std::fs::write(dir.join("config/config.toml"), damaged).expect("a damaged config.toml");
     vm.config.paths = Some(paths_of(&dir));
     vm.config.listen_address = "127.0.0.1".to_owned();
-    vm.settings.lan.candidates = vec!["192.168.1.10".to_owned()];
+    vm.settings
+        .lan
+        .replace(support::networks(&["192.168.1.10"]));
     vm.local(&Action::SelectLanAddress("192.168.1.10".to_owned()));
 
-    vm.local(&Action::ApplyLanAddress);
+    let reply = vm
+        .lan_job()
+        .unwrap()
+        .run(|| support::networks(&["192.168.1.10"]));
+    vm.lan_reply(Some(reply));
 
     let applied = vm
         .settings
@@ -3050,54 +3073,82 @@ fn a_machine_that_already_had_its_configuration_says_nothing_about_a_first_run()
 
 // ---------------------------------------------------------------- the bridge
 
-/// Apply writes the file and schedules a graceful restart even without an owned PID.
 #[test]
-fn the_address_button_through_the_bridge_writes_and_schedules_an_attached_core_restart() {
+fn a_lan_refresh_keeps_the_selection_but_another_adapter_cannot_inherit_it() {
+    let mut vm = view();
+    let dir = settings_dir("192.168.1.20");
+    vm.config = bifrost_gui::view_model::LocalConfig::load(&paths_of(&dir));
+    let mut list = support::networks(&["192.168.1.10", "192.168.1.20"]);
+    vm.settings.lan.replace(list.clone());
+    vm.local(&Action::SelectLanAddress("192.168.1.10".into()));
+    list.reverse();
+    vm.settings.lan.replace(list.clone());
+    assert_eq!(vm.selected_listener(), Some("192.168.1.10"));
+    let request = vm.lan_job().unwrap();
+    list[1].adapter_id = Some("other-network".to_owned());
+    assert!(!vm.lan_reply(Some(request.run(|| list.clone()))));
+    assert!(
+        vm.lan_job().is_err(),
+        "reusing the same address needs a fresh choice"
+    );
+    assert_eq!(
+        config::Config::load(paths_of(&dir).config_file())
+            .unwrap()
+            .network
+            .listen_address,
+        "192.168.1.20"
+    );
+    vm.local(&Action::SelectLanAddress("192.168.1.10".into()));
+    let request = vm.lan_job().unwrap();
+    assert!(vm.lan_reply(Some(request.run(|| list.clone()))));
+    assert_eq!(
+        config::Config::load(paths_of(&dir).config_file())
+            .unwrap()
+            .network
+            .listen_adapter
+            .as_deref(),
+        Some("other-network")
+    );
+    let request = vm.lan_job().unwrap();
+    list.push(list[1].clone());
+    assert!(!vm.lan_reply(Some(request.run(|| list))));
+    assert!(vm.lan_job().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_address_button_through_the_bridge_refuses_a_disappeared_adapter_without_restarting() {
     let mut bridge = Bridge::new(
         view(),
         GuiClient::start(None, Launch::with_flags(Vec::new())),
     );
     let dir = settings_dir("127.0.0.1");
     let view = bridge.view_mut();
-    view.config.paths = Some(config::Paths::new(
-        dir.join("config"),
-        dir.join("data"),
-        dir.join("state"),
-        Some(dir.join("run")),
-    ));
-    view.config.listen_address = "127.0.0.1".to_owned();
-    view.settings.lan.candidates = vec!["192.168.1.10".to_owned()];
+    view.config = bifrost_gui::view_model::LocalConfig::load(&paths_of(&dir));
+    view.settings
+        .lan
+        .replace(support::networks(&["192.168.1.10"]));
     let now = Instant::now();
-
-    bridge.dispatch(Action::SelectLanAddress("192.168.1.10".to_owned()), now);
+    bridge.dispatch(Action::SelectLanAddress("192.168.1.10".into()), now);
     bridge.dispatch(Action::ApplyLanAddress, now);
-
-    let written = config::Config::load(paths_of(&dir).config_file()).expect("a valid config.toml");
-    assert_eq!(written.network.listen_address, "192.168.1.10");
+    assert!(bridge.view().settings.lan.saving);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bridge.view().settings.lan.saving {
+        assert!(Instant::now() < deadline);
+        bridge.pump();
+        std::thread::yield_now();
+    }
     assert_eq!(
-        bridge
-            .view()
-            .settings
-            .lan
-            .applied
-            .as_ref()
-            .expect("a sentence")
-            .text,
-        "Адрес сохранён"
+        config::Config::load(paths_of(&dir).config_file())
+            .unwrap()
+            .network
+            .listen_address,
+        "127.0.0.1"
     );
-    assert!(
-        bridge.view().core.is_none(),
-        "this window does not own a PID"
-    );
-    assert_eq!(
-        bridge.view().settings.service.restart,
-        Some(Restart::Stopping { since: now }),
-    );
-    assert!(
-        bridge.view().settings.service.line.is_none(),
-        "no PID-based refusal"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(bridge.view().selected_listener(), Some("192.168.1.10"));
+    assert!(bridge.view().settings.service.restart.is_none());
+    assert!(!bridge.view().settings.lan.available("192.168.1.10"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn concrete_doc(
