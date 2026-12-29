@@ -2,7 +2,7 @@
 
 Each release is described in English and Russian. / Каждый выпуск описан на английском и русском.
 
-## 0.6.0 — 2026-12-27
+## 0.6.0 — 2026-12-29
 
 ### English
 
@@ -60,7 +60,17 @@ Each release is described in English and Russian. / Каждый выпуск о
 - `pair-prompt` no longer waits for a timeout after the pairing window closes or a dial fails. An unrelated outgoing attempt can still finish.
 - Windows and Linux network notifications prompt an immediate adapter check. If the selected adapter disappears, Bifrost releases its ports and reconnects when it returns. A busy clipboard port no longer prevents input on a selected LAN.
 - Refresh the address list in Settings after changing networks. Bifrost checks the selected adapter again before saving, without freezing the window.
-- This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
+- `bifrost quit` now requests a clean shutdown of the local service. Wait for the service process to exit before restarting it.
+- Windows reuses input buffers, X11 reads the pointer without a second server round trip, and Wayland translates relative motion without copying the entire batch. Autorepeat traces and unmapped-key errors no longer include key identifiers.
+- A pending input hand-off no longer gives the previous owner a newer claim number on restart. The highest observed number is saved separately when needed.
+- Selecting a LAN address pins its adapter where identifiable. DHCP no longer guesses a replacement from the subnet alone. **Auto (no VPN)** permits changing LANs. A first run without an eligible LAN stays local.
+- Fixed one-way clipboard sharing on GNOME 46: Bifrost now recognises local copies reported by its desktop portal. **Clipboard → Sending text** lets you allow text without a security label, without restarting. Unmarked passwords may be shared. Marked secrets remain blocked.
+- Windows no longer sends received text straight back when the system adds clipboard formats during the write.
+- GNOME restoring clipboard text after an app closes no longer duplicates that copy or turns a blocked password into shareable text.
+- Wayland checks portal capabilities per role, without arming input barriers on a receive-only desktop. A disconnected receiver no longer accepts new input leases.
+- On Linux, launching the window again and controlling the tray use separate sockets from core IPC. `doctor` inspects legacy profiles without moving them or creating directories and reports backup recovery.
+- New `bifrost doctor` subcommand: a read-only self-diagnosis of the build, the session and its backend, the files and directories, the core and its ports, and the system. It prints human output in Russian or English, or a machine-readable document with `--json`, and exits 0 when no check failed and 1 when one did. It never creates the directories it reports on.
+- The bound GUI/ctl socket path is now the documented single-`bifrost` path `$XDG_RUNTIME_DIR/bifrost/gui.sock`; the previous build bound a doubled `…/bifrost/bifrost/gui.sock`. The runtime directory now falls back to `/run/user/<uid>` when it is already a private directory of this user, then to a private `/tmp/bifrost-<uid>`. **A running core and its window/tray must be restarted together**, because an old core still binds the previous path and a new window will not find it.
 
 ### Русский
 
@@ -118,27 +128,6 @@ Each release is described in English and Russian. / Каждый выпуск о
 - `pair-prompt` не ждёт тайм-аута после закрытия окна сопряжения или ошибки подключения. Независимая исходящая попытка может завершиться.
 - При уведомлении от Windows или Linux Bifrost сразу перепроверяет сеть. При потере выбранного адаптера программа освобождает порты и подключается после его возврата. Занятый порт буфера больше не мешает управлению по выбранной сети.
 - После смены сети список адресов можно обновить в настройках. Перед сохранением Bifrost перепроверит выбранный адаптер, не блокируя окно.
-- В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.
-
-## 0.5.3 — 2026-12-11
-
-### English
-
-- `bifrost quit` now requests a clean shutdown of the local service. Wait for the service process to exit before restarting it.
-- Windows reuses input buffers, X11 reads the pointer without a second server round trip, and Wayland translates relative motion without copying the entire batch. Autorepeat traces and unmapped-key errors no longer include key identifiers.
-- A pending input hand-off no longer gives the previous owner a newer claim number on restart. The highest observed number is saved separately when needed.
-- Selecting a LAN address pins its adapter where identifiable. DHCP no longer guesses a replacement from the subnet alone. **Auto (no VPN)** permits changing LANs. A first run without an eligible LAN stays local.
-- Fixed one-way clipboard sharing on GNOME 46: Bifrost now recognises local copies reported by its desktop portal. **Clipboard → Sending text** lets you allow text without a security label, without restarting. Unmarked passwords may be shared. Marked secrets remain blocked.
-- Windows no longer sends received text straight back when the system adds clipboard formats during the write.
-- GNOME restoring clipboard text after an app closes no longer duplicates that copy or turns a blocked password into shareable text.
-- Wayland checks portal capabilities per role, without arming input barriers on a receive-only desktop. A disconnected receiver no longer accepts new input leases.
-- On Linux, launching the window again and controlling the tray use separate sockets from core IPC. `doctor` inspects legacy profiles without moving them or creating directories and reports backup recovery.
-
-- New `bifrost doctor` subcommand: a read-only self-diagnosis of the build, the session and its backend, the files and directories, the core and its ports, and the system. It prints human output in Russian or English, or a machine-readable document with `--json`, and exits 0 when no check failed and 1 when one did. It never creates the directories it reports on.
-- The bound GUI/ctl socket path is now the documented single-`bifrost` path `$XDG_RUNTIME_DIR/bifrost/gui.sock`; the previous build bound a doubled `…/bifrost/bifrost/gui.sock`. The runtime directory now falls back to `/run/user/<uid>` when it is already a private directory of this user, then to a private `/tmp/bifrost-<uid>`. **A running core and its window/tray must be restarted together**, because an old core still binds the previous path and a new window will not find it.
-
-### Русский
-
 - При перезапуске незавершённая передача ввода больше не повышает номер прежнего владельца. Максимальный замеченный номер при необходимости сохраняется отдельно.
 - Выбор адреса закрепляет адаптер, если его можно определить. После смены DHCP одной подсети недостаточно для замены. Режим «Авто (без VPN)» позволяет менять локальную сеть. Первый запуск без подходящей сети оставляет доступ только с этого компьютера.
 - Исправлен односторонний буфер в GNOME 46: Bifrost теперь распознаёт уведомления портала о копировании. В разделе «Буфер обмена» → «Отправка текста» можно разрешить текст без метки безопасности. Перезапуск не нужен. Пароли без метки тоже могут передаться; помеченные секреты всегда блокируются.

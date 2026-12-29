@@ -2,8 +2,8 @@ name: Bifrost packaging
 
 # Builds the distribution packages and verifies them the way the release job verifies
 # `install.sh`: install -> `--version` -> uninstall in an isolated root, with the user's HOME
-# untouched. Nothing here publishes anything: the release asset set stays exactly five files
-# plus SHA256SUMS.txt and its detached signature.
+# untouched. Nothing here publishes anything: the release keeps its three downloads,
+# SHA256SUMS.txt and its detached signature.
 on:
   workflow_dispatch:
   push:
@@ -77,13 +77,18 @@ jobs:
           mkdir -p "$root/var/lib/dpkg/info" "$home"
           : > "$root/var/lib/dpkg/status"
 
-          dpkg-deb -c "$deb" | grep -q 'usr/bin/bifrost.package-managed'
-          dpkg-deb -I "$deb" | grep -q '^ Version:'
+          # Read the complete listing: grep -q closes the pipe early and fails dpkg-deb under pipefail.
+          dpkg-deb -c "$deb" | grep -F 'usr/bin/bifrost.package-managed' >/dev/null
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)
+          test "$(dpkg-deb -f "$deb" Version)" = "$version"
 
-          dpkg --root="$root" --force-script-chrootless --force-depends -i "$deb"
+          # Run as the unprivileged runner with a disposable dpkg database and install root.
+          opts=(--root="$root" --log="$RUNNER_TEMP/dpkg.log" --force-not-root --force-script-chrootless --force-depends)
+          dpkg "${opts[@]}" -i "$deb"
           test -f "$root/usr/bin/bifrost"
           test -f "$root/usr/bin/bifrost.package-managed"
-          "$root/usr/bin/bifrost" --version
+          installed=$("$root/usr/bin/bifrost" --version)
+          test "${installed##* }" = "$version"
           # The installed binary is owned by the package: the updater must refuse before it
           # creates anything next to it.
           if HOME="$home" "$root/usr/bin/bifrost" update --to 9.9.9 2> "$RUNNER_TEMP/refusal"; then
@@ -113,8 +118,8 @@ jobs:
           test -e "$root/usr/bin/bifrost.update.lock"
           rm -f "$root/usr/bin/bifrost.update.lock"
 
-          dpkg --root="$root" --force-script-chrootless --force-depends -r bifrost
-          test -z "$(find "$root/usr" -name 'bifrost*' -print -quit)"
+          dpkg "${opts[@]}" -r bifrost
+          test -z "$(find "$root" -path '*/usr/*' -name 'bifrost*' -print -quit)"
           test -z "$(find "$home" -type f -print -quit)"
           echo 'install -> --version -> refusal -> uninstall verified; HOME untouched'
 

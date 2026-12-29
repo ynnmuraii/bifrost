@@ -8,6 +8,9 @@
 # archive is unpacked and dpkg removes it again; nothing has to create it here.
 set -e
 
+# A staged, chrootless install must not refresh the host desktop's caches.
+[ -z "${DPKG_ROOT:-}" ] || exit 0
+
 case "$1" in
     configure)
         # Desktop and icon caches only, and only when the tools exist. No firewall rules,

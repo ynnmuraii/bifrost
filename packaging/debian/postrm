@@ -8,6 +8,9 @@
 # deletes files.
 set -e
 
+# A staged, chrootless install must not refresh the host desktop's caches.
+[ -z "${DPKG_ROOT:-}" ] || exit 0
+
 case "$1" in
     remove | purge)
         if command -v update-desktop-database >/dev/null 2>&1; then

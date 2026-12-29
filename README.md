@@ -4,9 +4,9 @@
 
 Keep your computers separate. Move between their screens over your LAN without changing the keyboard under your hands.
 
-This guide covers the **0.6.0 development branch**. [What changed](CHANGELOG.md) includes the setup guide, crossing calibration and file transfers. The published download below is **0.5.2**, not a 0.6.0 release.
+**New in 0.6.0:** set up a pair with a guided round trip, fine-tune screen crossings, save workspace profiles and send files with confirmation. [See all changes](CHANGELOG.md).
 
-**[Download Bifrost 0.5.2](https://github.com/ynnmuraii/bifrost/releases/latest)** · [Get started](#get-started) · [Platform support](#platform-support) · [Русская инструкция](packaging/README_RU.txt)
+**[Download Bifrost 0.6.0](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.0)** · [Get started](#get-started) · [Platform support](#platform-support) · [Русская инструкция](packaging/README_RU.txt)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/main-dark.png">
@@ -63,10 +63,10 @@ Outgoing capture is refused while physical keys/buttons are held or their state 
 
 ## Download & install
 
-**[Get the 0.5.2 release](https://github.com/ynnmuraii/bifrost/releases/latest)** for both computers. Choose the same version on each.
+**[Get the 0.6.0 release](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.0)** for both computers. Choose the same version on each.
 
-- **Windows 11 · x86_64:** download `bifrost-0.5.2-windows-x86_64.exe`, keep it in a permanent folder, and run it. No administrator account or installer is needed. The executable is not Authenticode-signed; check the download before bypassing SmartScreen.
-- **Linux · x86_64:** extract `bifrost-0.5.2-linux-x86_64.tar.gz`, run `./install.sh` without `sudo`, then open Bifrost from the applications menu. The release requires glibc 2.35 or newer. Other architectures have no published build; `./install.sh` refuses and points to building from source.
+- **Windows 11 · x86_64:** download `bifrost-0.6.0-windows-x86_64.exe`, keep it in a permanent folder, and run it. No administrator account or installer is needed. The executable is not Authenticode-signed; check the download before bypassing SmartScreen.
+- **Linux · x86_64:** extract `bifrost-0.6.0-linux-x86_64.tar.gz`, run `./install.sh` without `sudo`, then open Bifrost from the applications menu. The release requires glibc 2.35 or newer. Other architectures have no published build; `./install.sh` refuses and points to building from source.
 
 On a firewall prompt, allow **private networks only**. Bifrost does not add firewall rules. [Installation, firewall and upgrade details](#technical-details) include ports, signed-checksum verification and older-version migration.
 
@@ -152,7 +152,7 @@ The tray can show a silent system notification for a pairing request, an incomin
 
 ## Download & install
 
-Get **0.5.2** from [Releases](https://github.com/ynnmuraii/bifrost/releases/latest). The release includes `SHA256SUMS.txt` and its detached Ed25519 signature, `SHA256SUMS.txt.sig`.
+Get **0.6.0** from [Releases](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.0). The release includes `SHA256SUMS.txt` and its detached Ed25519 signature, `SHA256SUMS.txt.sig`.
 
 Versions from **0.1.4** can update from **Settings** or the startup update notice. The app checks for newer stable releases shortly after startup; turn this off in **Settings → Check on startup**, or check manually next to the version. Updates keep a binary backup and ask before restarting all roles; your configuration and pairing are preserved. System-wide, non-writable installations must be updated manually.
 
@@ -160,11 +160,11 @@ Versions from **0.1.4** can update from **Settings** or the startup update notic
 
 **0.1.6 and newer refuse unsigned updates:** the updater verifies the checksum file's Ed25519 signature with its embedded public key before checking the download's SHA-256. For manual OpenSSL verification using a trusted copy of the public key, see [the packaged guide](packaging/README_RU.txt).
 
-**Update all computers** updates online trusted computers first and this computer last. Each target independently fetches the official latest release and verifies its signed checksums; peers cannot supply a download URL or binary. Per-computer progress and refusals stay visible. Disable requests from other computers in **Settings → Allow updates from other computers** (`[update].allow_remote_request = false`). Requests are limited to one per peer every ten minutes. Computers running **0.1.x must each update individually to 0.3.1** before update-all works; 0.1.6 offers this release in Settings or the startup notice.
+**Update all computers** updates online trusted computers first and this computer last. Each target independently fetches the official latest release and verifies its signed checksums; peers cannot supply a download URL or binary. Per-computer progress and refusals stay visible. Disable requests from other computers in **Settings → Allow updates from other computers** (`[update].allow_remote_request = false`). Requests are limited to one per peer every ten minutes. For computers still on **0.1.x**, update each one individually before using **Update all computers**.
 
 ### Windows 11 · x86_64
 
-Download **`bifrost-0.5.2-windows-x86_64.exe`**, put it somewhere you want to keep it, and run it. No installer or administrator account is needed. The `.zip` contains the same executable plus the Russian guide, third-party notices and example configuration.
+Download **`bifrost-0.6.0-windows-x86_64.exe`**, put it somewhere you want to keep it, and run it. No installer or administrator account is needed. The `.zip` contains the same executable plus the Russian guide, third-party notices and example configuration.
 
 The executable has no Authenticode signature. If SmartScreen says “Windows protected your PC”, choose **More info → Run anyway** only if you trust this download. If Windows Firewall asks, allow Bifrost on **private networks only**; allow **TCP 47901/47902 + UDP 47902 (discovery)** (multicast `239.255.47.90`, TTL 1). Opening TCP alone does not enable discovery. Bifrost does **not** automatically add or change Windows Firewall rules.
 
@@ -174,10 +174,10 @@ Settings are created automatically in `%APPDATA%\bifrost`; logs go to `%LOCALAPP
 
 ### Linux · x86_64
 
-Download **`bifrost-0.5.2-linux-x86_64.tar.gz`** and extract it:
+Download **`bifrost-0.6.0-linux-x86_64.tar.gz`** and extract it:
 
 ```sh
-tar -xzf bifrost-0.5.2-linux-x86_64.tar.gz
+tar -xzf bifrost-0.6.0-linux-x86_64.tar.gz
 ./install.sh
 ```
 
@@ -215,7 +215,7 @@ An explicit `--runtime-dir` or `--root DIR` keeps its meaning: the override wins
 <details>
 <summary>Pairing, clipboard destinations, image limits and discovery privacy</summary>
 
-Pairing requests and synchronized unpairing require **0.3.1 on both computers**. Unpairing removes trust on the other computer immediately if online, or on its next connection within 30 days. Older versions keep manual pairing windows and may show a manual **Remove** suggestion instead of synchronized removal.
+Pairing requests and synchronized unpairing require **0.3.1 or later on both computers**. Unpairing removes trust on the other computer immediately if online, or on its next connection within 30 days. Older versions keep manual pairing windows and may show a manual **Remove** suggestion instead of synchronized removal.
 
 **Close** or Escape closes the local pairing window and cancels ceremonies admitted through it, preserving unrelated outgoing attempts. In compact windows, scroll the pairing panel to reach all controls. A bind/loopback address is not a destination for another computer: select a LAN address in Settings; IPv6 destinations include brackets. Dialog navigation skips the backdrop, reveals focused controls and returns visible focus to the invoking navigation control.
 
