@@ -21,9 +21,13 @@ pub fn enabled() -> bool {
             .output()
             .is_ok_and(|output| output.status.success())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
         entry().is_ok_and(|path| path.is_file())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
     }
 }
 
@@ -48,7 +52,12 @@ pub fn set_enabled(enable: bool) -> io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = enable;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    #[cfg(target_os = "linux")]
     {
         let path = entry()?;
         if enable {
@@ -81,7 +90,7 @@ mod windows_tests {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn entry() -> io::Result<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
@@ -93,7 +102,7 @@ fn entry() -> io::Result<std::path::PathBuf> {
     Ok(base.join("autostart/bifrost.desktop"))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn desktop_entry(exe: &std::path::Path) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=Bifrost\nExec=\"{}\" gui --login\nIcon=bifrost\nTerminal=false\nStartupWMClass=bifrost\n",
@@ -112,7 +121,7 @@ fn desktop_entry(exe: &std::path::Path) -> String {
 ///
 /// A path with no special character is written as it is, spaces included: the surrounding
 /// double quotes are what makes the whole path one argument.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn exec_argument(exe: &std::path::Path) -> String {
     let mut escaped = String::new();
     for c in exe.to_string_lossy().chars() {
@@ -131,7 +140,7 @@ fn exec_argument(exe: &std::path::Path) -> String {
 
 /// The executable the login entry names: the running binary with symlinks and `..` resolved,
 /// falling back to the path as it was when it cannot be canonicalized.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn login_executable() -> io::Result<std::path::PathBuf> {
     let exe = std::env::current_exe()?;
     Ok(canonical_or_raw(&exe))
@@ -139,12 +148,12 @@ fn login_executable() -> io::Result<std::path::PathBuf> {
 
 /// `path` with symlinks and `..` resolved; `path` itself when the filesystem refuses (a path
 /// inside a mount that has gone away, or one the user cannot traverse).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn canonical_or_raw(path: &std::path::Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{canonical_or_raw, desktop_entry, exec_argument};
     use std::path::Path;

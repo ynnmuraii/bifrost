@@ -2,6 +2,7 @@
 pub mod assets;
 mod instance;
 mod process;
+pub mod update;
 pub mod web_link;
 pub mod workspace;
 pub use instance::{

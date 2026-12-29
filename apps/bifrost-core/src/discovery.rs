@@ -123,11 +123,8 @@ impl Table {
         Some(id)
     }
 
-    pub fn peers(&self) -> Vec<protocol::ipc::DiscoveredPeer> {
-        self.entries
-            .values()
-            .map(|entry| entry.peer.clone())
-            .collect()
+    pub fn peers(&self) -> impl ExactSizeIterator<Item = &protocol::ipc::DiscoveredPeer> {
+        self.entries.values().map(|entry| &entry.peer)
     }
 }
 
@@ -286,6 +283,6 @@ mod tests {
         assert!(table.insert(own, &received(129), now).is_none());
         assert_eq!(table.peers().len(), CAP);
         table.expire(now + TTL);
-        assert!(table.peers().is_empty());
+        assert_eq!(table.peers().len(), 0);
     }
 }

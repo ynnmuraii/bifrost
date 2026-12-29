@@ -729,7 +729,7 @@ fn session_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
     let x11 = Builder::new("session.x11", Group::Session, Key::DoctorSessionX11);
     out.push(match (session.kind.as_deref(), session.x11) {
         (Some("x11"), Some((xtest, xi2, randr))) => {
-            let missing = x11_missing(xtest, xi2, randr);
+            let missing = platform_probe::X11Extensions { xtest, xi2, randr }.missing();
             if missing.is_empty() {
                 x11.done(
                     lang,
@@ -1425,20 +1425,6 @@ fn system_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
     out
 }
 
-fn x11_missing(xtest: bool, xi2: bool, randr: bool) -> Vec<&'static str> {
-    let mut missing = Vec::new();
-    if !xtest {
-        missing.push("XTEST");
-    }
-    if !xi2 {
-        missing.push("XInput2");
-    }
-    if !randr {
-        missing.push("RANDR");
-    }
-    missing
-}
-
 fn or_none(value: String) -> String {
     if value.is_empty() {
         "-".to_owned()
@@ -1653,12 +1639,7 @@ fn probe_result(result: std::io::Result<()>, port: u16) -> ProbeFacts {
 }
 
 fn session_facts(requested: platform_probe::BackendOverride) -> SessionFacts {
-    #[cfg(target_os = "linux")]
-    let snapshot = platform_probe::read_snapshot();
-    #[cfg(not(target_os = "linux"))]
-    let snapshot = platform_probe::EnvSnapshot::new(platform_probe::HostOs::Windows);
-
-    session_from_snapshot(snapshot, requested)
+    session_from_snapshot(platform_probe::read_snapshot(), requested)
 }
 
 fn session_from_snapshot(
@@ -1724,13 +1705,7 @@ fn session_from_snapshot(
             portals,
             advertised: Vec::new(),
             unavailable: Vec::new(),
-            kind: if snapshot.wayland_display.is_some() {
-                Some("wayland".into())
-            } else if snapshot.display.is_some() {
-                Some("x11".into())
-            } else {
-                None
-            },
+            kind: snapshot.session_hint().map(|kind| kind.as_str().to_owned()),
         },
     }
 }

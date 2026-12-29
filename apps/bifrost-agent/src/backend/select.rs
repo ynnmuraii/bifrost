@@ -9,7 +9,7 @@ use platform_probe::EnvSnapshot;
 use protocol::ipc;
 use std::path::PathBuf;
 
-use super::ready::{describe_session, snapshot, takeover_plan};
+use super::ready::{describe_session, takeover_plan};
 use super::{Backend, BackendKindArg, Dry, Ready, Refusal};
 
 #[cfg(target_os = "linux")]
@@ -49,18 +49,14 @@ impl Backend {
         // calling it from inside ours panics with «Cannot start a runtime from within a
         // runtime» (measured on Linux). It is blocking work by nature, so it belongs on
         // a blocking thread, where that nested runtime is legal.
-        let snapshot = match tokio::task::spawn_blocking(snapshot).await {
+        let snapshot = match tokio::task::spawn_blocking(platform_probe::read_snapshot).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 tracing::warn!(
                     %error,
                     "reading the environment snapshot failed; the session is undetectable"
                 );
-                EnvSnapshot::new(if cfg!(windows) {
-                    platform_probe::HostOs::Windows
-                } else {
-                    platform_probe::HostOs::Linux
-                })
+                EnvSnapshot::new(platform_probe::HostOs::current())
             }
         };
         let requested = override_kind.into_backend_override();

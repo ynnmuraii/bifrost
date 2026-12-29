@@ -307,6 +307,12 @@ impl<I: Identifiers> FocusRouter<I> {
         self.own_capabilities = capabilities;
     }
 
+    /// The latest advertised input capabilities, only while this peer is connected.
+    pub fn live_capabilities(&self, peer: &NodeId) -> Option<Capabilities> {
+        let entry = self.peers.get(peer)?;
+        entry.online.then_some(entry.hello?.capabilities)
+    }
+
     /// Refreshes a live peer's adapter capabilities without changing membership.
     ///
     /// `CapabilitiesChanged` carries capability bits only, never `Hello.can_own`, so

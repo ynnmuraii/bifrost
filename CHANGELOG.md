@@ -2,6 +2,30 @@
 
 Each release is described in English and Russian. / Каждый выпуск описан на английском и русском.
 
+## 0.6.1 — 2026-12-30
+
+### English
+
+**Upgrading ARM64, musl or glibc older than 2.35 from 0.6.0 or earlier?** Turn off **Allow updates from other computers** on those machines. Avoid self-update and **Update all computers** until you install 0.6.1 manually from source or a native package. Older updaters can install the wrong binary.
+
+- Select a display to see local session support or the last capabilities reported by a connected peer. The clipboard panel explains when PNG sharing is unavailable before you enable sharing.
+- Large discovery lists no longer disconnect the window when combined with long app rules. Service settings take priority over discovery suggestions.
+- Settings warn when the tray icon is missing. Use `bifrost gui --no-tray` to open the window without starting the tray.
+- LAN discovery recovers after the UDP receiver stops. On X11, `doctor` checks for RandR 1.5, the version needed to enumerate monitors. Unsupported systems are no longer reported as Windows.
+- The updater no longer offers x86_64 downloads to incompatible systems. Package-managed and incompatible computers decline update-all without holding up other computers. The Linux installer checks that the new binary runs before replacing the old one.
+- After a remote update the service restarts from the updated installation even if the window closes. A window running from a separate copy stays open.
+
+### Русский
+
+**Если на ARM64, musl или glibc ниже 2.35 стоит версия 0.6.0 или старее,** выключите на таких компьютерах «Разрешать обновления с других компьютеров». Не используйте встроенное и общее обновление до ручной установки 0.6.1 из исходников или родного пакета. Старая версия может поставить неподходящую сборку.
+
+- Выберите экран на карте, чтобы увидеть возможности этого сеанса или последние данные от подключённого соседа. Ограничение на передачу PNG видно до включения обмена.
+- Если в сети много устройств, а в настройках длинные списки приложений, окно больше не теряет связь со службой. Настройки передаются в первую очередь, подсказки о найденных компьютерах — по мере возможности.
+- «Настройки» предупреждают, если значка в трее нет. Команда `bifrost gui --no-tray` открывает окно без запуска трея.
+- Поиск компьютеров в сети возобновляется после остановки приёма UDP. В X11 команда `doctor` проверяет наличие RandR 1.5 для определения экранов. Неподдерживаемые системы больше не определяются как Windows.
+- Обновление не предлагает сборки x86_64 несовместимым системам. Компьютеры без подходящей сборки и с установкой из пакета не задерживают общее обновление. Установщик Linux проверяет запуск новой версии до замены старой.
+- После удалённого обновления служба сама запускается из обновлённой копии, даже если окно закрыто. Окно из другой папки продолжает работать.
+
 ## 0.6.0 — 2026-12-29
 
 ### English

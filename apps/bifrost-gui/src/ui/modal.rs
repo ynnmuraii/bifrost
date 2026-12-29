@@ -987,7 +987,11 @@ fn keys_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut Vec
                     pal.ink,
                 );
             }
-            if action == 1 {
+            if action == 1
+                && vm.connection.is_connected()
+                && !vm.silent
+                && (binding.is_some() || vm.capability_missing("EMERGENCY_HOTKEY"))
+            {
                 widgets::warn(ui, pal, |ui| {
                     let warning = if binding.is_some_and(|binding| !binding.available)
                         || vm.capability_missing("EMERGENCY_HOTKEY")
@@ -1053,6 +1057,7 @@ fn clip_body(
         .is_some_and(|s| s.clipboard_pause_minutes.is_some());
     // A backend that cannot deliver the clipboard is told so by the core: the toggle is then
     // not offered at all, because a switch that does nothing is worse than no switch.
+    let live = vm.connection.is_connected() && vm.workspace().is_some();
     let missing = vm.capability_missing("TEXT_CLIPBOARD");
     let network = vm.workspace().and_then(|w| w.clipboard_network_issue());
     let portal = vm
@@ -1063,8 +1068,7 @@ fn clip_body(
         .inflight
         .iter()
         .any(|request| request.request == crate::view_model::Request::SetPortalClipboardText);
-    let editable =
-        vm.connection.is_connected() && pending.is_none() && !missing && !changing_portal;
+    let editable = live && pending.is_none() && !missing && !changing_portal;
     row(ui, pal, text(lang, Key::SharedClipboard), false, |ui| {
         if paused && pending.is_none() {
             super::clipboard::pause(ui, pal, vm, actions);
@@ -1095,6 +1099,8 @@ fn clip_body(
         });
         let line = if pending.is_some() {
             text(lang, Key::Applying)
+        } else if !live {
+            text(lang, Key::WaitingForTheServiceStatus)
         } else if missing {
             text(lang, Key::ThisSystemCannotCarryTheClipboard)
         } else if let Some(reason) = network {
@@ -1134,6 +1140,13 @@ fn clip_body(
     }
     if let Some(allow) = portal {
         row(ui, pal, text(lang, Key::PortalClipboardText), false, |ui| {
+            if !missing
+                && vm.connection.is_connected()
+                && !vm.silent
+                && !vm.clipboard_images_supported()
+            {
+                widgets::hint(ui, pal, text(lang, Key::ThisSystemCannotSendImages));
+            }
             widgets::wrapped(
                 ui,
                 text(lang, Key::PortalClipboardRisk),
@@ -1188,12 +1201,14 @@ fn clip_body(
                 Some(text(lang, Key::Applying))
             } else if paused {
                 None
-            } else if !on {
-                Some(text(lang, Key::TheSharedClipboardIsOff))
+            } else if !live {
+                Some(text(lang, Key::WaitingForTheServiceStatus))
             } else if missing {
                 Some(text(lang, Key::ThisSystemCannotCarryTheClipboard))
             } else if !supported {
                 Some(text(lang, Key::ThisSystemCannotSendImages))
+            } else if !on {
+                Some(text(lang, Key::TheSharedClipboardIsOff))
             } else {
                 None
             };
@@ -1380,6 +1395,9 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
         }
         if let Some(error) = &vm.settings.autostart_error {
             widgets::wrapped(ui, error, 13.0, fam::sans(), pal.ink);
+        }
+        if let Some(key) = vm.settings.tray_warning {
+            widgets::hint(ui, pal, text(lang, key));
         }
     });
     settings_row(ui, pal, text(lang, Key::ClipboardRouting), false, |ui| {
@@ -1622,19 +1640,21 @@ fn settings_body(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel, actions: &mut
             widgets::hint(ui, pal, text(lang, Key::TheServiceWillAskForTheGrantsAgain));
         });
     }
-    settings_row(ui, pal, text(lang, Key::StartupUpdates), false, |ui| {
-        // The other on/off segment uses the same labels; keep its animation and hit IDs separate.
-        ui.push_id("startup-updates", |ui| {
-            if let Some(i) = widgets::seg(
-                ui,
-                pal,
-                &[text(lang, Key::On), text(lang, Key::Off)],
-                usize::from(!vm.look.check_updates),
-            ) {
-                actions.push(Action::Update(crate::updater::Action::Startup(i == 0)));
-            }
+    if !matches!(vm.update, crate::updater::State::Unavailable(_)) {
+        settings_row(ui, pal, text(lang, Key::StartupUpdates), false, |ui| {
+            // The other on/off segment uses the same labels; keep its animation and hit IDs separate.
+            ui.push_id("startup-updates", |ui| {
+                if let Some(i) = widgets::seg(
+                    ui,
+                    pal,
+                    &[text(lang, Key::On), text(lang, Key::Off)],
+                    usize::from(!vm.look.check_updates),
+                ) {
+                    actions.push(Action::Update(crate::updater::Action::Startup(i == 0)));
+                }
+            });
         });
-    });
+    }
     settings_row(ui, pal, text(lang, Key::Version), true, |ui| {
         super::update::settings(ui, pal, vm, actions);
     });

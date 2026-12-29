@@ -230,6 +230,29 @@ jobs:
       # agent (`bifrost agent …` from its own executable). Build the workspace first.
       - name: Build
         run: cargo build --workspace
+      - name: Refuse unusable X11 and Wayland sessions
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export HOME="$tmp" DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/no-bus"
+          doctor() {
+            local name=$1
+            shift
+            local rc=0
+            xvfb-run -a -s "-screen 0 1280x1024x24 -noreset $1" \
+              env -u XDG_RUNTIME_DIR -u WAYLAND_DISPLAY "${@:2}" \
+              target/debug/bifrost --root "$tmp/profile" doctor --json > "$tmp/$name" || rc=$?
+            test "$rc" = 1
+            jq -e 'any(.checks[]; .id == "session.backend" and .status == "fail")' "$tmp/$name"
+          }
+          doctor x11 "-extension XTEST" XDG_SESSION_TYPE=x11
+          jq -e 'any(.checks[]; .id == "session.x11" and .status == "fail" and .data.xtest == false)' "$tmp/x11"
+          # Xwayland would be usable here: the portal failure must not silently select it.
+          doctor wayland "" XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-offline
+          jq -e 'any(.checks[]; .id == "session.x11" and .status == "skipped")' "$tmp/wayland"
+          test ! -e "$tmp/profile"
       - name: No-audio product profile
         env:
           CARGO_TARGET_DIR: target/no-audio
@@ -388,8 +411,8 @@ jobs:
           if-no-files-found: ignore
 
 
-  # aarch64-unknown-linux-gnu is a build-only check on a native ARM64 runner:
-  # it proves the workspace compiles for arm64 Linux on every push, but it
+  # The native ARM64 job builds the app and checks that self-update cannot
+  # install an x86_64 binary, even with no package manager marker. It
   # publishes nothing and keeps no asset contract — the release still ships
   # exactly the x86_64 pair plus SHA256SUMS.txt(.sig). It runs a newer Ubuntu
   # than the release job on purpose: nothing built here is distributed.
@@ -398,7 +421,7 @@ jobs:
   # passed to the toolchain step instead of rust-toolchain.toml so local dev
   # installs stay unchanged. A plain gate: no continue-on-error, no artifacts.
   build-arm64:
-    name: aarch64-unknown-linux-gnu (build only)
+    name: aarch64-unknown-linux-gnu (build and updater refusal)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -424,3 +447,18 @@ jobs:
 
       - name: Build (aarch64-unknown-linux-gnu)
         run: cargo build --locked -p bifrost --target aarch64-unknown-linux-gnu
+      - name: Refuse incompatible release assets before locking the installation
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export HOME="$tmp"
+          install -m 0755 target/aarch64-unknown-linux-gnu/debug/bifrost "$tmp/bifrost"
+          refuse() {
+            if "$tmp/bifrost" update --root "$tmp/profile" --to 9.9.9 2>"$tmp/refusal"; then exit 1; fi
+            grep -Fq "bifrost update: $1" "$tmp/refusal"
+            test ! -e "$tmp/bifrost.update.lock"
+          }
+          refuse 'No compatible release binary.'
+          echo deb > "$tmp/bifrost.package-managed"
+          refuse 'package-managed:deb'

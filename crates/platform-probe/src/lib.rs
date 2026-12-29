@@ -12,7 +12,7 @@
 //!
 //! 1. `XDG_SESSION_TYPE=wayland|x11` picks the branch; when it is absent or `tty`,
 //!    `WAYLAND_DISPLAY` wins over `DISPLAY`; neither means `UnsupportedSession`.
-//! 2. X11 requires XTEST, XInput2 and RandR.
+//! 2. X11 requires XTEST, XInput2 and RandR 1.5 or later.
 //! 3. Wayland requires `WAYLAND_DISPLAY` and `RemoteDesktop >= 2`; persistent capture additionally needs `InputCapture >= 2`.
 //! 4. The compositor name is reporting data, not a gate: any compositor whose portals
 //!    satisfy rule 3 is served by `platform-wayland`. The name is still carried into
@@ -42,3 +42,9 @@ pub mod probe;
 
 #[cfg(target_os = "linux")]
 pub use probe::{probe, read_env_snapshot, read_portals, read_snapshot, read_x11_extensions};
+
+/// Only Linux probes X11 or desktop portals. Other targets are identified by OS.
+#[cfg(not(target_os = "linux"))]
+pub fn read_snapshot() -> EnvSnapshot {
+    EnvSnapshot::new(HostOs::current())
+}

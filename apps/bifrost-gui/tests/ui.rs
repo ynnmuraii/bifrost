@@ -1560,6 +1560,76 @@ fn a_monitor_opens_its_details_without_covering_the_map_even_in_the_smallest_win
 }
 
 #[test]
+fn display_properties_use_only_the_selected_computers_current_report() {
+    use ui_text::{text, Key, Lang};
+    for lang in [Lang::Ru, Lang::En] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut vm = connected();
+            vm.look.language = lang;
+            vm.look.theme = theme;
+            vm.pairing.expanded = false;
+            let mut h = Harness::new();
+            h.state.selected_display = Some((PEER_NODE.into(), "eDP-1".into()));
+            let heading = text(lang, Key::AdvertisedSupport);
+            assert!(!shows(&h.settle(&vm, false), heading), "legacy core");
+
+            let status = vm.status.as_mut().unwrap();
+            status.platform_support = Some(ipc::PlatformSupport {
+                capture: true,
+                image_clipboard: true,
+                ..Default::default()
+            });
+            status.members[1].platform_support = Some(ipc::PlatformSupport {
+                receive: true,
+                text_clipboard: true,
+                ..Default::default()
+            });
+            let check = |frame: &Frame, label, answer| {
+                let pos = frame
+                    .visible_texts
+                    .iter()
+                    .find(|(t, _)| t == text(lang, label))
+                    .expect("visible capability")
+                    .1;
+                assert!(
+                    frame.visible_texts.iter().any(|(t, r)| {
+                        t == text(lang, answer)
+                            && r.left() > pos.right()
+                            && (r.center().y - pos.center().y).abs() < 4.0
+                    }),
+                    "{label:?} should say {answer:?}"
+                );
+            };
+            let remote = h.settle(&vm, false);
+            check(&remote, Key::SupportsCapture, Key::No);
+            check(&remote, Key::SupportsReceive, Key::Yes);
+            check(&remote, Key::SupportClipboardText, Key::Yes);
+            check(&remote, Key::SupportClipboardImage, Key::No);
+            vm.status.as_mut().unwrap().members[1].online = false;
+            assert!(!shows(&h.settle(&vm, false), heading));
+
+            h.state.selected_display = Some((SELF_NODE.into(), r"\\.\DISPLAY1".into()));
+            let local = h.settle(&vm, false);
+            check(&local, Key::SupportsCapture, Key::Yes);
+            check(&local, Key::SupportClipboardImage, Key::Yes);
+            let local_heading = text(lang, Key::PlatformSupport);
+            expect(&local, &[local_heading]);
+            vm.silent = true;
+            assert!(!shows(&h.settle(&vm, false), local_heading));
+            vm.status.as_mut().unwrap().members[1].online = true;
+            vm.on_disconnected("service stopped".into());
+            assert!(!shows(&h.settle(&vm, false), local_heading));
+            vm.on_connected("new service");
+            assert!(!shows(&h.settle(&vm, false), local_heading));
+            h.state.selected_display = Some((PEER_NODE.into(), "eDP-1".into()));
+            assert!(!shows(&h.settle(&vm, false), heading));
+            vm.apply(event(Msg::Status(status_with("LOCAL"))));
+            assert!(!shows(&h.settle(&vm, false), heading));
+        }
+    }
+}
+
+#[test]
 fn collapsed_pairing_keeps_only_its_clear_expand_handle() {
     let mut vm = connected();
     vm.pairing.expanded = false;
@@ -2099,6 +2169,76 @@ fn a_timed_out_external_restart_allows_checking_again_but_not_while_waiting() {
     h.settle(&vm, false);
     let outside = h.frame(&vm, false, SIZE, click_at(egui::pos2(60.0, 100.0)));
     assert_eq!(outside.output.actions, vec![Action::CloseModal]);
+}
+
+#[test]
+fn ineligible_installs_explain_the_refusal_instead_of_offering_an_update() {
+    use bifrost_gui::updater::State;
+    use ui_text::{text, Key, Lang};
+
+    for lang in [Lang::En, Lang::Ru] {
+        for theme in [Theme::Light, Theme::Dark] {
+            let mut vm = connected();
+            vm.look.language = lang;
+            vm.look.theme = theme;
+            vm.look.reduce_motion = true;
+            vm.modal = Some(Modal::Settings);
+            vm.settings.tray_warning = Some(Key::TrayMissing);
+            // A previously checked release must not re-enable a missing updater.
+            vm.checked_release =
+                Some(serde_json::from_str(include_str!("fixtures/latest-release.json")).unwrap());
+            let mut h = Harness::new();
+            for (detail, reason) in [
+                (
+                    bifrost_desktop::update::UNSUPPORTED,
+                    text(lang, Key::UpdateUnsupported).to_owned(),
+                ),
+                (
+                    "package-managed",
+                    text(lang, Key::UpdateWithManager).to_owned(),
+                ),
+                (
+                    "package-managed:deb",
+                    ui_text::fill(lang, Key::UpdatePackageManaged, &[&"deb"]),
+                ),
+            ] {
+                vm.update = State::Unavailable(detail.to_owned());
+                vm.update_all_confirm = detail == "package-managed";
+                let frame = h.settle(&vm, false);
+                expect(
+                    &frame,
+                    &[
+                        &reason,
+                        text(lang, Key::TrayMissing),
+                        text(lang, Key::AllowRemoteUpdates),
+                    ],
+                );
+                // The LAN refresh button above Version is also «Обновить».
+                let version = text(lang, Key::Version).to_uppercase();
+                let row = frame
+                    .texts
+                    .iter()
+                    .rposition(|(label, _)| label == &version)
+                    .unwrap();
+                for key in [
+                    Key::CheckUpdates,
+                    Key::InstallUpdate,
+                    Key::UpdateAllComputers,
+                ] {
+                    assert!(
+                        !frame.texts[row + 1..]
+                            .iter()
+                            .any(|(label, _)| label == text(lang, key)),
+                        "{key:?}"
+                    );
+                }
+                assert!(!shows(
+                    &frame,
+                    &text(lang, Key::StartupUpdates).to_uppercase()
+                ));
+            }
+        }
+    }
 }
 
 #[test]
@@ -3331,6 +3471,51 @@ fn the_language_switch_changes_the_window_and_is_stored() {
 }
 
 #[test]
+fn missing_registration_never_promises_a_working_emergency_shortcut() {
+    use ui_text::{text, Key, Lang};
+    for lang in [Lang::En, Lang::Ru] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        vm.modal = Some(Modal::Keys);
+        let mut h = Harness::new();
+        let promise = text(
+            lang,
+            Key::AlwaysGivesTheMouseAndKeyboardBackToThisComputerEvenIfTheServiceIsStuck,
+        );
+        assert!(shows(&h.settle(&vm, false), promise));
+        vm.on_disconnected("service stopped".into());
+        vm.on_connected("new service");
+        let frame = h.settle(&vm, false);
+        assert!(!shows(&frame, promise));
+        expect(&frame, &[text(lang, Key::WaitingForTheServiceStatus)]);
+    }
+}
+
+#[test]
+fn unsupported_images_are_explained_even_before_text_sharing_is_enabled() {
+    use ui_text::{text, Key, Lang};
+    for lang in [Lang::En, Lang::Ru] {
+        let mut vm = connected();
+        vm.look.language = lang;
+        vm.look.reduce_motion = true;
+        vm.modal = Some(Modal::Clip);
+        let status = vm.status.as_mut().unwrap();
+        status.clipboard_enabled = false;
+        status.clipboard_images_supported = false;
+        let mut h = Harness::new();
+        let reason = text(lang, Key::ThisSystemCannotSendImages);
+        expect(&h.settle(&vm, false), &[reason]);
+        vm.on_disconnected("service stopped".into());
+        assert!(!shows(&h.settle(&vm, false), reason));
+        vm.on_connected("new service");
+        let pending = h.settle(&vm, false);
+        assert!(!shows(&pending, reason));
+        expect(&pending, &[text(lang, Key::WaitingForTheServiceStatus)]);
+    }
+}
+
+#[test]
 fn portal_text_consent_explains_the_direction_and_requires_a_deliberate_choice() {
     use ui_text::{text, Key, Lang};
     let size = egui::vec2(1280.0, 720.0);
@@ -3360,7 +3545,14 @@ fn portal_text_consent_explains_the_direction_and_requires_a_deliberate_choice()
                         Key::AllowPortalText
                     },
                 );
-                expect(&frame, &[text(lang, Key::PortalClipboardRisk), label]);
+                expect(
+                    &frame,
+                    &[
+                        text(lang, Key::PortalClipboardRisk),
+                        text(lang, Key::ThisSystemCannotSendImages),
+                        label,
+                    ],
+                );
                 assert_eq!(
                     shows(&frame, text(lang, Key::PortalClipboardRestricted)),
                     sharing && !allow

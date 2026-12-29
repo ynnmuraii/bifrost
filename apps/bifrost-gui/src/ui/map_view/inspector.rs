@@ -165,6 +165,61 @@ pub(super) fn show(
         });
 }
 
+fn platform_support(ui: &mut Ui, pal: &Palette, vm: &ViewModel, node: &str) {
+    let Some(status) = vm
+        .status
+        .as_ref()
+        .filter(|_| vm.connection.is_connected() && vm.workspace().is_some())
+    else {
+        return;
+    };
+    let local = status.local_node_id == node;
+    let report = if local {
+        status.platform_support
+    } else {
+        status
+            .members
+            .iter()
+            .find(|member| member.online && member.node_id == node)
+            .and_then(|member| member.platform_support)
+    };
+    let Some(report) = report else { return };
+    let lang = vm.look.language;
+    ui.separator();
+    widgets::text(
+        ui,
+        text(
+            lang,
+            if local {
+                Key::PlatformSupport
+            } else {
+                Key::AdvertisedSupport
+            },
+        ),
+        13.0,
+        fam::sans_medium(),
+        pal.ink,
+    );
+    egui::Grid::new(("platform-support", node))
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .max_col_width(ui.available_width() - 48.0)
+        .show(ui, |ui| {
+            for (key, supported) in [
+                (Key::SupportsCapture, report.capture),
+                (Key::SupportsReceive, report.receive),
+                (Key::SupportEmergency, report.emergency_hotkey),
+                (Key::SupportClipboardText, report.text_clipboard),
+                (Key::SupportClipboardImage, report.image_clipboard),
+            ] {
+                widgets::hint(ui, pal, text(lang, key));
+                let answer = if supported { Key::Yes } else { Key::No };
+                widgets::text(ui, text(lang, answer), 12.0, fam::sans_medium(), pal.ink);
+                ui.end_row();
+            }
+        });
+}
+
 fn display_details(
     ui: &mut Ui,
     pal: &Palette,
@@ -200,27 +255,29 @@ fn display_details(
     {
         actions.push(Action::FindCursor);
     }
-    if !local {
-        if vm.gui_has(protocol::ipc::GuiFeature::Files)
-            && widgets::small_button(
-                ui,
-                pal,
-                text(lang, Key::SendFile),
-                !vm.silent && vm.connection.is_connected(),
-            )
-            .clicked()
-        {
-            actions.push(Action::File(crate::view_model::files::Edit::Review {
-                target: Some(node.node_id.clone()),
-                file: None,
-            }));
-        }
-        super::pointer::show(ui, pal, vm, &node.node_id, actions);
+    if !local
+        && vm.gui_has(protocol::ipc::GuiFeature::Files)
+        && widgets::small_button(
+            ui,
+            pal,
+            text(lang, Key::SendFile),
+            !vm.silent && vm.connection.is_connected(),
+        )
+        .clicked()
+    {
+        actions.push(Action::File(crate::view_model::files::Edit::Review {
+            target: Some(node.node_id.clone()),
+            file: None,
+        }));
     }
     for value in [&node.os, &node.app_version] {
         if !value.is_empty() {
             widgets::hint(ui, pal, value);
         }
+    }
+    platform_support(ui, pal, vm, &node.node_id);
+    if !local {
+        super::pointer::show(ui, pal, vm, &node.node_id, actions);
     }
     ui.separator();
     let source = match mon.size_source {

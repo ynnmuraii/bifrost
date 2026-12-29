@@ -711,6 +711,16 @@ message Status {
   LinkReview link_review = 62; // a local, expiring receipt. No URI in status.
   WorkdayReport workday = 63; // absent before Start and after Clear
   LocalListener local_listener = 64; // local only; absent on legacy cores
+  PlatformSupport platform_support = 65; // absent until the local agent is ready
+}
+// Display only. Support is not user consent, ownership, or a permission to route.
+// Absence means unknown, unlike a report with all fields false.
+message PlatformSupport {
+  bool capture = 1;
+  bool receive = 2; // injection AND absolute pointer
+  bool emergency_hotkey = 3;
+  bool text_clipboard = 4;
+  bool image_clipboard = 5;
 }
 message LocalListener {
   string address = 1; // bound IP; empty when unavailable
@@ -750,6 +760,7 @@ message MemberStatus {
   EditingShortcuts editing_shortcuts = 13; // absent: no mappings
   bool editing_conflict = 14; // a local Bifrost shortcut takes precedence
   bool link_review = 15; // clipboard and review available at both ends
+  PlatformSupport platform_support = 16; // current authenticated link only; absent when offline
 }
 
 // Source-local observations only; never sent over the network.

@@ -4,9 +4,9 @@
 
 Keep your computers separate. Move between their screens over your LAN without changing the keyboard under your hands.
 
-**New in 0.6.0:** set up a pair with a guided round trip, fine-tune screen crossings, save workspace profiles and send files with confirmation. [See all changes](CHANGELOG.md).
+**New in 0.6.1:** select a display to see which input and clipboard features its computer supports. Settings now explain when the tray icon or a compatible update is unavailable. [See all changes](CHANGELOG.md).
 
-**[Download Bifrost 0.6.0](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.0)** · [Get started](#get-started) · [Platform support](#platform-support) · [Русская инструкция](packaging/README_RU.txt)
+**[Download Bifrost 0.6.1](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.1)** · [Get started](#get-started) · [Platform support](#platform-support) · [Русская инструкция](packaging/README_RU.txt)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/main-dark.png">
@@ -63,10 +63,10 @@ Outgoing capture is refused while physical keys/buttons are held or their state 
 
 ## Download & install
 
-**[Get the 0.6.0 release](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.0)** for both computers. Choose the same version on each.
+**[Get the 0.6.1 release](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.1)** for both computers. Choose the same version on each.
 
-- **Windows 11 · x86_64:** download `bifrost-0.6.0-windows-x86_64.exe`, keep it in a permanent folder, and run it. No administrator account or installer is needed. The executable is not Authenticode-signed; check the download before bypassing SmartScreen.
-- **Linux · x86_64:** extract `bifrost-0.6.0-linux-x86_64.tar.gz`, run `./install.sh` without `sudo`, then open Bifrost from the applications menu. The release requires glibc 2.35 or newer. Other architectures have no published build; `./install.sh` refuses and points to building from source.
+- **Windows 11 · x86_64:** download `bifrost-0.6.1-windows-x86_64.exe`, keep it in a permanent folder, and run it. No administrator account or installer is needed. The executable is not Authenticode-signed; check the download before bypassing SmartScreen.
+- **Linux · x86_64:** extract `bifrost-0.6.1-linux-x86_64.tar.gz`, run `./install.sh` without `sudo`, then open Bifrost from the applications menu. The release requires glibc 2.35 or newer. Other architectures have no published build; `./install.sh` refuses and points to building from source.
 
 On a firewall prompt, allow **private networks only**. Bifrost does not add firewall rules. [Installation, firewall and upgrade details](#technical-details) include ports, signed-checksum verification and older-version migration.
 
@@ -120,6 +120,10 @@ The tray can show a silent system notification for a pairing request, an incomin
 | macOS | Not supported | Not supported |
 
 
+Select a display on the map to see **Session support** for that computer: control, receiving input, emergency shortcut, clipboard text and PNG. These are capabilities, not permissions: clipboard sharing still needs your consent. If the service or peer has not reported its capabilities, the list is omitted.
+
+On a remote display, **Reported by peer** shows the last capabilities advertised by the connected computer, not a live check of its input agent or shortcut registration. Verify the emergency shortcut on that computer in **Keys**.
+
 ## Before you rely on it
 
 - Keep a local keyboard available and test Emergency release. On Wayland, check the shortcut status in **Keys**: a running app does not mean the portal supports that shortcut.
@@ -150,13 +154,17 @@ The tray can show a silent system notification for a pairing request, an incomin
 
 ### Installation & upgrades
 
+**Before updating from 0.6.0 or earlier on ARM64, musl or older glibc:** turn off **Settings → Allow updates from other computers** on those machines. Do not use the built-in updater or **Update all computers** until you have upgraded each one manually from source or with its native package manager. Older updaters can install an incompatible x86_64 binary; protection starts with the installed 0.6.1 updater.
+
 ## Download & install
 
-Get **0.6.0** from [Releases](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.0). The release includes `SHA256SUMS.txt` and its detached Ed25519 signature, `SHA256SUMS.txt.sig`.
+Get **0.6.1** from [Releases](https://github.com/ynnmuraii/bifrost/releases/tag/v0.6.1). The release includes `SHA256SUMS.txt` and its detached Ed25519 signature, `SHA256SUMS.txt.sig`.
 
 Versions from **0.1.4** can update from **Settings** or the startup update notice. The app checks for newer stable releases shortly after startup; turn this off in **Settings → Check on startup**, or check manually next to the version. Updates keep a binary backup and ask before restarting all roles; your configuration and pairing are preserved. System-wide, non-writable installations must be updated manually.
 
 **Package-manager installs never self-update.** A package that owns the installed binary places a marker file next to it (`/usr/bin/bifrost.package-managed`, named after the binary so a shared directory such as `/usr/bin` cannot make another package's file look managed). With that marker present, both the window's updater and the headless updater refuse **before** taking the install lock, before any download and before any file is staged next to the binary — update with the package manager instead. The same refusal reaches a computer that asked for an update-all: that row becomes terminal at once, so the rest of the batch still finishes. Packages add no firewall rules, need no sudo for a per-user install, and never create, change or remove `~/.config/bifrost`.
+
+**Other architectures and C libraries.** The built-in updater only installs x86_64 releases for Windows or GNU/Linux with glibc 2.35 or later. On ARM64, musl or older glibc, use your package manager or rebuild from source. An incompatible computer declines an update-all request without blocking other computers. The Linux installer runs the candidate with `--version` before replacing a working copy.
 
 **0.1.6 and newer refuse unsigned updates:** the updater verifies the checksum file's Ed25519 signature with its embedded public key before checking the download's SHA-256. For manual OpenSSL verification using a trusted copy of the public key, see [the packaged guide](packaging/README_RU.txt).
 
@@ -164,7 +172,7 @@ Versions from **0.1.4** can update from **Settings** or the startup update notic
 
 ### Windows 11 · x86_64
 
-Download **`bifrost-0.6.0-windows-x86_64.exe`**, put it somewhere you want to keep it, and run it. No installer or administrator account is needed. The `.zip` contains the same executable plus the Russian guide, third-party notices and example configuration.
+Download **`bifrost-0.6.1-windows-x86_64.exe`**, put it somewhere you want to keep it, and run it. No installer or administrator account is needed. The `.zip` contains the same executable plus the Russian guide, third-party notices and example configuration.
 
 The executable has no Authenticode signature. If SmartScreen says “Windows protected your PC”, choose **More info → Run anyway** only if you trust this download. If Windows Firewall asks, allow Bifrost on **private networks only**; allow **TCP 47901/47902 + UDP 47902 (discovery)** (multicast `239.255.47.90`, TTL 1). Opening TCP alone does not enable discovery. Bifrost does **not** automatically add or change Windows Firewall rules.
 
@@ -174,10 +182,10 @@ Settings are created automatically in `%APPDATA%\bifrost`; logs go to `%LOCALAPP
 
 ### Linux · x86_64
 
-Download **`bifrost-0.6.0-linux-x86_64.tar.gz`** and extract it:
+Download **`bifrost-0.6.1-linux-x86_64.tar.gz`** and extract it:
 
 ```sh
-tar -xzf bifrost-0.6.0-linux-x86_64.tar.gz
+tar -xzf bifrost-0.6.1-linux-x86_64.tar.gz
 ./install.sh
 ```
 
@@ -187,11 +195,13 @@ No `sudo`: this installs `~/.local/bin/bifrost`, an application-menu entry and i
 
 On Windows and Linux, `bifrost gui --tray` starts or attaches to the service without opening the main window. **Start at login** uses the same quiet launch. Initial setup, a service that needs attention or a desktop without a working tray opens the window instead. `bifrost tray` alone only observes an existing service. Opening Bifrost normally still shows the map.
 
+Use `bifrost gui --no-tray` to open the window without starting the tray. This does not stop a tray already running or change the login entry. **Settings** warns if the icon is missing. On GNOME you may need a StatusNotifier extension to show it.
+
 The main window remembers its size and whether it was maximized. On Windows and X11 it reopens on the same display when available. If that display was disconnected, it moves onto a remaining screen. Wayland keeps window placement under compositor control.
 
 **Appearance → System** follows the desktop’s light or dark theme when the OS reports a preference. Choosing a light or dark theme explicitly keeps it fixed. **Reduce motion** disables animated map and window transitions. Bifrost also respects Windows client-area animations and the Linux Settings portal’s reduced-motion preference when available.
 
-Runtime: X11 needs XTEST, XInput2 and RandR. A Wayland receiver can work without InputCapture when RemoteDesktop and EIS are available. The GitHub Linux build targets **glibc 2.35 or newer** (Ubuntu 22.04 baseline); older distributions should build from source. Allow **TCP 47901/47902 + UDP 47902 (discovery)** on your LAN firewall. UDP 47902 is separate from TCP 47902 clipboard; discovery does not require enabling clipboard. Shared audio usually needs no extra UDP rule on stateful LAN firewalls after the pinned TCP link; TCP 47901 must be reachable in at least one direction. If path validation fails, allow **UDP 47903 from the Source's LAN address on the Listener** (or `audio.media_port`). Bifrost adds no firewall rules; AP/client isolation and VPN policy still apply.
+Runtime: X11 needs XTEST, XInput2 and RandR 1.5 or later. A Wayland receiver can work without InputCapture when RemoteDesktop and EIS are available. The GitHub Linux build targets **glibc 2.35 or newer** (Ubuntu 22.04 baseline); older distributions should build from source. Allow **TCP 47901/47902 + UDP 47902 (discovery)** on your LAN firewall. UDP 47902 is separate from TCP 47902 clipboard; discovery does not require enabling clipboard. Shared audio usually needs no extra UDP rule on stateful LAN firewalls after the pinned TCP link; TCP 47901 must be reachable in at least one direction. If path validation fails, allow **UDP 47903 from the Source's LAN address on the Listener** (or `audio.media_port`). Bifrost adds no firewall rules; AP/client isolation and VPN policy still apply.
 
 **Local IPC directory on Linux.** The window, the tray and the core talk over Unix sockets in a per-user directory, mode 0700, with the socket at 0600 and a same-user check on every connection. The documented socket path is `<runtime base>/bifrost/gui.sock` — one `bifrost` level, never two — and the runtime base is resolved in this order:
 

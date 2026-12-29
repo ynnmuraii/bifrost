@@ -219,43 +219,19 @@ pub(super) fn takeover_plan(
     (Some(TakeoverPlan { threshold_px }), None)
 }
 
-/// The session probe for this host.
-///
-/// `platform_probe::read_snapshot` reads the environment and the X11 extensions and
-/// is Linux-only; on Windows the host OS *is* the session evidence, so the snapshot
-/// only has to say which OS it was taken on.
-#[cfg(target_os = "linux")]
-pub(super) fn snapshot() -> EnvSnapshot {
-    platform_probe::read_snapshot()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn snapshot() -> EnvSnapshot {
-    EnvSnapshot::new(platform_probe::HostOs::Windows)
-}
-
 /// The platform and session kind to report when the probe refused.
 pub(super) fn describe_session(snapshot: &EnvSnapshot) -> (String, String) {
-    let wayland = snapshot.xdg_session_type.as_deref() == Some("wayland")
-        || snapshot.wayland_display.is_some();
-    let x11 = !wayland
-        && (snapshot.xdg_session_type.as_deref() == Some("x11") || snapshot.display.is_some());
-    let session_kind = if wayland {
-        "wayland"
-    } else if x11 {
-        "x11"
-    } else {
-        match snapshot.host {
-            platform_probe::HostOs::Windows => "windows",
-            platform_probe::HostOs::Linux => "tty",
-        }
+    use platform_probe::{HostOs, SessionKind};
+    let (platform, session) = match snapshot.session_hint() {
+        Some(SessionKind::Windows) => ("platform-win", "windows"),
+        Some(SessionKind::X11) => ("platform-x11", "x11"),
+        Some(SessionKind::Wayland) => ("platform-wayland", "wayland"),
+        None => match snapshot.host {
+            HostOs::Unsupported(os) => ("unsupported", os),
+            _ => ("unsupported", "tty"),
+        },
     };
-    let platform = match snapshot.host {
-        platform_probe::HostOs::Windows => "platform-win",
-        platform_probe::HostOs::Linux if session_kind == "wayland" => "platform-wayland",
-        platform_probe::HostOs::Linux => "platform-x11",
-    };
-    (platform.to_owned(), session_kind.to_owned())
+    (platform.to_owned(), session.to_owned())
 }
 
 #[cfg(test)]
@@ -309,6 +285,19 @@ mod tests {
             ready.capabilities.contains(&"CAPTURE".to_owned()),
             "no other capability is touched"
         );
+    }
+
+    #[test]
+    fn a_refusal_does_not_invent_an_input_adapter() {
+        for (host, kind) in [
+            (platform_probe::HostOs::Unsupported("macos"), "macos"),
+            (platform_probe::HostOs::Linux, "tty"),
+        ] {
+            assert_eq!(
+                describe_session(&EnvSnapshot::new(host)),
+                ("unsupported".to_owned(), kind.to_owned())
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::updater::{Action as Update, State, RELEASES};
 use crate::updater_runtime::{active_update_rows, Notice};
 use crate::view_model::{Action, ViewModel};
 use eframe::egui;
+use std::borrow::Cow;
 use ui_text::{fill, text, Key};
 
 fn button(
@@ -64,20 +65,24 @@ pub(super) fn settings(
             fam::sans(),
             pal.ink2,
         );
-        if widgets::button(
-            ui,
-            pal,
-            text(lang, Key::CheckUpdates),
-            Kind::Plain,
-            can_check,
-        )
-        .clicked()
+        if !matches!(vm.update, State::Unavailable(_))
+            && widgets::button(
+                ui,
+                pal,
+                text(lang, Key::CheckUpdates),
+                Kind::Plain,
+                can_check,
+            )
+            .clicked()
         {
             actions.push(Action::Update(Update::Check));
         }
     });
     match &vm.update {
         State::Idle => {}
+        State::Unavailable(detail) => {
+            widgets::hint(ui, pal, &update_detail(lang, detail));
+        }
         State::Checking => {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -125,23 +130,12 @@ pub(super) fn settings(
         }
         State::Error(error) => {
             widgets::hint(ui, pal, text(lang, Key::UpdateError));
-            // A package-managed refusal that names its manager is shown in the window's
-            // language instead of as the raw `package-managed:deb` code. A bare code names
-            // no manager, so the generic line above is the whole message and nothing is
-            // rendered as «()»; every other failure keeps its own text.
-            match crate::updater::package_managed_manager(error) {
-                Some(manager) if !manager.is_empty() => {
-                    widgets::hint(ui, pal, &fill(lang, Key::UpdatePackageManaged, &[&manager]));
-                }
-                Some(_) => {}
-                None => {
-                    widgets::hint(ui, pal, error);
-                }
-            }
+            widgets::hint(ui, pal, &update_detail(lang, error));
             ui.hyperlink_to(text(lang, Key::UpdateDetails), RELEASES);
         }
     }
-    if vm.update_all_confirm {
+    let has_release = checked_release(vm).is_some();
+    if has_release && vm.update_all_confirm {
         widgets::hint(ui, pal, text(lang, Key::UpdatePeersFirst));
         widgets::duo(ui, |ui| {
             button(
@@ -154,7 +148,7 @@ pub(super) fn settings(
             );
             button(ui, pal, vm, Key::Cancel, Update::Cancel, actions);
         });
-    } else if !local_busy && !mesh_busy && checked_release(vm).is_some() {
+    } else if has_release && !local_busy && !mesh_busy {
         button(
             ui,
             pal,
@@ -186,7 +180,7 @@ pub(super) fn settings(
                     &[text(lang, Key::On), text(lang, Key::Off)],
                     usize::from(!status.allow_remote_update),
                 ) {
-                    actions.push(Action::Update(Update::RemoteEnabled(i == 0)));
+                    actions.push(Action::SetRemoteUpdate(i == 0));
                 }
             }
         });
@@ -201,10 +195,26 @@ fn mesh_busy(vm: &ViewModel) -> bool {
 }
 
 fn checked_release(vm: &ViewModel) -> Option<&crate::updater::Release> {
+    if matches!(vm.update, State::Unavailable(_)) {
+        return None;
+    }
     vm.checked_release.as_ref().or(match &vm.update {
         State::Available(release) => Some(release),
         _ => None,
     })
+}
+
+fn update_detail(lang: ui_text::Lang, detail: &str) -> Cow<'_, str> {
+    use bifrost_desktop::update::{package_managed_manager, UNSUPPORTED};
+
+    if detail == UNSUPPORTED {
+        return text(lang, Key::UpdateUnsupported).into();
+    }
+    match package_managed_manager(detail) {
+        Some("") => text(lang, Key::UpdateWithManager).into(),
+        Some(manager) => fill(lang, Key::UpdatePackageManaged, &[&manager]).into(),
+        None => detail.into(),
+    }
 }
 
 fn remote_notice(lang: ui_text::Lang, notice: &str) -> String {
@@ -217,11 +227,15 @@ fn remote_notice(lang: ui_text::Lang, notice: &str) -> String {
         let mut message = fill(lang, Key::RemoteUpdateFromVersion, &[&requester, &version]);
         if !detail.is_empty() {
             message.push_str(" · ");
-            message.push_str(detail);
+            message.push_str(&update_detail(lang, detail));
         }
         return message;
     }
-    fill(lang, Key::RemoteUpdateNotice, &[&notice])
+    fill(
+        lang,
+        Key::RemoteUpdateNotice,
+        &[&update_detail(lang, notice)],
+    )
 }
 
 fn progress(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel) {
@@ -248,7 +262,7 @@ fn progress(ui: &mut egui::Ui, pal: &Palette, vm: &ViewModel) {
         let detail = if node.detail.is_empty() {
             String::new()
         } else {
-            format!(" · {}", node.detail)
+            format!(" · {}", update_detail(lang, &node.detail))
         };
         widgets::hint(
             ui,
@@ -355,6 +369,20 @@ mod tests {
 
     #[test]
     fn remote_notice_localizes_requester_and_version_and_preserves_detail() {
+        for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
+            let notice = format!(
+                "remote-update\tLAPTOP\t0.6.1\t{}",
+                bifrost_desktop::update::UNSUPPORTED
+            );
+            let message = remote_notice(lang, &notice);
+            assert!(
+                message.contains("LAPTOP") && message.contains(text(lang, Key::UpdateUnsupported))
+            );
+            assert!(
+                remote_notice(lang, "remote-update\tLAPTOP\t0.6.1\tpackage-managed:rpm")
+                    .contains(&fill(lang, Key::UpdatePackageManaged, &[&"rpm"]))
+            );
+        }
         assert_eq!(
             remote_notice(
                 ui_text::Lang::En,

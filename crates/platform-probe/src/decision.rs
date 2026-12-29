@@ -568,6 +568,22 @@ pub(crate) fn classify(snapshot: &EnvSnapshot) -> Detected {
     }
 }
 
+impl EnvSnapshot {
+    /// Diagnostic context for a refusal, never permission to start a backend.
+    pub fn session_hint(&self) -> Option<SessionKind> {
+        match self.host {
+            HostOs::Windows => Some(SessionKind::Windows),
+            HostOs::Unsupported(_) => None,
+            HostOs::Linux if self.wayland_display.is_some() => Some(SessionKind::Wayland),
+            HostOs::Linux => match classify(self) {
+                Detected::Wayland => Some(SessionKind::Wayland),
+                Detected::X11 => Some(SessionKind::X11),
+                Detected::Tty | Detected::OtherType(_) => None,
+            },
+        }
+    }
+}
+
 /// The pure session/backend decision.
 ///
 /// `snapshot` is everything the probe could observe; `requested` is the config
@@ -577,13 +593,21 @@ pub fn decide(
     snapshot: &EnvSnapshot,
     requested: BackendOverride,
 ) -> Result<SessionInfo, UnsupportedSession> {
-    if snapshot.host == HostOs::Windows {
-        return match requested {
-            BackendOverride::Auto => Ok(SessionInfo::windows()),
-            other => Err(UnsupportedSession::new(format!(
-                "[platform].backend = {other} is not a Linux backend, and this host is Windows"
-            ))),
-        };
+    match snapshot.host {
+        HostOs::Windows => {
+            return match requested {
+                BackendOverride::Auto => Ok(SessionInfo::windows()),
+                other => Err(UnsupportedSession::new(format!(
+                    "[platform].backend = {other} is unavailable on Windows"
+                ))),
+            };
+        }
+        HostOs::Unsupported(os) => {
+            return Err(UnsupportedSession::new(format!(
+                "no native input backend for {os}"
+            )));
+        }
+        HostOs::Linux => {}
     }
 
     let detected = classify(snapshot);
@@ -617,13 +641,13 @@ pub fn decide(
             let extensions = snapshot.x11.ok_or_else(|| {
                 UnsupportedSession::new(
                     "X11 session, but the X server extensions were not probed \
-                     (could not open DISPLAY); XTEST, XInput2 and RANDR are required",
+                     (could not open DISPLAY); XTEST, XInput2 and RANDR 1.5 are required",
                 )
             })?;
             if !extensions.all_present() {
                 return Err(UnsupportedSession::new(format!(
                     "X11 session is missing required extensions: {} \
-                     (XTEST, XInput2 and RANDR are all required)",
+                     (XTEST, XInput2 and RANDR 1.5 are all required)",
                     extensions.missing().join(", ")
                 )));
             }

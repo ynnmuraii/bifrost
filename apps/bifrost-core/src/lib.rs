@@ -129,6 +129,9 @@ Bifrost — software KVM
 USAGE:
     bifrost                       open the window (same as `bifrost gui`)
     bifrost gui [GLOBAL]          open the window
+        --tray                    start the service quietly if the tray is available
+        --no-tray                 open the window without starting the tray
+        --clipboard               open quick clipboard for a running service
     bifrost [GLOBAL] <command> [ARGS]
                                         command line and daemon (commands below)
     bifrost agent …               internal: the input agent, started by `run`
@@ -1051,15 +1054,9 @@ struct LocalSession {
     backend: String,
 }
 
-/// Probes this host.
-///
-/// `read_snapshot` is Linux-only; on Windows the host OS is the evidence, exactly as
-/// in the agent.
+/// Probes this host with the same evidence as the agent and doctor.
 fn decide_session(config: &config::Config) -> LocalSession {
-    #[cfg(target_os = "linux")]
     let snapshot = platform_probe::read_snapshot();
-    #[cfg(not(target_os = "linux"))]
-    let snapshot = platform_probe::EnvSnapshot::new(platform_probe::HostOs::Windows);
 
     let requested = match config.platform.backend {
         config::Backend::X11 => BackendOverride::X11,

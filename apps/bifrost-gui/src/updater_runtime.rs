@@ -69,38 +69,74 @@ enum Event {
     Progress(u64, Option<u64>),
     Installed(Result<std::fs::File, String>),
 }
-#[derive(Clone, Copy)]
-enum CoreHandoff {
+#[derive(Default)]
+pub(crate) enum CoreHandoff {
+    #[default]
     Idle,
-    Waiting(Instant),
-    // The view retains the last notice while disconnected. After a timeout,
-    // ignore it until a live status clears it; a late return must not close the window.
+    Waiting {
+        since: Instant,
+        reconnected: bool,
+    },
+    Ready,
     Abandoned,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum CoreDecision {
     Hold,
-    Armed,
+    Waiting,
     Restart,
     TimedOut,
 }
 
 impl CoreHandoff {
-    fn step(&mut self, notice: Option<bool>, now: Instant) -> CoreDecision {
-        let (next, decision) = match (*self, notice) {
-            (Self::Idle, Some(true)) => (Self::Waiting(now), CoreDecision::Armed),
-            (Self::Waiting(_), Some(false)) => (Self::Idle, CoreDecision::Restart),
-            (Self::Waiting(start), _)
-                if now.saturating_duration_since(start) >= Duration::from_secs(30) =>
-            {
-                (Self::Abandoned, CoreDecision::TimedOut)
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    pub(crate) fn connected(&mut self) {
+        if let Self::Waiting { reconnected, .. } = self {
+            *reconnected = true;
+        }
+    }
+
+    pub(crate) fn observe(&mut self, notice: &str, now: Instant) {
+        match (&*self, Notice::parse(notice)) {
+            (Self::Idle, Notice::RestartCore) => {
+                *self = Self::Waiting {
+                    since: now,
+                    reconnected: false,
+                };
             }
-            (Self::Abandoned, Some(false)) => (Self::Idle, CoreDecision::Hold),
-            _ => return CoreDecision::Hold,
-        };
-        *self = next;
-        decision
+            // exec preserves the PID on Unix. A status on a new channel, not
+            // disappearance of one notice or the old PID, confirms the restart.
+            (
+                Self::Waiting {
+                    since,
+                    reconnected: true,
+                },
+                Notice::Empty,
+            ) if now.saturating_duration_since(*since) <= Self::TIMEOUT => {
+                *self = Self::Ready;
+            }
+            (Self::Abandoned, Notice::Empty) => *self = Self::Idle,
+            _ => {}
+        }
+    }
+
+    fn step(&mut self, now: Instant) -> CoreDecision {
+        match self {
+            Self::Ready => {
+                *self = Self::Idle;
+                CoreDecision::Restart
+            }
+            Self::Waiting { since, .. }
+                if now.saturating_duration_since(*since) >= Self::TIMEOUT =>
+            {
+                *self = Self::Abandoned;
+                CoreDecision::TimedOut
+            }
+            Self::Waiting { .. } => CoreDecision::Waiting,
+            _ => CoreDecision::Hold,
+        }
     }
 }
 
@@ -112,16 +148,22 @@ pub(crate) struct Runtime {
     busy: bool,
     install_lock: Option<std::fs::File>,
     coordinator_due: Instant,
-    external_core_restart: CoreHandoff,
 }
 impl Runtime {
-    pub fn new() -> Self {
+    // Only a window with a restart target may register as the core's coordinator
+    // or act on restart notices. A different installation may share the same IPC.
+    pub fn new(view: &mut view_model::ViewModel) -> Option<Self> {
+        let (exe, _) = match bifrost_desktop::update::installation() {
+            Ok(installation) => installation,
+            Err(detail) => {
+                view.update = State::Unavailable(detail);
+                return None;
+            }
+        };
+        updater::clean_old(&exe);
+        let _ = TARGET.set(exe);
         let (sender, receiver) = mpsc::channel();
-        if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
-            updater::clean_old(&exe);
-            let _ = TARGET.set(exe);
-        }
-        Self {
+        Some(Self {
             startup: Some(Instant::now() + Duration::from_secs(3)),
             sender,
             receiver,
@@ -129,8 +171,7 @@ impl Runtime {
             busy: false,
             install_lock: None,
             coordinator_due: Instant::now(),
-            external_core_restart: CoreHandoff::Idle,
-        }
+        })
     }
     fn check(&mut self, ctx: &egui::Context, manual: bool) {
         if self.busy {
@@ -180,9 +221,6 @@ impl Runtime {
                     }
                 }
             }
-            Action::RemoteEnabled(enabled) => {
-                bridge.dispatch(view_model::Action::SetRemoteUpdate(enabled), Instant::now())
-            }
             Action::Check => {
                 self.startup = None;
                 if !self.busy {
@@ -221,18 +259,15 @@ impl Runtime {
                 };
                 let release = release.clone();
                 let lang = bridge.view().look.language;
-                // Refuse a package-managed install before anything is created next to the
-                // binary: no lock, no staged file, no download and no progress state. The
-                // window localizes the prefix code (`ui/update.rs`); the code itself is kept.
-                if let Some(detail) = updater::installed_exe()
-                    .ok()
-                    .and_then(|exe| updater::package_managed_refusal(&exe))
-                {
-                    let view = bridge.view_mut();
-                    view.update_confirm = false;
-                    view.update = State::Error(detail);
-                    return;
-                }
+                let exe = match bifrost_desktop::update::installation() {
+                    Ok((exe, _)) => exe,
+                    Err(detail) => {
+                        let view = bridge.view_mut();
+                        view.update_confirm = false;
+                        view.update = State::Unavailable(detail);
+                        return;
+                    }
+                };
                 let sender = self.sender.clone();
                 let ctx = ctx.clone();
                 self.busy = true;
@@ -243,7 +278,6 @@ impl Runtime {
                 };
                 std::thread::spawn(move || {
                     let result = (|| {
-                        let exe = updater::installed_exe()?;
                         // The only way to the lock: a package-managed install is refused here,
                         // before `prepare` reaches the network and before `replace` stages a file.
                         let lock = updater::begin_install(&exe)?;
@@ -263,7 +297,6 @@ impl Runtime {
                                 error.to_string()
                             }
                         })?;
-                        let _ = TARGET.set(exe);
                         Ok(lock)
                     })();
                     let _ = sender.send(Event::Installed(result));
@@ -288,10 +321,9 @@ impl Runtime {
             .as_ref()
             .map(|s| Notice::parse(&s.update_notice));
         let restart_gui = matches!(notice, Some(Notice::RestartGui));
-        let restart_core = notice.map(|notice| matches!(notice, Notice::RestartCore));
-        match self.external_core_restart.step(restart_core, now) {
+        match bridge.update_handoff.step(now) {
             CoreDecision::Hold => {}
-            CoreDecision::Armed => {
+            CoreDecision::Waiting => {
                 self.busy = true;
                 bridge.view_mut().update = State::Restarting;
             }
@@ -308,7 +340,7 @@ impl Runtime {
                     State::Error(ui_text::text(lang, Key::UpdateCoreTimeout).into());
             }
         }
-        if self.stopping.is_none() && restart_gui && TARGET.get().is_some() {
+        if self.stopping.is_none() && restart_gui {
             let paths = bridge.view().config.paths.clone();
             let pid = bridge.view().core.as_ref().and_then(|core| core.pid);
             if let Some(paths) = paths {
@@ -473,31 +505,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_restart_requires_a_cleared_notice_not_a_lost_connection() {
+    fn a_restart_requires_a_fresh_status_on_a_new_connection() {
         let start = Instant::now();
         let mut handoff = CoreHandoff::Idle;
-        assert_eq!(handoff.step(Some(true), start), CoreDecision::Armed);
-        assert_eq!(handoff.step(None, start), CoreDecision::Hold);
+        handoff.observe("restart-gui-core:0.6.1", start);
+        handoff.observe("", start);
+        assert_eq!(handoff.step(start), CoreDecision::Waiting, "old connection");
+        handoff.connected();
+        assert_eq!(handoff.step(start), CoreDecision::Waiting, "no new status");
+        handoff.observe("restart-gui-core:0.6.1", start);
+        assert_eq!(handoff.step(start), CoreDecision::Waiting);
         let boundary = start + Duration::from_secs(30);
-        assert_eq!(handoff.step(Some(false), boundary), CoreDecision::Restart);
-        assert_eq!(handoff.step(Some(false), boundary), CoreDecision::Hold);
+        handoff.observe("", boundary);
+        assert_eq!(handoff.step(boundary), CoreDecision::Restart);
+        assert_eq!(handoff.step(boundary), CoreDecision::Hold);
     }
 
     #[test]
     fn a_timed_out_restart_does_not_close_the_window_on_a_late_reconnect() {
         let start = Instant::now();
         let mut handoff = CoreHandoff::Idle;
-        handoff.step(Some(true), start);
+        handoff.observe("restart-gui-core:0.6.1", start);
         let boundary = start + Duration::from_secs(30);
         assert_eq!(
-            handoff.step(Some(true), boundary - Duration::from_millis(1)),
-            CoreDecision::Hold
+            handoff.step(boundary - Duration::from_millis(1)),
+            CoreDecision::Waiting
         );
-        assert_eq!(handoff.step(None, boundary), CoreDecision::TimedOut);
-        for notice in [Some(true), None, Some(true), Some(false)] {
-            assert_eq!(handoff.step(notice, boundary), CoreDecision::Hold);
+        assert_eq!(handoff.step(boundary), CoreDecision::TimedOut);
+        handoff.connected();
+        for notice in ["restart-gui-core:0.6.1", ""] {
+            handoff.observe(notice, boundary);
+            assert_eq!(handoff.step(boundary), CoreDecision::Hold);
         }
-        assert_eq!(handoff.step(Some(true), boundary), CoreDecision::Armed);
+        handoff.observe("restart-gui-core:0.6.2", boundary);
+        assert_eq!(handoff.step(boundary), CoreDecision::Waiting);
+    }
+
+    #[test]
+    fn a_restart_observed_in_one_event_batch_still_needs_a_timely_status() {
+        let start = Instant::now();
+        for (elapsed, expected) in [(1, CoreDecision::Restart), (31, CoreDecision::TimedOut)] {
+            let mut handoff = CoreHandoff::Idle;
+            handoff.observe("restart-gui-core:0.6.1", start);
+            handoff.connected();
+            let end = start + Duration::from_secs(elapsed);
+            handoff.observe("", end);
+            assert_eq!(handoff.step(end), expected);
+        }
     }
 
     #[test]

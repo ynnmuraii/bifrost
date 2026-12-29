@@ -2,7 +2,7 @@
 # The installed binary is owned by this package. Bifrost's own in-app updater refuses to
 # replace it because of the marker installed next to it, so updates go through rpm.
 Name:           bifrost
-Version:        0.6.0
+Version:        0.6.1
 Release:        1%{?dist}
 Summary:        Share one keyboard, mouse and clipboard across a trusted LAN
 
@@ -91,6 +91,8 @@ exit 0
 %doc %{_docdir}/bifrost/config.example.toml
 
 %changelog
+* Wed Dec 30 2026 Bifrost maintainers <bifrost@localhost> - 0.6.1-1
+- Show session support and prevent incompatible self-updates.
 * Sun Dec 27 2026 Bifrost maintainers <bifrost@localhost> - 0.6.0-1
 - Prepare Bifrost 0.6.0 packages.
 * Sat Nov 21 2026 Bifrost maintainers <bifrost@localhost> - 0.5.2-1

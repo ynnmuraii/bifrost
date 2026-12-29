@@ -1,5 +1,6 @@
 //! Core-owned update ordering; HTTP and release verification stay in the updater role.
 use super::*;
+use bifrost_desktop::update::{installation, package_managed_manager};
 use protocol::{ipc, wire};
 const RATE: Duration = Duration::from_secs(600);
 const DEADLINE: Duration = Duration::from_secs(300);
@@ -26,178 +27,35 @@ pub(crate) fn desktop_args(paths: &config::Paths) -> Vec<std::ffi::OsString> {
 fn worker_exit_error(stopping: bool, status: impl std::fmt::Display) -> Option<String> {
     (!stopping).then(|| format!("Updater exited before restart: {status}"))
 }
-fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(windows)]
-    {
-        bifrost_desktop::process_has_exited(pid).is_ok_and(|exited| !exited)
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        false
+/// Only the window on the registered connection may be asked to restart, and
+/// only if its executable was the one about to be replaced. The core always
+/// restarts itself, even when the last notification is lost.
+struct Coordinator {
+    pid: u32,
+    connection: [u8; 16],
+    out: crate::gui::Replies,
+    seen: Instant,
+}
+
+impl Coordinator {
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.seen) < Duration::from_secs(15)
+            && !self.out.is_closed()
+            && bifrost_desktop::process_has_exited(self.pid).is_ok_and(|exited| !exited)
     }
 }
-fn live_coordinator(
-    coordinator: Option<(u32, Instant)>,
-    now: Instant,
-    alive: impl FnOnce(u32) -> bool,
-) -> Option<u32> {
-    coordinator
-        .filter(|(_, seen)| now.saturating_duration_since(*seen) < Duration::from_secs(15))
-        .map(|(pid, _)| pid)
-        .filter(|pid| alive(*pid))
-}
-fn gui_restart_owner(coordinator: Option<u32>) -> bool {
-    let gui = coordinator;
-    #[cfg(target_os = "linux")]
-    {
-        let registered = gui.is_some();
-        let Ok(cgroup) = std::fs::read_to_string("/proc/self/cgroup") else {
-            return registered;
-        };
-        let unit = cgroup
-            .lines()
-            .filter_map(|line| line.splitn(3, ':').nth(2))
-            .flat_map(|path| path.split('/'))
-            .rfind(|name| name.ends_with(".service") && !name.starts_with("user@"));
-        let Some(unit) = unit else {
-            return registered;
-        };
-        let Ok(output) = std::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "show",
-                "--property=MainPID",
-                "--value",
-                "--",
-                unit,
-            ])
-            .output()
-        else {
-            return registered;
-        };
-        if !output.status.success() {
-            return registered;
-        }
-        let Some(pid) = std::str::from_utf8(&output.stdout)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-        else {
-            return registered;
-        };
-        // Never make the supervised core's MainPID exit into a detached replacement.
-        if pid == std::process::id() {
-            return false;
-        }
-        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-            return registered;
-        };
-        let mut args = cmdline.split(|b| *b == 0).filter(|part| !part.is_empty());
-        let Some(exe) = args.next() else {
-            return registered;
-        };
-        let bifrost = std::path::Path::new(std::str::from_utf8(exe).unwrap_or(""))
-            .file_name()
-            .is_some_and(|name| name == "bifrost");
-        registered || (bifrost && args.next().is_none_or(|role| role == b"gui"))
-    }
-    #[cfg(not(target_os = "linux"))]
-    gui.is_some()
-}
+
 #[derive(Default)]
 pub(super) struct Updates {
     pub peers: BTreeMap<NodeId, (String, bool)>,
     pub allow: bool,
     pub rows: BTreeMap<NodeId, ipc::NodeUpdate>,
     pub notice: String,
-    pub coordinator: Option<(u32, Instant)>,
+    coordinator: Option<Coordinator>,
     requested: BTreeMap<NodeId, Instant>,
     sent: BTreeMap<NodeId, Instant>,
     batch: Option<(String, Instant)>,
     worker: Option<(String, Option<NodeId>, std::process::Child, Instant)>,
-}
-
-/// The prefix code a package-managed refusal carries in its `detail`.
-///
-/// The literal is asserted against `packaging/package-managed.contract` (the same file the
-/// updater reads), so the producer in `bifrost-gui` and this consumer cannot drift apart. The
-/// reason travels as a prefix code in the free-form `detail` — never as a new IPC status — so
-/// the wire contract stays append-only and an older window still shows a truthful refusal.
-pub(crate) const PACKAGE_MANAGED_CODE: &str = "package-managed";
-
-/// The marker file name a package installs next to the binary it owns, read from the contract.
-fn contract() -> (String, String) {
-    let mut marker = None;
-    let mut code = None;
-    for line in include_str!("../../../../packaging/package-managed.contract").lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("marker=") {
-            marker = Some(value.to_owned());
-        } else if let Some(value) = line.strip_prefix("code=") {
-            code = Some(value.to_owned());
-        }
-    }
-    (
-        marker.expect("the contract file names the marker"),
-        code.expect("the contract file names the refusal code"),
-    )
-}
-
-/// The marker a package manager would have placed next to `exe`.
-fn package_marker(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    let (marker, _) = contract();
-    let mut name = exe.file_name()?.to_os_string();
-    name.push(marker);
-    Some(exe.parent()?.join(name))
-}
-
-/// The refusal `detail` of `exe` when a package manager owns it, or `None`.
-///
-/// Split from [`package_managed_refusal`] so a test can point it at a fixture executable
-/// instead of the test binary itself.
-fn package_managed_refusal_for(exe: &std::path::Path) -> Option<String> {
-    let marker = package_marker(exe)?;
-    if std::fs::symlink_metadata(&marker).is_err() {
-        return None;
-    }
-    let name = std::fs::read_to_string(&marker).unwrap_or_default();
-    let manager: String = name
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(32)
-        .collect();
-    Some(if manager.is_empty() {
-        PACKAGE_MANAGED_CODE.to_owned()
-    } else {
-        format!("{PACKAGE_MANAGED_CODE}:{manager}")
-    })
-}
-
-/// The refusal `detail` when this node's executable is owned by a package manager.
-///
-/// The check resolves the executable exactly as the updater does (canonicalized), so a
-/// symlinked install is examined next to its real file and never next to the link.
-pub(crate) fn package_managed_refusal() -> Option<String> {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|exe| std::fs::canonicalize(&exe).ok().or(Some(exe)))?;
-    package_managed_refusal_for(&exe)
-}
-
-/// Whether a `detail` a peer sent is a package-managed refusal, and which manager it names.
-fn package_managed_peer(detail: &str) -> Option<&str> {
-    let rest = detail.strip_prefix(PACKAGE_MANAGED_CODE)?;
-    Some(rest.strip_prefix(':').unwrap_or("").trim())
 }
 
 fn terminal(status: &str) -> bool {
@@ -288,7 +146,7 @@ impl Session {
         self.updates.notice = "Updating peers before this node".into();
         // This node can never replace its own executable, so say so from the first second:
         // a terminal row here is what lets the batch finish and the peers update anyway.
-        if let Some(detail) = package_managed_refusal() {
+        if let Err(detail) = installation() {
             self.updates.rows.insert(
                 self.node_id,
                 ipc::NodeUpdate {
@@ -368,10 +226,8 @@ impl Session {
                 .peers
                 .get(&peer)
                 .is_some_and(|(_, capable)| *capable);
-        // Refuse a package-owned install before the rate limit is spent and before a worker
-        // is launched: this node can never replace its own executable, so an update request
-        // for it must not consume the ten-minute budget the next real request needs.
-        if let Some(detail) = package_managed_refusal() {
+        // An ineligible install must not start a worker or consume the ten-minute budget.
+        if let Err(detail) = installation() {
             self.updates.notice = self.remote_update_notice(peer, &request.target_version, &detail);
             self.send_update_result(peer, &request.target_version, "refused", &detail)
                 .await;
@@ -451,7 +307,7 @@ impl Session {
         // A peer that cannot replace its own executable answers at once, so its row is
         // terminal here too and the batch can finish. Say why, instead of leaving a bare
         // «Update refused» next to a peer that did nothing wrong.
-        let manager = package_managed_peer(&result.detail).map(str::to_owned);
+        let manager = package_managed_manager(&result.detail);
         if let Some(row) = self.updates.rows.get_mut(&peer) {
             if row.target_version != result.target_version || terminal(&row.status) {
                 return;
@@ -478,7 +334,7 @@ impl Session {
                 if manager.is_empty() {
                     "unknown"
                 } else {
-                    &manager
+                    manager
                 }
             );
         }
@@ -489,11 +345,11 @@ impl Session {
         }
     }
     fn launch_update(&mut self, target: String, requester: Option<NodeId>) -> Result<(), String> {
-        // The last guard: no worker is ever spawned for a package-owned executable.
-        if let Some(detail) = package_managed_refusal() {
-            return Err(detail);
-        }
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let (exe, _) = installation()?;
+        // Freeze the eligible connection before the worker can rename the executable.
+        self.updates.coordinator = self.updates.coordinator.take().filter(|gui| {
+            gui.live(Instant::now()) && bifrost_desktop::update::same_installation(gui.pid, &exe)
+        });
         let _ = TARGET.set(exe.clone());
         let mut command = headless_command(&exe, &target, &self.paths);
         let child = command
@@ -515,15 +371,35 @@ impl Session {
         self.updates.worker = Some((target, requester, child, Instant::now()));
         Ok(())
     }
-    pub(super) async fn update_progress(&mut self, progress: ipc::UpdateProgress) -> bool {
+    pub(super) async fn update_progress(
+        &mut self,
+        progress: ipc::UpdateProgress,
+        connection: [u8; 16],
+        out: &crate::gui::Replies,
+    ) -> bool {
         if progress.status == "coordinator" && progress.target_version.is_empty() {
-            self.updates.coordinator = progress
-                .detail
-                .parse::<u32>()
-                .ok()
-                .filter(|pid| *pid != 0)
-                .map(|pid| (pid, Instant::now()));
-            return self.updates.coordinator.is_some();
+            let Some(pid) = progress.detail.parse::<u32>().ok().filter(|pid| *pid != 0) else {
+                return false;
+            };
+            if let Some(window) = self
+                .updates
+                .coordinator
+                .as_mut()
+                .filter(|window| window.pid == pid && window.connection == connection)
+            {
+                window.seen = Instant::now();
+                return true;
+            }
+            if self.updates.worker.is_some() || out.is_closed() {
+                return false;
+            }
+            self.updates.coordinator = Some(Coordinator {
+                pid,
+                connection,
+                out: out.clone(),
+                seen: Instant::now(),
+            });
+            return true;
         }
         let Some((target, requester, _, _)) = &self.updates.worker else {
             return false;
@@ -562,30 +438,26 @@ impl Session {
             return false;
         }
         let requester = *requester;
-        let coordinator = live_coordinator(self.updates.coordinator, Instant::now(), process_alive);
-        let gui_parent = gui_restart_owner(coordinator);
-        if !gui_parent {
-            let stopped = tokio::task::spawn_blocking(|| {
-                bifrost_desktop::stop_tray_and_wait(Duration::from_secs(10))
-            })
-            .await;
-            match stopped {
-                Ok(Ok(was_running)) => {
-                    RESTART_TRAY.store(was_running, std::sync::atomic::Ordering::Release)
+        let stopped = tokio::task::spawn_blocking(|| {
+            bifrost_desktop::stop_tray_and_wait(Duration::from_secs(10))
+        })
+        .await;
+        match stopped {
+            Ok(Ok(was_running)) => {
+                RESTART_TRAY.store(was_running, std::sync::atomic::Ordering::Release)
+            }
+            error => {
+                let detail = format!("Cannot stop the old tray before update: {error:?}");
+                self.updates.notice = detail.clone();
+                if let Some(row) = self.updates.rows.get_mut(&self.node_id) {
+                    row.status = "refused".into();
+                    row.detail = detail.clone();
                 }
-                error => {
-                    let detail = format!("Cannot stop the old tray before update: {error:?}");
-                    self.updates.notice = detail.clone();
-                    if let Some(row) = self.updates.rows.get_mut(&self.node_id) {
-                        row.status = "refused".into();
-                        row.detail = detail.clone();
-                    }
-                    if let Some(peer) = requester {
-                        self.send_update_result(peer, target, "refused", &detail)
-                            .await;
-                    }
-                    return false;
+                if let Some(peer) = requester {
+                    self.send_update_result(peer, target, "refused", &detail)
+                        .await;
                 }
+                return false;
             }
         }
         // No role may restart while the old agent still owns capture or injected input.
@@ -603,17 +475,27 @@ impl Session {
             row.status = "restarting".into();
             row.detail = "Verified replacement installed".into();
         }
-        self.updates.notice = if gui_parent {
-            format!("restart-gui:{target}")
-        } else if coordinator.is_some() {
-            format!("restart-gui-core:{target}")
-        } else {
-            format!("Restarting into {target}")
-        };
-        self.publish_gui_state().await;
-        // Allow the writer task to flush the final status before listener teardown.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        REEXEC.store(!gui_parent, std::sync::atomic::Ordering::Release);
+        if let Some(gui) = self
+            .updates
+            .coordinator
+            .take()
+            .filter(|gui| gui.live(Instant::now()))
+        {
+            // Reserve room for the exact notice before budgeting discovery hints.
+            self.updates.notice = format!("restart-gui-core:{target}");
+            let status = self.gui_status().await;
+            // Target this connection, not other windows attached to the same profile.
+            if gui
+                .out
+                .try_send((0, ipc::gui_frame::Msg::Status(status)))
+                .is_ok()
+            {
+                // Best-effort delivery only. The core never delegates its own restart.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        self.updates.notice = format!("Restarting into {target}");
+        REEXEC.store(true, std::sync::atomic::Ordering::Release);
         self.stopping = true;
         true
     }
@@ -767,15 +649,33 @@ mod tests {
         assert!(worker_exit_error(false, "exit status: 1").is_some());
     }
     #[test]
-    fn expired_or_exited_gui_cannot_take_over_core_restart() {
+    fn an_expired_or_disconnected_window_does_not_get_a_restart() {
         let now = Instant::now();
-        assert_eq!(live_coordinator(Some((42, now)), now, |_| true), Some(42));
-        assert_eq!(live_coordinator(Some((42, now)), now, |_| false), None);
-        assert_eq!(
-            live_coordinator(Some((42, now)), now + Duration::from_secs(15), |_| true),
-            None
-        );
-        assert_eq!(live_coordinator(None, now, |_| true), None);
+        let (out, responses) = crate::gui::Replies::channel(1);
+        let gui = Coordinator {
+            pid: std::process::id(),
+            connection: [1; 16],
+            out,
+            seen: now,
+        };
+        assert!(gui.live(now));
+        assert!(!gui.live(now + Duration::from_secs(15)));
+        drop(responses);
+        assert!(!gui.live(now));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn a_matching_basename_is_not_the_same_installation() {
+        use bifrost_desktop::update::same_installation;
+        let own = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let pid = std::process::id();
+        assert!(same_installation(pid, &own));
+        assert!(!same_installation(
+            pid,
+            &own.with_file_name("another").join(own.file_name().unwrap())
+        ));
+        assert!(!same_installation(0, &own));
     }
     #[test]
     fn local_install_waits_for_every_peer_terminal_including_reconnect() {
@@ -851,20 +751,8 @@ mod tests {
     }
 
     #[test]
-    fn core_reads_the_same_contract_file_as_the_updater() {
-        let (marker, code) = contract();
-        assert_eq!(code, PACKAGE_MANAGED_CODE);
-        assert_eq!(
-            package_marker(std::path::Path::new("/usr/bin/bifrost")),
-            Some(std::path::PathBuf::from(format!(
-                "/usr/bin/bifrost{marker}"
-            ))),
-            "the packages install exactly this name next to the binary"
-        );
-    }
-
-    #[test]
     fn a_package_marker_makes_the_refusal_terminal_for_everyone() {
+        use bifrost_desktop::update::{install_target, package_managed_refusal, package_marker};
         let dir = std::env::temp_dir().join(format!(
             "bifrost-core-package-{}-{}",
             std::process::id(),
@@ -875,17 +763,17 @@ mod tests {
         let exe = dir.join("bifrost");
         std::fs::write(&exe, b"the packaged binary").unwrap();
 
-        assert_eq!(package_managed_refusal_for(&exe), None);
-        std::fs::write(package_marker(&exe).unwrap(), b"aur\n").unwrap();
-        let detail = package_managed_refusal_for(&exe).expect("the marker refuses");
+        assert_eq!(package_managed_refusal(&exe), None);
+        std::fs::write(package_marker(&exe), b"aur\n").unwrap();
+        let detail = install_target(&exe).unwrap_err();
         assert_eq!(detail, "package-managed:aur");
         // The refusal the updater sends is recognized here without a new IPC status, and the
         // row it produces is terminal, so a batch is never blocked by a packaged peer.
-        assert_eq!(package_managed_peer(&detail), Some("aur"));
+        assert_eq!(package_managed_manager(&detail), Some("aur"));
         assert!(terminal("refused"));
-        assert_eq!(package_managed_peer("package-managed"), Some(""));
+        assert_eq!(package_managed_manager("package-managed"), Some(""));
         assert_eq!(
-            package_managed_peer("Remote update request rate limited (10 minutes)"),
+            package_managed_manager("Remote update request rate limited (10 minutes)"),
             None
         );
         std::fs::remove_dir_all(dir).unwrap();

@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use bifrost_desktop::update::{self, ReleaseTarget};
 use ring::digest::{digest, SHA256};
 use ring::signature::{UnparsedPublicKey, ED25519};
 use semver::Version;
@@ -23,6 +24,7 @@ const RELEASE_SIGNING_PUBLIC_KEY: [u8; 32] = [
 pub enum State {
     #[default]
     Idle,
+    Unavailable(String),
     Checking,
     Current,
     Available(Release),
@@ -43,7 +45,6 @@ pub enum Action {
     Install,
     ConfirmAll,
     InstallAll,
-    RemoteEnabled(bool),
     Cancel,
 }
 
@@ -70,14 +71,8 @@ impl Release {
     pub fn version(&self) -> Result<Version, String> {
         parse_version(&self.tag_name)
     }
-    pub fn asset(&self, platform: &str) -> Result<&Asset, String> {
-        let version = self.version()?;
-        let suffix = match platform {
-            "windows" => "windows-x86_64.exe",
-            "linux" => "linux-x86_64.tar.gz",
-            _ => return Err("Unsupported update platform".into()),
-        };
-        let name = format!("bifrost-{version}-{suffix}");
+    fn asset(&self, target: ReleaseTarget) -> Result<&Asset, String> {
+        let name = format!("bifrost-{}-{}", self.version()?, target.suffix());
         self.assets
             .iter()
             .find(|a| a.name == name)
@@ -129,6 +124,7 @@ fn client(timeout: Duration) -> ureq::Agent {
         .into()
 }
 pub fn check() -> Result<Release, String> {
+    let (_, target) = update::installation()?;
     let mut response = client(Duration::from_secs(10))
         .get(LATEST)
         .header("Accept", "application/vnd.github+json")
@@ -145,7 +141,7 @@ pub fn check() -> Result<Release, String> {
         return Err("Release metadata is too large".into());
     }
     let release = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    verify_release_manifest(&release, &RELEASE_SIGNING_PUBLIC_KEY, |url, cap| {
+    verify_release_manifest(&release, target, &RELEASE_SIGNING_PUBLIC_KEY, |url, cap| {
         download(url, cap, &mut |_, _| {})
     })?;
     Ok(release)
@@ -153,10 +149,11 @@ pub fn check() -> Result<Release, String> {
 
 fn verify_release_manifest(
     release: &Release,
+    target: ReleaseTarget,
     public_key: &[u8],
     fetch: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
-    let asset = release.asset(std::env::consts::OS)?;
+    let asset = release.asset(target)?;
     let sums = signed_checksums(release, public_key, fetch)?;
     let sums = std::str::from_utf8(&sums).map_err(|e| e.to_string())?;
     expected_hash(sums, &asset.name).map(|_| ())
@@ -280,6 +277,7 @@ pub fn prepare(
 ) -> Result<Vec<u8>, String> {
     prepare_with(
         release,
+        ReleaseTarget::current()?,
         &RELEASE_SIGNING_PUBLIC_KEY,
         &mut |url, cap| download(url, cap, &mut |_, _| {}),
         &mut |url, cap, progress| download(url, cap, progress),
@@ -296,6 +294,7 @@ pub fn prepare(
 /// passes the real downloader and the embedded key.
 fn prepare_with(
     release: &Release,
+    target: ReleaseTarget,
     public_key: &[u8],
     manifest_fetch: &mut impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
     archive_fetch: &mut impl FnMut(
@@ -305,17 +304,17 @@ fn prepare_with(
     ) -> Result<Vec<u8>, String>,
     progress: &mut impl FnMut(u64, Option<u64>),
 ) -> Result<Vec<u8>, String> {
-    let asset = release.asset(std::env::consts::OS)?;
+    let asset = release.asset(target)?;
     let sums = signed_checksums(release, public_key, |url, cap| manifest_fetch(url, cap))?;
     let sums = std::str::from_utf8(&sums).map_err(|e| e.to_string())?;
     let bytes = archive_fetch(&asset.browser_download_url, CAP, &mut |received, total| {
         progress(received, total)
     })?;
     verify(&bytes, sums, &asset.name)?;
-    if cfg!(windows) {
-        return Ok(bytes);
+    match target {
+        ReleaseTarget::WindowsX64 => Ok(bytes),
+        ReleaseTarget::LinuxX64 => extract_linux(&bytes),
     }
-    extract_linux(&bytes)
 }
 fn extract_linux(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
@@ -352,111 +351,13 @@ pub fn clean_old(target: &Path) {
     let _ = fs::remove_file(paths(target).1);
 }
 
-/// Suffix of the marker file a package manager installs next to the binary it owns.
-///
-/// An explicit marker, never a heuristic: an unwritable directory proves nothing (a protected
-/// folder is not a package, and a Nix store path is unwritable without being a package), and
-/// only the package knows that it owns this file. The marker is named after the binary rather
-/// than a fixed directory-wide name, because `/usr/bin` is shared with every other package.
-pub const PACKAGE_MANAGED_MARKER: &str = ".package-managed";
-/// The stable prefix code every package-managed refusal carries in its `detail`.
-///
-/// The window localizes by this code instead of by the English remainder, and a new IPC
-/// status value is never needed for it.
-pub const PACKAGE_MANAGED_CODE: &str = "package-managed";
-
-/// The two literals, as `packaging/package-managed.contract` states them.
-///
-/// The packages install the marker by that file name and the core recognizes refusals by that
-/// code; a test pins both against the file so the three can never drift apart silently.
-#[must_use]
-pub fn contract() -> (&'static str, &'static str) {
-    let mut marker = None;
-    let mut code = None;
-    for line in include_str!("../../../packaging/package-managed.contract").lines() {
-        let line = line.trim();
-        if let Some(value) = line.strip_prefix("marker=") {
-            marker = Some(value);
-        } else if let Some(value) = line.strip_prefix("code=") {
-            code = Some(value);
-        }
-    }
-    (
-        marker.expect("the contract file names the marker"),
-        code.expect("the contract file names the refusal code"),
-    )
-}
-
-/// The marker a package manager would have placed next to `target`.
-pub fn package_marker(target: &Path) -> PathBuf {
-    let mut name = target.file_name().map_or_else(
-        || std::ffi::OsString::from("bifrost"),
-        std::ffi::OsString::from,
-    );
-    name.push(PACKAGE_MANAGED_MARKER);
-    match target.parent() {
-        Some(dir) => dir.join(name),
-        None => PathBuf::from(name),
-    }
-}
-
-/// The refusal `detail` when `target` is owned by a package manager, or `None`.
-///
-/// The first line of the marker may name the manager (`deb`, `rpm`, `aur`, `nix`, `appimage`);
-/// it is bounded and sanitized here because a refusal `detail` travels to other computers.
-pub fn package_managed_refusal(target: &Path) -> Option<String> {
-    let marker = package_marker(target);
-    if fs::symlink_metadata(&marker).is_err() {
-        return None;
-    }
-    let mut name = String::new();
-    if let Ok(file) = fs::File::open(&marker) {
-        let _ = file.take(256).read_to_string(&mut name);
-    }
-    let manager: String = name
-        .lines()
-        .next()
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(32)
-        .collect();
-    Some(if manager.is_empty() {
-        PACKAGE_MANAGED_CODE.to_owned()
-    } else {
-        format!("{PACKAGE_MANAGED_CODE}:{manager}")
-    })
-}
-
-/// The manager named by a package-managed refusal `detail`, when the prefix code is present.
-///
-/// An empty string means the code is there without a manager name; `None` means the `detail`
-/// is not a package-managed refusal at all.
-pub fn package_managed_manager(detail: &str) -> Option<&str> {
-    let rest = detail.strip_prefix(PACKAGE_MANAGED_CODE)?;
-    Some(rest.strip_prefix(':').unwrap_or("").trim())
-}
-
-/// The installed executable this process updates, resolved the way every write resolves it.
-///
-/// Canonicalized on purpose: a symlinked install (`/usr/bin/bifrost` → `/usr/lib/bifrost/bifrost`)
-/// updates and is checked next to its real file, never next to the link.
-pub fn installed_exe() -> Result<PathBuf, String> {
-    std::env::current_exe()
-        .and_then(fs::canonicalize)
-        .map_err(|e| e.to_string())
-}
-
 /// The only way either role takes the install lock.
 ///
 /// A package-managed install is refused before a single file is created next to the binary:
 /// no `.update.lock`, no staged `.new`, no `.old`, and no download. Callers hold the returned
 /// lock through [`prepare`], [`replace`] and the restart hand-off.
 pub fn begin_install(target: &Path) -> Result<fs::File, String> {
-    if let Some(detail) = package_managed_refusal(target) {
-        return Err(detail);
-    }
+    update::install_target(target)?;
     install_lock(target)
 }
 
@@ -534,6 +435,16 @@ fn publish(next: &Path, target: &Path, old: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bifrost_desktop::update::{
+        package_managed_manager, package_managed_refusal, package_marker,
+    };
+
+    // Exercise the real published formats even on a host that cannot install them.
+    const FIXTURE_TARGET: ReleaseTarget = if cfg!(windows) {
+        ReleaseTarget::WindowsX64
+    } else {
+        ReleaseTarget::LinuxX64
+    };
     #[test]
     fn install_lock_excludes_another_updater_until_owner_drops() {
         let target =
@@ -552,13 +463,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn contract_file_and_implementation_name_the_same_marker_and_code() {
-        let (marker, code) = contract();
-        assert_eq!(PACKAGE_MANAGED_MARKER, marker);
-        assert_eq!(PACKAGE_MANAGED_CODE, code);
     }
 
     #[test]
@@ -584,10 +488,14 @@ mod tests {
         assert!(!paths(&target).1.exists());
         assert_eq!(fs::read(&target).unwrap(), b"the packaged binary");
 
-        // Without the marker the same call takes the lock, so the marker alone decides.
         fs::remove_file(package_marker(&target)).unwrap();
-        let lock = begin_install(&target).expect("an unmanaged binary updates");
-        drop(lock);
+        match ReleaseTarget::current() {
+            Ok(_) => drop(begin_install(&target).expect("an eligible binary updates")),
+            Err(reason) => {
+                assert_eq!(begin_install(&target).unwrap_err(), reason);
+                assert!(!dir.join("bifrost.update.lock").exists());
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -606,10 +514,10 @@ mod tests {
         // A Cyrillic or empty first line is not a manager name; the code still travels.
         assert_eq!(
             package_managed_refusal(&target).as_deref(),
-            Some(PACKAGE_MANAGED_CODE)
+            Some("package-managed")
         );
         assert_eq!(
-            package_managed_manager(PACKAGE_MANAGED_CODE),
+            package_managed_manager("package-managed"),
             Some(""),
             "the code alone is still a package-managed refusal"
         );
@@ -735,9 +643,14 @@ mod tests {
             parse_version("1.2.3").unwrap()
         );
         assert!(parse_version("garbage").is_err());
-        assert!(r.asset("windows").unwrap().name.ends_with(".exe"));
-        assert!(r.asset("linux").unwrap().name.ends_with(".tar.gz"));
-        assert!(r.asset("macos").is_err());
+        assert_eq!(
+            r.asset(ReleaseTarget::WindowsX64).unwrap().name,
+            "bifrost-0.1.3-windows-x86_64.exe"
+        );
+        assert_eq!(
+            r.asset(ReleaseTarget::LinuxX64).unwrap().name,
+            "bifrost-0.1.3-linux-x86_64.tar.gz"
+        );
     }
     #[test]
     fn extracts_release_tar_layout_without_running_scripts() {
@@ -809,7 +722,7 @@ mod tests {
         release
             .assets
             .retain(|asset| asset.name.starts_with("bifrost-"));
-        let filename = release.asset(std::env::consts::OS).unwrap().name.clone();
+        let filename = release.asset(FIXTURE_TARGET).unwrap().name.clone();
         release.assets.extend([
             Asset {
                 name: "SHA256SUMS.txt".into(),
@@ -832,14 +745,26 @@ mod tests {
                 sums.as_bytes().to_vec()
             })
         };
-        assert!(verify_release_manifest(&release, key.public_key().as_ref(), fetch).is_ok());
+        assert!(verify_release_manifest(
+            &release,
+            FIXTURE_TARGET,
+            key.public_key().as_ref(),
+            fetch
+        )
+        .is_ok());
 
         release.tag_name = "v9.9.9".into();
         release.assets.push(Asset {
             name: filename.replace("0.1.3", "9.9.9"),
             browser_download_url: "https://github.com/binary".into(),
         });
-        assert!(verify_release_manifest(&release, key.public_key().as_ref(), fetch).is_err());
+        assert!(verify_release_manifest(
+            &release,
+            FIXTURE_TARGET,
+            key.public_key().as_ref(),
+            fetch
+        )
+        .is_err());
     }
     #[test]
     fn release_signature_accepts_valid_exact_bytes() {
@@ -996,11 +921,7 @@ mod tests {
     /// in this test; the packaged key and the real downloader are never involved.
     fn seam_release(key: &ring::signature::Ed25519KeyPair, archive: &[u8]) -> (Release, Vec<u8>) {
         let mut release = release();
-        let suffix = if cfg!(windows) {
-            "windows-x86_64.exe"
-        } else {
-            "linux-x86_64.tar.gz"
-        };
+        let suffix = FIXTURE_TARGET.suffix();
         let name = format!("bifrost-{}-{suffix}", release.version().unwrap());
         let sums = format!("{}  {name}\n", sha256_hex(archive));
         let signature = key.sign(sums.as_bytes());
@@ -1031,7 +952,7 @@ mod tests {
         let sums = format!(
             "{}  {}\n",
             sha256_hex(&archive),
-            release.asset(std::env::consts::OS).unwrap().name
+            release.asset(FIXTURE_TARGET).unwrap().name
         );
 
         let mut manifest_fetch = |url: &str, cap: u64| -> Result<Vec<u8>, String> {
@@ -1064,6 +985,7 @@ mod tests {
         };
         let bytes = prepare_with(
             &release,
+            FIXTURE_TARGET,
             key.public_key().as_ref(),
             &mut manifest_fetch,
             &mut archive_fetch,
@@ -1087,6 +1009,7 @@ mod tests {
             };
         let error = prepare_with(
             &release,
+            FIXTURE_TARGET,
             key.public_key().as_ref(),
             &mut wrong_signature,
             &mut never_fetched,
@@ -1101,6 +1024,7 @@ mod tests {
             |_url: &str, _cap: u64, _progress: &mut dyn FnMut(u64, Option<u64>)| Ok(other.clone());
         let error = prepare_with(
             &release,
+            FIXTURE_TARGET,
             key.public_key().as_ref(),
             &mut manifest_fetch,
             &mut swapped,
@@ -1113,16 +1037,11 @@ mod tests {
     #[test]
     fn preparation_refuses_a_release_without_this_platforms_binary_asset() {
         let mut release = release();
-        // Releases publish x86_64 archives only: on any other host the updater must
-        // hit the honest missing-asset refusal and fetch nothing.
+        // Even a supported target must not fall back to another binary.
         release
             .assets
             .retain(|asset| !asset.name.starts_with("bifrost-"));
-        let suffix = if cfg!(windows) {
-            "windows-x86_64.exe"
-        } else {
-            "linux-x86_64.tar.gz"
-        };
+        let suffix = FIXTURE_TARGET.suffix();
         let expected = format!(
             "Missing asset: bifrost-{}-{suffix}",
             release.version().unwrap()
@@ -1136,6 +1055,7 @@ mod tests {
             };
         let error = prepare_with(
             &release,
+            FIXTURE_TARGET,
             &[0u8; 32],
             &mut no_manifest,
             &mut no_archive,

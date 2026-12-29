@@ -975,11 +975,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_recovery_cannot_become_an_empty_normal_release_ack() {
-        let snapshot = EnvSnapshot::new(if cfg!(windows) {
-            platform_probe::HostOs::Windows
-        } else {
-            platform_probe::HostOs::Linux
-        });
+        let snapshot = EnvSnapshot::new(platform_probe::HostOs::current());
         let (mut backend, _, _) = refuse(&snapshot, "no native input backend");
         let Backend::Dry(dry) = &mut backend else {
             panic!("unsupported backend must remain dry");
@@ -1016,11 +1012,7 @@ mod tests {
     #[test]
     fn explicit_dry_clipboard_survives_an_unsupported_session_probe() {
         let dir = temp_dir("unsupported");
-        let snapshot = EnvSnapshot::new(if cfg!(windows) {
-            platform_probe::HostOs::Windows
-        } else {
-            platform_probe::HostOs::Linux
-        });
+        let snapshot = EnvSnapshot::new(platform_probe::HostOs::current());
         let (backend, ready, _) = unsupported_dry(
             &snapshot,
             "probe could not detect the session",

@@ -26,8 +26,7 @@ impl Drop for Runtime {
 }
 
 struct Refresh {
-    task: tokio::task::JoinHandle<()>,
-    result: mpsc::Receiver<(
+    task: tokio::task::JoinHandle<(
         NodeId,
         SocketAddr,
         Result<transport::manager::DiscoveryRoute, transport::manager::DiscoveryRouteError>,
@@ -467,13 +466,11 @@ impl Session {
                 }
             });
         }
-        let result = self
-            .discovery
-            .refresh
-            .as_mut()
-            .and_then(|refresh| refresh.result.try_recv().ok());
-        if let Some((peer, address, result)) = result {
-            self.discovery.refresh = None;
+        if let Some(mut refresh) = self.discovery.refresh.take_if(|r| r.task.is_finished()) {
+            let Ok((peer, address, result)) = (&mut refresh.task).await else {
+                tracing::warn!("LAN discovery route check stopped; keeping the last address");
+                return;
+            };
             match result {
                 Ok(
                     transport::manager::DiscoveryRoute::Verified
@@ -503,13 +500,18 @@ impl Session {
                 && now.saturating_duration_since(*at) < Duration::from_secs(30)
         });
         for _ in 0..32 {
-            let received = self
-                .discovery
-                .runtime
-                .as_mut()
-                .and_then(|runtime| runtime.events.try_recv().ok());
-            let Some(received) = received else {
+            let Some(runtime) = &mut self.discovery.runtime else {
                 break;
+            };
+            let received = match runtime.events.try_recv() {
+                Ok(received) => received,
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    // Rejoin on the next adapter scan even if the addresses did not change.
+                    // Never spin on a failing socket or discard the authenticated routes.
+                    self.discovery.runtime = None;
+                    break;
+                }
             };
             let Some(peer) = self.discovery.table.insert(self.node_id, &received, now) else {
                 continue;
@@ -531,12 +533,11 @@ impl Session {
             self.discovery.attempts.insert(peer, now);
             let manager = std::sync::Arc::clone(&self.manager);
             let address = received.address;
-            let (tx, result) = mpsc::channel(1);
             let task = tokio::spawn(async move {
                 let outcome = manager.refresh_discovered_route(peer, address).await;
-                let _ = tx.send((peer, address, outcome)).await;
+                (peer, address, outcome)
             });
-            self.discovery.refresh = Some(Refresh { task, result });
+            self.discovery.refresh = Some(Refresh { task });
         }
     }
 }
@@ -589,6 +590,55 @@ mod tests {
         assert!(follow_selected_adapters(saved, vec![wifi.clone()], None).is_empty());
         assert!(follow_selected_adapters(Ipv4Addr::LOCALHOST, vec![wifi.clone()], None).is_empty());
         assert!(follow_selected_adapters(saved, vec![wifi.clone(), wifi], Some("WIFI")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_receiver_drains_its_last_beacon_and_allows_rejoining() {
+        let mut fixture = super::super::test_support::build("discovery-rejoin").await;
+        let s = &mut fixture.session;
+        s.discovery.enabled = true;
+        let (state, _updates) = watch::channel(s.discovery_advertisement());
+        let (tx, events) = mpsc::channel(1);
+        s.discovery.runtime = Some(Runtime {
+            state,
+            events,
+            task: tokio::spawn(std::future::pending()),
+        });
+        let next_scan = Instant::now() + SCAN_INTERVAL;
+        s.discovery.next_adapter_scan = Some(next_scan);
+        s.service_discovery().await;
+        assert!(s.discovery.runtime.is_some(), "an idle socket stays joined");
+
+        let mut beacon = s.discovery_advertisement().beacon;
+        beacon.node_id = "12".repeat(32);
+        let address = "192.168.1.2:47901".parse().unwrap();
+        tx.try_send(Received { beacon, address }).unwrap();
+        drop(tx);
+        s.discovery.next_service = None;
+        s.service_discovery().await;
+        assert_eq!(
+            s.discovery.table.peers().next().unwrap().address,
+            address.to_string()
+        );
+        assert!(s.discovery.runtime.is_none());
+        assert_eq!(s.discovery.next_adapter_scan, Some(next_scan));
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_route_check_does_not_block_subsequent_checks() {
+        let mut fixture = super::super::test_support::build("discovery-cancel").await;
+        let s = &mut fixture.session;
+        s.discovery.enabled = true;
+        let task = tokio::spawn(std::future::pending());
+        task.abort();
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        s.discovery.refresh = Some(Refresh { task });
+        s.service_discovery().await;
+        assert!(s.discovery.refresh.is_none());
+        fixture.close().await;
     }
 
     #[tokio::test]

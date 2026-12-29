@@ -7230,6 +7230,20 @@ mod link_generation_tests {
         assert_eq!(session.layout_connections.get(&peer), Some(&connection_b));
         assert_eq!(session.clipboard_links.get(&peer).unwrap().0, connection_b);
         assert!(session.clipboard_follow.peers.contains_key(&peer));
+        let support = session.peer_platform_support(&peer).unwrap();
+        assert!(support.receive && !support.capture && !support.text_clipboard);
+        session
+            .on_link_event(LinkEvent::Message {
+                peer,
+                message: transport::convert::Inbound::CapabilitiesChanged(vec![
+                    protocol::wire::Capability::Inject as i32,
+                    protocol::wire::Capability::TextClipboard as i32,
+                ]),
+            })
+            .await;
+        let support = session.peer_platform_support(&peer).unwrap();
+        assert!(!support.receive, "injection alone cannot receive a handoff");
+        assert!(support.text_clipboard && !support.image_clipboard);
         assert_eq!(session.router.focus(), fr::FocusState::Preparing);
         assert!(!session.agent_lost_reported);
         session
@@ -7243,6 +7257,7 @@ mod link_generation_tests {
         assert!(!session.layout_connections.contains_key(&peer));
         assert!(!session.clipboard_links.contains_key(&peer));
         assert!(!session.clipboard_follow.peers.contains_key(&peer));
+        assert!(session.peer_platform_support(&peer).is_none());
         // This fixture has no agent process: releasing capture reports AgentLost,
         // which completes the FSM's release immediately instead of awaiting its guard.
         assert!(session.agent_lost_reported);
@@ -7914,6 +7929,8 @@ mod startup_ready_tests {
     async fn injection_loss_withdraws_receiver_capabilities_without_disabling_clipboard() {
         let mut fixture = test_support::build_live("eis-lost").await;
         let session = &mut fixture.session;
+        assert!(session.gui_status().await.platform_support.is_none());
+        session.agent.mark_ready();
         session
             .adopt_agent_capabilities(&[
                 "INJECT".into(),
@@ -7922,6 +7939,7 @@ mod startup_ready_tests {
             ])
             .await;
         let before = session.gui_status().await;
+        assert!(before.platform_support.unwrap().receive);
         assert!(!before
             .capabilities_unavailable
             .iter()
@@ -7941,6 +7959,8 @@ mod startup_ready_tests {
             status.agent_degraded_reason,
             ipc::agent::PORTAL_INJECTION_LOST
         );
+        let support = status.platform_support.unwrap();
+        assert!(!support.receive && support.text_clipboard);
         for name in ["INJECT", "ABSOLUTE_POINTER"] {
             assert!(status
                 .capabilities_unavailable

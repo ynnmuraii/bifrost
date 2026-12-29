@@ -849,6 +849,8 @@ pub struct Settings {
     pub autostart: bool,
     /// A failed change to the system login entry.
     pub autostart_error: Option<String>,
+    /// Present while the desktop cannot confirm a visible tray icon.
+    pub tray_warning: Option<Key>,
 }
 
 /// A stored local or wildcard bind is never a remote LAN destination.
@@ -1148,6 +1150,15 @@ impl ViewModel {
             status.edge_pause_minutes = 0;
             status.workday = None;
             status.local_listener = None;
+            status.platform_support = None;
+            status.capabilities_unavailable.clear();
+            status.hotkeys.clear();
+            status.allow_unclassified_portal_text = None;
+            status.clipboard_images_supported = false;
+            for member in &mut status.members {
+                member.online = false;
+                member.platform_support = None;
+            }
         }
         self.inflight.clear();
         self.profiles.disconnected();
@@ -2538,6 +2549,7 @@ impl ViewModel {
             return false;
         };
         self.connection.is_connected()
+            && self.workspace().is_some()
             && status.clipboard_enabled
             && !self.capability_missing("TEXT_CLIPBOARD")
             && self.clipboard_images_supported()
@@ -3632,6 +3644,7 @@ impl Action {
 pub struct Bridge {
     view: ViewModel,
     client: GuiClient,
+    pub(crate) update_handoff: crate::updater_runtime::CoreHandoff,
     restart_wait: Option<(crate::core_exit::Wait, bool)>,
     peer_pid: Option<u32>,
     core_unit: Option<String>,
@@ -3644,6 +3657,7 @@ impl Bridge {
         Bridge {
             view,
             client,
+            update_handoff: Default::default(),
             restart_wait: None,
             peer_pid: None,
             core_unit: None,
@@ -3921,6 +3935,7 @@ impl Bridge {
                     self.peer_pid = pid;
                     self.core_unit = unit;
                     self.view.on_connected(&endpoint);
+                    self.update_handoff.connected();
                     self.view.request_audio_status(Instant::now());
                     // §4 of the build spec: a fresh link asks for the status and the document.
                     self.dispatch(Action::Refresh, Instant::now());
@@ -3946,6 +3961,12 @@ impl Bridge {
                         )
                     {
                         continue;
+                    }
+                    // Preserve status / reconnect order even if the event queue spans
+                    // both service processes in a single paint cycle.
+                    if let Some(Msg::Status(status)) = &frame.msg {
+                        self.update_handoff
+                            .observe(&status.update_notice, Instant::now());
                     }
                     self.view.apply(*frame);
                     self.send_outgoing();

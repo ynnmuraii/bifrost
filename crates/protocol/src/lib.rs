@@ -78,6 +78,33 @@ pub use bifrost::ipc::v1 as ipc;
 /// The wire messages (`bifrost.v1`).
 pub use bifrost::v1 as wire;
 
+impl ipc::Status {
+    /// Keep the service report intact; untrusted discovery hints use only the room
+    /// left in a GUI status frame, before the core clones it for each subscriber.
+    pub fn set_discovered_peers<'a>(
+        &mut self,
+        peers: impl ExactSizeIterator<Item = &'a ipc::DiscoveredPeer>,
+    ) {
+        use prost::{encoding::message, Message};
+
+        self.discovered_peers.clear();
+        if peers.len() == 0 {
+            return;
+        }
+        // Two maximal uint64 fields (seq, request_id), tag 40 and a length up to 64 KiB.
+        const ENVELOPE: usize = 2 * (1 + 10) + 2 + 3;
+        let mut room = MAX_FRAME_IPC.saturating_sub(ENVELOPE + self.encoded_len());
+        self.discovered_peers.reserve(peers.len());
+        for peer in peers {
+            let Some(left) = room.checked_sub(message::encoded_len(29, peer)) else {
+                break;
+            };
+            room = left;
+            self.discovered_peers.push(peer.clone());
+        }
+    }
+}
+
 impl std::fmt::Debug for ipc::ClipboardHistoryEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClipboardHistoryEntry")

@@ -263,6 +263,10 @@ fn the_gui_endpoint_answers_and_pushes_the_status() {
     assert!(!bound.waiting_for_adapter);
     assert_eq!(status.members.len(), 1, "one peer is linked: {status:?}");
     assert!(status.members[0].online);
+    let local = status.platform_support.expect("ready local agent");
+    let remote = status.members[0].platform_support.expect("linked receiver");
+    assert!(local.capture && remote.receive);
+    assert!(!local.image_clipboard && !remote.image_clipboard);
     // `Status.members[].display_name` comes from the trust record, and that record's name is
     // what the pairing ceremony read from the peer's `PairHello` — the configured
     // `node.display_name`, which this harness sets to "receiver" for the other node.

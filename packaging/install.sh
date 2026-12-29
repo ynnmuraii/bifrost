@@ -3,7 +3,7 @@
 set -eu
 arch=$(uname -m)
 if [ "$(uname -s)" != Linux ]; then
-    echo 'Bifrost runs on Linux only.' >&2
+    echo 'This installer is for Linux only.' >&2
     exit 1
 fi
 if [ "$arch" != x86_64 ]; then
@@ -32,8 +32,19 @@ if [ "${1-}" = --uninstall ]; then
     done
 else
     source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-    mkdir -p "$HOME/.local/bin" "$applications" "$icons/scalable/apps"
-    install -m 0755 "$source_dir/bifrost" "$bin"
+    mkdir -p "$HOME/.local/bin"
+    # Run from the destination filesystem: the download directory may be mounted noexec.
+    # An incompatible loader or libc must not remove a working installation.
+    candidate=$(mktemp "$bin.XXXXXX")
+    trap 'rm -f "$candidate"' EXIT
+    install -m 0755 "$source_dir/bifrost" "$candidate"
+    if ! "$candidate" --version >/dev/null; then
+        echo 'This build requires x86_64 Linux with glibc 2.35 or later. Check executable permissions or build from source.' >&2
+        exit 1
+    fi
+    mv -fT "$candidate" "$bin"
+    trap - EXIT
+    mkdir -p "$applications" "$icons/scalable/apps"
     # Desktop Entry quoted arguments escape backslash, quote, dollar and backtick;
     # literal percent signs must be doubled to avoid desktop field-code expansion.
     escaped=$(printf '%s' "$bin" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/\$/\\\\$/g; s/`/\\\\`/g; s/%/%%/g')

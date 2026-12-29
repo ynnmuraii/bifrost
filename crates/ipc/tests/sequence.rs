@@ -206,6 +206,173 @@ async fn gui_frames_stamp_seq_and_pass_the_request_id_through() {
     assert_eq!(core.recv().await.unwrap().request_id, 0);
 }
 
+// Full discovery table with 32 four-byte characters per name.
+fn discovery_hints() -> Vec<protocol::ipc::DiscoveredPeer> {
+    use protocol::ipc::DiscoveredPeer;
+    (100..228)
+        .map(|id| DiscoveredPeer {
+            node_id: format!("{id:064x}"),
+            display_name: "𠀀".repeat(32),
+            system_name: "𠀀".repeat(32),
+            address: "192.168.1.100:47901".into(),
+            pairing_open: true,
+            protocol_version: protocol::PROTOCOL_MAJOR,
+            supports_pairing_requests: true,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_legacy_window_and_service_exchange_status_without_guessing_platform_support() {
+    use prost::Message;
+    use protocol::ipc::{MemberStatus, PlatformSupport, Status};
+
+    // The part understood by both windows. Unknown fields have to be skipped at
+    // both nesting levels without losing the enclosing message or its request id.
+    #[derive(Clone, PartialEq, Message)]
+    struct OldMember {
+        #[prost(string, tag = "1")]
+        node_id: String,
+        #[prost(bool, tag = "3")]
+        online: bool,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct OldStatus {
+        #[prost(bool, tag = "4")]
+        connected: bool,
+        #[prost(message, repeated, tag = "16")]
+        members: Vec<OldMember>,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct OldFrame {
+        #[prost(uint64, tag = "1")]
+        seq: u64,
+        #[prost(uint64, tag = "2")]
+        request_id: u64,
+        #[prost(message, optional, tag = "40")]
+        status: Option<OldStatus>,
+    }
+
+    let support = PlatformSupport {
+        capture: true,
+        receive: true,
+        emergency_hotkey: true,
+        text_clipboard: true,
+        image_clipboard: true,
+    };
+    let mut status = Status {
+        connected: true,
+        platform_support: Some(support),
+        members: (1..=protocol::N_MAX)
+            .map(|id| MemberStatus {
+                node_id: format!("{id:064x}"),
+                display_name: "LAPTOP".into(),
+                online: true,
+                platform_support: Some(support),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let peers = discovery_hints();
+    status.set_discovered_peers(peers.iter());
+    assert_eq!(status.discovered_peers, peers);
+    let (a, b) = duplex();
+    let mut current = GuiLink::new(a);
+    let mut legacy = Framed::ipc(b);
+    let frame = GuiFrame {
+        seq: 1,
+        request_id: 7,
+        msg: Some(gui_frame::Msg::Status(status)),
+    };
+    let size = frame.encoded_len();
+    assert!(size <= protocol::MAX_FRAME_IPC, "GUI status: {size} bytes");
+    let (sent, received) = tokio::join!(
+        current.send(7, frame.msg.unwrap()),
+        legacy.recv::<OldFrame>()
+    );
+    sent.unwrap();
+    let old = received.unwrap();
+    let report = old.status.as_ref().unwrap();
+    assert!(report.connected && report.members[0].online);
+    assert_eq!(report.members[0].node_id, format!("{:064x}", 1));
+    legacy.send(&old).await.unwrap();
+    let reply = current.recv().await.unwrap();
+    assert_eq!(reply.request_id, 7);
+    let Some(gui_frame::Msg::Status(report)) = reply.msg else {
+        panic!("lost status in the legacy reply");
+    };
+    assert!(report.connected && report.platform_support.is_none());
+    assert!(report.members[0].online && report.members[0].platform_support.is_none());
+}
+
+#[tokio::test]
+async fn dense_status_keeps_service_fields_and_only_whole_discovery_hints() {
+    use prost::Message;
+    use protocol::ipc::{AppEdge, PendingUnpairNotice, PlatformSupport, Status};
+
+    let hints = discovery_hints();
+    let mut status = Status {
+        game_guard_block_apps: (0..64).map(|id| format!("b{id:0127}")).collect(),
+        game_guard_allow_apps: (0..64).map(|id| format!("a{id:0127}")).collect(),
+        app_edges: (0..16)
+            .map(|id| AppEdge {
+                app: format!("e{id:0127}"),
+                mode: "block".into(),
+            })
+            .collect(),
+        pending_unpairs: (0..16)
+            .map(|id| PendingUnpairNotice {
+                node_id: format!("{id:064x}"),
+                created_unix_secs: 1_800_000_000,
+            })
+            .collect(),
+        platform_support: Some(PlatformSupport {
+            receive: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let service = status.clone();
+    status.set_discovered_peers(hints.iter());
+    let count = status.discovered_peers.len();
+    assert!((1..hints.len()).contains(&count));
+    assert_eq!(status.discovered_peers, hints[..count]);
+    let mut frame = GuiFrame {
+        seq: u64::MAX,
+        request_id: u64::MAX,
+        msg: Some(gui_frame::Msg::Status(status)),
+    };
+    assert!(frame.encoded_len() <= protocol::MAX_FRAME_IPC);
+    let Some(gui_frame::Msg::Status(large)) = &mut frame.msg else {
+        unreachable!()
+    };
+    large.discovered_peers.push(hints[count].clone());
+    assert!(frame.encoded_len() > protocol::MAX_FRAME_IPC);
+    let Some(gui_frame::Msg::Status(mut status)) = frame.msg else {
+        unreachable!()
+    };
+    status.set_discovered_peers(hints.iter());
+    let (a, b) = duplex();
+    let (mut core, mut gui) = (GuiLink::new(a), GuiLink::new(b));
+    let (sent, received) = tokio::join!(
+        core.send(u64::MAX, gui_frame::Msg::Status(status)),
+        gui.recv()
+    );
+    sent.unwrap();
+    let received = received.unwrap();
+    assert_eq!((received.seq, received.request_id), (1, u64::MAX));
+    let Some(gui_frame::Msg::Status(mut report)) = received.msg else {
+        panic!("lost status")
+    };
+    assert_eq!(std::mem::take(&mut report.discovered_peers), hints[..count]);
+    assert_eq!(report, service);
+    core.send(0, gui_frame::Msg::GetStatus(GetStatus {}))
+        .await
+        .unwrap();
+    assert_eq!(gui.recv().await.unwrap().seq, 2);
+}
+
 #[tokio::test]
 async fn gui_seq_violations_are_reported_as_sequence_errors() {
     let (writer, reader) = duplex();

@@ -274,7 +274,7 @@ fn every_missing_x11_extension_combination_is_refused() {
             xi2: mask & 2 != 0,
             randr: mask & 4 != 0,
         };
-        let expected: Vec<_> = [(1, "XTEST"), (2, "XInput2"), (4, "RANDR")]
+        let expected: Vec<_> = [(1, "XTEST"), (2, "XInput2"), (4, "RANDR 1.5")]
             .into_iter()
             .filter(|(bit, _)| mask & bit == 0)
             .map(|(_, name)| name)
@@ -296,6 +296,26 @@ fn every_missing_x11_extension_combination_is_refused() {
     let mut snapshot = x11();
     snapshot.x11 = None;
     assert!(decide(&snapshot, BackendOverride::Auto).is_err());
+}
+
+#[test]
+fn other_hosts_never_borrow_a_linux_or_windows_backend() {
+    for mut snapshot in [x11(), wayland()] {
+        for os in ["macos", "freebsd"] {
+            snapshot.host = HostOs::Unsupported(os);
+            assert_eq!(snapshot.session_hint(), None);
+            for requested in [
+                BackendOverride::Auto,
+                BackendOverride::X11,
+                BackendOverride::Wayland,
+            ] {
+                assert!(decide(&snapshot, requested)
+                    .unwrap_err()
+                    .reason
+                    .contains(os));
+            }
+        }
+    }
 }
 
 #[test]

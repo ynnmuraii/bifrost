@@ -1,10 +1,9 @@
 #!/bin/sh
 # Builds an AppDir from an already built `target/release/bifrost`.
 #
-# An AppImage is a file the user owns, so unlike a package it is not marked package-managed:
-# the in-app updater may replace it. It is not published in the release asset set (that stays
-# exactly five files plus SHA256SUMS.txt and its signature); this script only proves the
-# layout builds and runs.
+# The updater cannot replace a binary inside the mounted image. Mark the AppDir
+# as package-managed: replace the complete image instead. AppImage is not one
+# of the five published release assets.
 #
 # `appimagetool` is an external build-time tool and is not vendored here; this script builds
 # the AppDir and stops, so the AppImage itself is never produced in this repository.

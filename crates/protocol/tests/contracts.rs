@@ -1524,6 +1524,32 @@ fn activity_ownership_has_no_implicit_authority_from_an_old_gui_or_agent() {
 }
 
 #[test]
+fn platform_support_distinguishes_no_report_from_no_capabilities() {
+    use prost::Message;
+    for support in [
+        ipc::PlatformSupport::default(),
+        ipc::PlatformSupport {
+            receive: true,
+            text_clipboard: true,
+            ..Default::default()
+        },
+    ] {
+        let member = ipc::MemberStatus {
+            platform_support: Some(support),
+            ..Default::default()
+        };
+        let status = ipc::Status {
+            platform_support: Some(support),
+            ..Default::default()
+        };
+        assert_eq!(&member.encode_to_vec()[..2], &[0x82, 1]);
+        assert_eq!(&status.encode_to_vec()[..2], &[0x8a, 4]);
+        round_trip(Channel::Ipc, member);
+        round_trip(Channel::Ipc, status);
+    }
+}
+
+#[test]
 fn local_listener_distinguishes_legacy_unavailable_and_an_explicit_override() {
     use prost::Message;
     assert!(ipc::Status::decode([0x20, 1].as_slice())

@@ -11,6 +11,19 @@ pub enum HostOs {
     Windows,
     /// Linux (X11 or Wayland).
     Linux,
+    /// No native input backend for this target.
+    Unsupported(&'static str),
+}
+
+impl HostOs {
+    /// The target OS, independent of graphical session variables.
+    pub fn current() -> Self {
+        match std::env::consts::OS {
+            "windows" => Self::Windows,
+            "linux" => Self::Linux,
+            os => Self::Unsupported(os),
+        }
+    }
 }
 
 /// `version` properties of the `org.freedesktop.portal.*` interfaces this product
@@ -68,7 +81,7 @@ pub struct X11Extensions {
     pub xtest: bool,
     /// The `XInputExtension` at version `>= 2.0` (raw capture).
     pub xi2: bool,
-    /// The `RANDR` extension (display topology).
+    /// `RANDR` at version `>= 1.5` (`GetMonitors`).
     pub randr: bool,
 }
 
@@ -88,7 +101,7 @@ impl X11Extensions {
             missing.push("XInput2");
         }
         if !self.randr {
-            missing.push("RANDR");
+            missing.push("RANDR 1.5");
         }
         missing
     }

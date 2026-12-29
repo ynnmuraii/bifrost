@@ -1,5 +1,5 @@
 Package: bifrost
-Version: 0.6.0
+Version: 0.6.1
 Section: utils
 Priority: optional
 Architecture: amd64

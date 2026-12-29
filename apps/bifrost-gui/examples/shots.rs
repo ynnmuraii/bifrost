@@ -605,6 +605,12 @@ fn main() -> std::process::ExitCode {
                 format!("{prefix}-inspector-{tag}"),
                 mockup(theme, None, lang),
             ));
+            let mut restricted = mockup(theme, Some(Modal::Settings), lang);
+            restricted.settings.tray_warning = Some(ui_text::Key::TrayMissing);
+            restricted.update = bifrost_gui::updater::State::Unavailable(
+                bifrost_desktop::update::UNSUPPORTED.into(),
+            );
+            states.push((format!("{prefix}-no-tray-{tag}"), restricted));
             states.push((
                 format!("{prefix}-main-window-{tag}"),
                 with_window(mockup(theme, None, lang)),
@@ -841,6 +847,11 @@ fn update_shots(dir: &Path) -> std::process::ExitCode {
             for (state_tag, state) in [
                 ("current", State::Current),
                 ("checking", State::Checking),
+                (
+                    "unsupported",
+                    State::Unavailable(bifrost_desktop::update::UNSUPPORTED.into()),
+                ),
+                ("managed", State::Unavailable("package-managed:deb".into())),
                 ("available", State::Available(release.clone())),
                 (
                     "error",
@@ -2181,6 +2192,11 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             .collect(),
     );
     let member = |id: &str, name: &str, online: bool, owner: bool| ipc::MemberStatus {
+        platform_support: online.then_some(ipc::PlatformSupport {
+            receive: true,
+            text_clipboard: true,
+            ..Default::default()
+        }),
         app_version: String::new(),
         remote_update: false,
         pairing_maybe_removed: false,
@@ -2251,6 +2267,13 @@ fn mockup(theme: Theme, modal: Option<Modal>, lang: ui_text::Lang) -> ViewModel 
             })
             .collect(),
         backend: "platform-win".to_owned(),
+        platform_support: Some(ipc::PlatformSupport {
+            capture: true,
+            receive: true,
+            emergency_hotkey: true,
+            text_clipboard: true,
+            image_clipboard: true,
+        }),
         // `[appearance]` as `config::AppearanceConfig` defaults it: both effects on.
         edge_effects: true,
         hide_remote_cursor: true,
@@ -2429,6 +2452,7 @@ fn with_vertical_peer(view: &ViewModel) -> Option<ViewModel> {
     view.apply(event(Msg::TopologyDoc(document)));
     if let Some(status) = view.status.as_mut() {
         status.members.push(ipc::MemberStatus {
+            platform_support: None,
             app_version: String::new(),
             remote_update: false,
             pairing_maybe_removed: false,

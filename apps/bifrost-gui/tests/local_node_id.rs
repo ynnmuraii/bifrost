@@ -31,6 +31,7 @@ fn a_third_node_mesh_names_this_computer_from_the_local_id() {
     status.owner_node_id = OWNER.to_owned();
     status.local_node_id = SELF_NODE.to_owned();
     status.members.push(ipc::MemberStatus {
+        platform_support: None,
         app_version: String::new(),
         remote_update: false,
         pairing_maybe_removed: false,

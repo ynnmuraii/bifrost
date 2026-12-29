@@ -285,6 +285,11 @@ impl Session {
                         .peer_label(&record.node_id, &record.display_name)
                         .to_owned(),
                     online: connected,
+                    platform_support: if connected {
+                        self.peer_platform_support(&record.node_id)
+                    } else {
+                        None
+                    },
                     clipboard_enabled: self
                         .peer_workspace
                         .get(&record.node_id)
@@ -322,7 +327,7 @@ impl Session {
         let applied = self
             .frozen_gui_layout()
             .map_or_else(|| self.layout_state.applied(), |fence| fence.pair);
-        ipc::Status {
+        let mut status = ipc::Status {
             features: vec![
                 ipc::GuiFeature::Rename as i32,
                 ipc::GuiFeature::Alignment as i32,
@@ -415,6 +420,7 @@ impl Session {
                 })
                 .unwrap_or_default(),
             backend: self.backend.clone(),
+            platform_support: self.local_platform_support(),
             capabilities_unavailable: self.unavailable_capabilities(),
             portal_state: self.portal_state.clone(),
             is_owner: self.router.is_owner(),
@@ -440,7 +446,7 @@ impl Session {
             transition_disabled_reason: self.transition_disabled_reason(),
             edge_effects: self.appearance.edge_effects,
             hide_remote_cursor: self.appearance.hide_remote_cursor,
-            discovered_peers: self.discovery.table.peers(),
+            discovered_peers: Vec::new(),
             discovery_enabled: self.discovery.enabled,
             accept_pairing_requests: self.pair_requests.enabled,
             allow_remote_update: self.updates.allow,
@@ -481,7 +487,9 @@ impl Session {
                 }
                 ClipboardPause::Retry => 0,
             }),
-        }
+        };
+        status.set_discovered_peers(self.discovery.table.peers());
+        status
     }
 
     /// The latency `Status` reports, out of every link in `online`.
@@ -504,6 +512,38 @@ impl Session {
             fr::LeaseSlot::Receiver(lease) => Some(lease.source),
             fr::LeaseSlot::Idle => None,
         }
+    }
+
+    fn local_platform_support(&self) -> Option<ipc::PlatformSupport> {
+        if self.agent.state() != crate::command::AgentState::Ready {
+            return None;
+        }
+        let caps = self.capabilities;
+        Some(ipc::PlatformSupport {
+            capture: caps.capture,
+            receive: caps.inject && caps.absolute_pointer,
+            emergency_hotkey: caps.emergency_hotkey
+                && self.hotkey_status.iter().any(|binding| {
+                    binding.action == ipc::HotkeyAction::EmergencyRelease as i32
+                        && binding.available
+                }),
+            text_clipboard: caps.text_clipboard,
+            image_clipboard: caps.image_clipboard,
+        })
+    }
+
+    // Both records follow Hello, CapabilitiesChanged and link teardown. Do not cache
+    // another copy in the topology: the map deliberately outlives the connection.
+    pub(super) fn peer_platform_support(&self, peer: &NodeId) -> Option<ipc::PlatformSupport> {
+        let caps = self.router.live_capabilities(peer)?;
+        let &(_, _, text_clipboard, image_clipboard, _, _) = self.clipboard_links.get(peer)?;
+        Some(ipc::PlatformSupport {
+            capture: caps.capture,
+            receive: caps.receiver_ready(),
+            emergency_hotkey: caps.emergency_hotkey,
+            text_clipboard,
+            image_clipboard,
+        })
     }
 
     /// The capability bits this node does *not* have, by their documented names.
@@ -876,7 +916,7 @@ impl Session {
                 .await;
             }
             Msg::UpdateProgress(progress) => {
-                let ok = self.update_progress(progress).await;
+                let ok = self.update_progress(progress, connection_id, &out).await;
                 answer(
                     &out,
                     request_id,

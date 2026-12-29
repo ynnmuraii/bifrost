@@ -81,7 +81,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
             })
         };
         let install = (|| {
-            let exe = updater::installed_exe()?;
+            let (exe, _) = bifrost_desktop::update::installation()?;
             // Refuse a package-managed install before the lock, before `check()` reaches the
             // network and before `replace` stages a file next to the binary. The refusal
             // `detail` keeps its prefix code so the requesting window can localize it.

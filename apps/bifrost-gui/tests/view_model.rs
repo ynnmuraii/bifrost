@@ -484,6 +484,8 @@ fn clipboard_images_toggle_is_refused_without_the_local_capability_or_sharing() 
     supported.clipboard_images_supported = true;
     vm.apply(event(Msg::Status(supported.clone())));
     assert!(vm.clipboard_images_editable());
+    vm.silent = true;
+    assert!(!vm.clipboard_images_editable());
 
     let mut off = supported.clone();
     off.clipboard_enabled = false;

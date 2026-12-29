@@ -80,7 +80,10 @@ jobs:
             install -m 0644 "apps/bifrost/assets/icon-${size}.png" "$stage/share/icons/hicolor/${size}x${size}/apps/bifrost.png"
           done
           ldd --version
-          objdump -T target/release/bifrost | grep -o 'GLIBC_[0-9.]*' | sort -Vu
+          required=$(objdump -T target/release/bifrost | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -n 1)
+          echo "Highest glibc requirement: $required"
+          test -n "$required"
+          printf '%s\n' "$required" GLIBC_2.35 | sort -V -C
           tar -czf "$RUNNER_TEMP/dist/$name.tar.gz" -C "$stage" .
           export HOME="$RUNNER_TEMP/install-test"
           export XDG_CONFIG_HOME="$HOME/.config"

@@ -79,9 +79,12 @@ pub fn probe(requested: BackendOverride) -> Result<SessionInfo, UnsupportedSessi
     decide(&read_snapshot(), requested)
 }
 
+// The X11 adapter uses GetMonitors, not just the presence of the RANDR extension.
+const MIN_RANDR: (u32, u32) = (1, 5);
+
 /// Opens `DISPLAY` and reports XTEST/XInput2/RANDR.
 ///
-/// `XInput2` requires major version `>= 2`; `RANDR` is queried at `>= 1.2`.
+/// `XInput2` requires major version `>= 2`; `RANDR` must support `GetMonitors`.
 /// Returns `None` when no X server is reachable.
 pub fn read_x11_extensions() -> Option<X11Extensions> {
     let (connection, _screen) = x11rb::connect(None).ok()?;
@@ -98,10 +101,10 @@ pub fn read_x11_extensions() -> Option<X11Extensions> {
     let xtest = has(b"XTEST");
     let randr = has(b"RANDR")
         && connection
-            .randr_query_version(1, 2)
+            .randr_query_version(MIN_RANDR.0, MIN_RANDR.1)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
-            .is_some();
+            .is_some_and(|reply| (reply.major_version, reply.minor_version) >= MIN_RANDR);
     let xi2 = has(b"XInputExtension")
         && xinput::xi_query_version(&connection, 2, 0)
             .ok()

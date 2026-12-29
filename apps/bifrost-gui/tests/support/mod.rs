@@ -145,6 +145,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
         link_review: None,
         workday: None,
         local_listener: None,
+        platform_support: None,
         activity_available: true,
         follow_activity: false,
         discovery_enabled: true,
@@ -191,6 +192,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
         game_guard_allow_apps: Vec::new(),
         members: vec![
             ipc::MemberStatus {
+                platform_support: None,
                 app_version: String::new(),
                 remote_update: false,
                 pairing_maybe_removed: false,
@@ -208,6 +210,7 @@ pub fn status_with(focus: &str) -> ipc::Status {
                 link_state: "READY".to_owned(),
             },
             ipc::MemberStatus {
+                platform_support: None,
                 app_version: String::new(),
                 remote_update: false,
                 pairing_maybe_removed: false,

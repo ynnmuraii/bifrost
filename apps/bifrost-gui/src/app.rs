@@ -68,7 +68,8 @@ pub struct GuiApp {
     /// The other half of the diagnosis: a window that minimises *without* a
     /// «the window was asked to close» line above it was not this program's close handler.
     reported_minimized: Option<bool>,
-    updater: crate::updater_runtime::Runtime,
+    tray_check_due: Option<Instant>,
+    updater: Option<crate::updater_runtime::Runtime>,
     file_picker: crate::file_picker::Picker,
     file_drag: crate::file_drag::Drag,
 }
@@ -107,6 +108,7 @@ impl GuiApp {
         crate::audio::consume_navigation(&mut view, true);
         view.settings.autostart = crate::autostart::enabled();
         let start_core = should_start_core(view.config.config_was_missing, updated, login);
+        let updater = crate::updater_runtime::Runtime::new(&mut view);
         let mut bridge = Bridge::new(view, client);
         if start_core {
             bridge.dispatch(view_model::Action::StartCore, Instant::now());
@@ -122,7 +124,8 @@ impl GuiApp {
             save_window_at: None,
             appearance: crate::system_look::Observer::new(&cc.egui_ctx),
             reported_minimized: None,
-            updater: crate::updater_runtime::Runtime::new(),
+            tray_check_due: None,
+            updater,
         }
     }
 
@@ -216,7 +219,9 @@ impl eframe::App for GuiApp {
         if self.bridge.view_mut().drain_artwork() {
             ui.ctx().request_repaint();
         }
-        self.updater.tick(&mut self.bridge, ui.ctx());
+        if let Some(updater) = &mut self.updater {
+            updater.tick(&mut self.bridge, ui.ctx());
+        }
         let close_requested = ui.ctx().input(|input| input.viewport().close_requested());
         if close_requested && self.bridge.view().audio.gui_ptt_held {
             self.bridge.dispatch(
@@ -256,6 +261,23 @@ impl eframe::App for GuiApp {
             (viewport.focused, viewport.minimized)
         });
         let minimized = minimized == Some(true);
+        if !minimized && self.bridge.view().modal == Some(view_model::Modal::Settings) {
+            if self.tray_check_due.is_none_or(|due| now >= due) {
+                self.bridge.view_mut().settings.tray_warning =
+                    match bifrost_desktop::tray_is_ready() {
+                        Ok(true) => None,
+                        Ok(false) => Some(ui_text::Key::TrayMissing),
+                        Err(_) => Some(ui_text::Key::TrayUnknown),
+                    };
+                self.tray_check_due = Some(now + Duration::from_secs(2));
+            }
+            if let Some(due) = self.tray_check_due {
+                ui.ctx()
+                    .request_repaint_after(due.saturating_duration_since(now));
+            }
+        } else {
+            self.tray_check_due = None;
+        }
         if self.bridge.view().audio.gui_ptt_held
             && (focused != Some(true)
                 || minimized
@@ -313,7 +335,9 @@ impl eframe::App for GuiApp {
         for action in output.actions {
             match action {
                 view_model::Action::Update(update) => {
-                    self.updater.action(update, &mut self.bridge, ui.ctx())
+                    if let Some(updater) = &mut self.updater {
+                        updater.action(update, &mut self.bridge, ui.ctx());
+                    }
                 }
                 view_model::Action::File(Edit::Choose) => {
                     self.bridge.dispatch(action, now);

@@ -262,6 +262,17 @@ fn router_with_peer(can_own: bool, capabilities: Capabilities) -> FocusRouter<Se
     router
 }
 
+#[test]
+fn live_capabilities_do_not_survive_link_loss_or_a_replacement_hello() {
+    let mut router = router_with_peer(true, capabilities());
+    router.set_peer_capabilities(PEER, no_capture());
+    assert_eq!(router.live_capabilities(&PEER), Some(no_capture()));
+    router.handle(1, Input::LinkDown { peer: PEER });
+    assert_eq!(router.live_capabilities(&PEER), None);
+    router.handle(2, peer_hello(false, capabilities()));
+    assert_eq!(router.live_capabilities(&PEER), Some(capabilities()));
+}
+
 fn peer_claim(router: &mut FocusRouter<SequentialIds>, now: u64, serial: u64) -> Vec<Output> {
     router.handle(
         now,
