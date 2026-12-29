@@ -524,16 +524,21 @@ mod platform {
         if !file.metadata()?.is_file() {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
-        // SAFETY: file owns this live descriptor. A successful probe owns only
-        // the marker inode, never the role's instance lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(false);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::WouldBlock {
-            Ok(true)
-        } else {
-            Err(error)
+        probe_marker(file)
+    }
+
+    pub(super) fn probe_marker(file: File) -> io::Result<bool> {
+        // The tray holds an exclusive lock. Readers must not make a stale
+        // marker look ready to another reader probing the same inode.
+        match file.try_lock_shared() {
+            Ok(()) => {
+                // A concurrent fork may keep this open file description alive
+                // until exec, so closing our descriptor alone is not enough.
+                file.unlock()?;
+                Ok(false)
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(error)) => Err(error),
         }
     }
     pub fn signal_role(namespace: &str, role: Role) -> io::Result<()> {
@@ -870,6 +875,34 @@ mod unix_tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(!target.exists());
         std::fs::remove_dir(runtime).unwrap();
+    }
+
+    #[test]
+    fn concurrent_readers_do_not_make_a_stale_marker_look_ready() {
+        let namespace = format!("bifrost-readers-{}", std::process::id());
+        let marker = platform::directory(&namespace).unwrap().join("tray.ready");
+        std::fs::write(&marker, std::process::id().to_string()).unwrap();
+        let reader = std::fs::File::open(&marker).unwrap();
+        reader.try_lock_shared().unwrap();
+        assert!(!platform::tray_is_ready(&namespace).unwrap());
+        reader.unlock().unwrap();
+        std::fs::remove_file(marker).unwrap();
+    }
+
+    #[test]
+    fn an_inherited_probe_descriptor_cannot_keep_a_stale_marker_locked() {
+        let dir = scratch("probe");
+        let marker = dir.join("tray.ready");
+        std::fs::write(&marker, std::process::id().to_string()).unwrap();
+        // Like fork, try_clone retains the same open file description.
+        let inherited = std::fs::File::open(&marker).unwrap();
+        assert!(!platform::probe_marker(inherited.try_clone().unwrap()).unwrap());
+        let next = std::fs::File::open(&marker).unwrap();
+        next.try_lock()
+            .expect("an earlier probe must not retain a lock");
+        assert!(platform::probe_marker(inherited).unwrap());
+        drop(next);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
