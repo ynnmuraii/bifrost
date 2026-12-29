@@ -82,10 +82,26 @@ jobs:
           ldd --version
           objdump -T target/release/bifrost | grep -o 'GLIBC_[0-9.]*' | sort -Vu
           tar -czf "$RUNNER_TEMP/dist/$name.tar.gz" -C "$stage" .
-          HOME="$RUNNER_TEMP/install-test" "$stage/install.sh"
-          HOME="$RUNNER_TEMP/install-test" "$RUNNER_TEMP/install-test/.local/bin/bifrost" --version
-          HOME="$RUNNER_TEMP/install-test" "$stage/install.sh" --uninstall
-          test -z "$(find "$RUNNER_TEMP/install-test" -type f -print -quit)"
+          export HOME="$RUNNER_TEMP/install-test"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          profile="$XDG_CONFIG_HOME/bifrost"
+          mkdir -p "$profile"
+          echo '# user settings' > "$profile/config.toml"
+          echo '# paired computers' > "$profile/trust.toml"
+          sha256sum "$profile/config.toml" "$profile/trust.toml" > "$RUNNER_TEMP/preserved.txt"
+          "$stage/install.sh"
+          cmp "$stage/bifrost" "$HOME/.local/bin/bifrost"
+          installed=$("$HOME/.local/bin/bifrost" --version)
+          test "${installed##* }" = "$version"
+          sha256sum -c "$RUNNER_TEMP/preserved.txt"
+          "$stage/install.sh" --uninstall
+          sha256sum -c "$RUNNER_TEMP/preserved.txt"
+          # update-desktop-database maintains this shared cache even after the last app is removed.
+          cache="$HOME/.local/share/applications/mimeinfo.cache"
+          test ! -L "$cache"
+          if [ -f "$cache" ] && grep -Fi 'bifrost.desktop' "$cache"; then exit 1; fi
+          remaining=$(find "$HOME" ! -type d ! -path "$profile/config.toml" ! -path "$profile/trust.toml" ! -path "$cache" -print)
+          if [ -n "$remaining" ]; then printf 'Left after uninstall:\n%s\n' "$remaining"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
