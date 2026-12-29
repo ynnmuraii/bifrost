@@ -2063,6 +2063,45 @@ fn pairing_request_setting_keeps_its_label_clear_of_the_toggle() {
 }
 
 #[test]
+fn a_timed_out_external_restart_allows_checking_again_but_not_while_waiting() {
+    use bifrost_gui::updater::{Action as Update, State};
+    let mut vm = connected();
+    vm.modal = Some(Modal::Settings);
+    let status = vm.status.as_mut().unwrap();
+    status.update_notice = "restart-gui-core:0.6.1".into();
+    status.update_nodes.push(ipc::NodeUpdate {
+        status: "restarting".into(),
+        ..Default::default()
+    });
+    vm.on_disconnected("service restart".into());
+    vm.look.reduce_motion = true;
+    let check = ui_text::text(vm.look.language, ui_text::Key::CheckUpdates);
+    let click_check = |vm: &ViewModel| {
+        let mut h = Harness::new();
+        h.frame(vm, false, SIZE, Vec::new());
+        h.now += Duration::from_millis(500);
+        let frame = h.settle(vm, false);
+        let button = frame.texts.iter().find(|(t, _)| t == check).unwrap().1;
+        h.frame(vm, false, SIZE, click_at(button.center()))
+            .output
+            .actions
+    };
+    vm.update = State::Restarting;
+    assert!(click_check(&vm).is_empty());
+    vm.update =
+        State::Error(ui_text::text(vm.look.language, ui_text::Key::UpdateCoreTimeout).into());
+    assert_eq!(click_check(&vm), vec![Action::Update(Update::Check)]);
+    // An ordinary active batch still blocks a new check, even if its owner is offline.
+    vm.status.as_mut().unwrap().update_notice.clear();
+    assert!(click_check(&vm).is_empty());
+
+    let mut h = Harness::new();
+    h.settle(&vm, false);
+    let outside = h.frame(&vm, false, SIZE, click_at(egui::pos2(60.0, 100.0)));
+    assert_eq!(outside.output.actions, vec![Action::CloseModal]);
+}
+
+#[test]
 fn updater_uses_a_startup_segment_and_aligned_release_actions() {
     use bifrost_gui::updater::{Action as Update, Release, State};
     for lang in [ui_text::Lang::Ru, ui_text::Lang::En] {
@@ -2081,10 +2120,11 @@ fn updater_uses_a_startup_segment_and_aligned_release_actions() {
             harness.now += Duration::from_millis(500);
             let frame = harness.settle(&vm, false);
             let bounds = |needle: &str| {
+                // The map behind the dialog can carry the same Update label.
                 frame
-                    .texts
+                    .visible_texts
                     .iter()
-                    .find(|(text, _)| text == needle)
+                    .rfind(|(text, _)| text == needle)
                     .unwrap_or_else(|| panic!("missing {needle}"))
                     .1
             };
@@ -2145,6 +2185,8 @@ fn updater_uses_a_startup_segment_and_aligned_release_actions() {
                 }),
                 "the primary update action must have a filled button frame"
             );
+            let click = harness.frame(&vm, false, SIZE, click_at(update.center()));
+            assert_eq!(click.output.actions, vec![Action::Update(Update::Confirm)]);
             let frame = harness.frame(&vm, false, SIZE, click_at(off.center()));
             assert_eq!(
                 frame.output.actions,

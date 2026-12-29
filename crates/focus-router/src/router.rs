@@ -297,11 +297,6 @@ impl<I: Identifiers> FocusRouter<I> {
         &self.pressed
     }
 
-    /// Whether the input agent is considered gone.
-    pub const fn is_blocked(&self) -> bool {
-        self.blocked
-    }
-
     /// Sets the applied topology revision (the caller owns the layout document).
     pub fn set_topology_revision(&mut self, revision: u64) {
         self.topology_revision = revision;

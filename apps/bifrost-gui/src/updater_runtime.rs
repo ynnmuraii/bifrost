@@ -69,6 +69,41 @@ enum Event {
     Progress(u64, Option<u64>),
     Installed(Result<std::fs::File, String>),
 }
+#[derive(Clone, Copy)]
+enum CoreHandoff {
+    Idle,
+    Waiting(Instant),
+    // The view retains the last notice while disconnected. After a timeout,
+    // ignore it until a live status clears it; a late return must not close the window.
+    Abandoned,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CoreDecision {
+    Hold,
+    Armed,
+    Restart,
+    TimedOut,
+}
+
+impl CoreHandoff {
+    fn step(&mut self, notice: Option<bool>, now: Instant) -> CoreDecision {
+        let (next, decision) = match (*self, notice) {
+            (Self::Idle, Some(true)) => (Self::Waiting(now), CoreDecision::Armed),
+            (Self::Waiting(_), Some(false)) => (Self::Idle, CoreDecision::Restart),
+            (Self::Waiting(start), _)
+                if now.saturating_duration_since(start) >= Duration::from_secs(30) =>
+            {
+                (Self::Abandoned, CoreDecision::TimedOut)
+            }
+            (Self::Abandoned, Some(false)) => (Self::Idle, CoreDecision::Hold),
+            _ => return CoreDecision::Hold,
+        };
+        *self = next;
+        decision
+    }
+}
+
 pub(crate) struct Runtime {
     startup: Option<Instant>,
     sender: mpsc::Sender<Event>,
@@ -77,7 +112,7 @@ pub(crate) struct Runtime {
     busy: bool,
     install_lock: Option<std::fs::File>,
     coordinator_due: Instant,
-    external_core_restart: Option<Instant>,
+    external_core_restart: CoreHandoff,
 }
 impl Runtime {
     pub fn new() -> Self {
@@ -94,7 +129,7 @@ impl Runtime {
             busy: false,
             install_lock: None,
             coordinator_due: Instant::now(),
-            external_core_restart: None,
+            external_core_restart: CoreHandoff::Idle,
         }
     }
     fn check(&mut self, ctx: &egui::Context, manual: bool) {
@@ -247,37 +282,33 @@ impl Runtime {
             self.coordinator_due = now + Duration::from_secs(5);
         }
         ctx.request_repaint_after(self.coordinator_due.saturating_duration_since(now));
-        if self.external_core_restart.is_none()
-            && bridge.view().status.as_ref().is_some_and(|status| {
-                matches!(Notice::parse(&status.update_notice), Notice::RestartCore)
-            })
-        {
-            self.external_core_restart = Some(now);
-            self.busy = true;
-            bridge.view_mut().update = State::Restarting;
-        }
-        if let Some(started) = self.external_core_restart {
-            // The old status is retained across disconnect; only the new core clears its notice.
-            if bridge.view().status.as_ref().is_some_and(|status| {
-                !matches!(Notice::parse(&status.update_notice), Notice::RestartCore)
-            }) {
+        let notice = bridge
+            .view()
+            .status
+            .as_ref()
+            .map(|s| Notice::parse(&s.update_notice));
+        let restart_gui = matches!(notice, Some(Notice::RestartGui));
+        let restart_core = notice.map(|notice| matches!(notice, Notice::RestartCore));
+        match self.external_core_restart.step(restart_core, now) {
+            CoreDecision::Hold => {}
+            CoreDecision::Armed => {
+                self.busy = true;
+                bridge.view_mut().update = State::Restarting;
+            }
+            CoreDecision::Restart => {
                 START_CORE.store(false, Ordering::Release);
                 RESTART.store(true, Ordering::Release);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
-            if now.saturating_duration_since(started) >= Duration::from_secs(30) {
+            CoreDecision::TimedOut => {
                 self.busy = false;
+                let lang = bridge.view().look.language;
                 bridge.view_mut().update =
-                    State::Error("Updated core did not reconnect; the window was kept open".into());
+                    State::Error(ui_text::text(lang, Key::UpdateCoreTimeout).into());
             }
         }
-        if self.stopping.is_none()
-            && bridge.view().status.as_ref().is_some_and(|status| {
-                matches!(Notice::parse(&status.update_notice), Notice::RestartGui)
-            })
-            && TARGET.get().is_some()
-        {
+        if self.stopping.is_none() && restart_gui && TARGET.get().is_some() {
             let paths = bridge.view().config.paths.clone();
             let pid = bridge.view().core.as_ref().and_then(|core| core.pid);
             if let Some(paths) = paths {
@@ -440,6 +471,34 @@ pub(crate) fn restart(args: &[String]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_requires_a_cleared_notice_not_a_lost_connection() {
+        let start = Instant::now();
+        let mut handoff = CoreHandoff::Idle;
+        assert_eq!(handoff.step(Some(true), start), CoreDecision::Armed);
+        assert_eq!(handoff.step(None, start), CoreDecision::Hold);
+        let boundary = start + Duration::from_secs(30);
+        assert_eq!(handoff.step(Some(false), boundary), CoreDecision::Restart);
+        assert_eq!(handoff.step(Some(false), boundary), CoreDecision::Hold);
+    }
+
+    #[test]
+    fn a_timed_out_restart_does_not_close_the_window_on_a_late_reconnect() {
+        let start = Instant::now();
+        let mut handoff = CoreHandoff::Idle;
+        handoff.step(Some(true), start);
+        let boundary = start + Duration::from_secs(30);
+        assert_eq!(
+            handoff.step(Some(true), boundary - Duration::from_millis(1)),
+            CoreDecision::Hold
+        );
+        assert_eq!(handoff.step(None, boundary), CoreDecision::TimedOut);
+        for notice in [Some(true), None, Some(true), Some(false)] {
+            assert_eq!(handoff.step(notice, boundary), CoreDecision::Hold);
+        }
+        assert_eq!(handoff.step(Some(true), boundary), CoreDecision::Armed);
+    }
 
     #[test]
     fn notices_preserve_restart_prefix_and_legacy_remote_fallback() {

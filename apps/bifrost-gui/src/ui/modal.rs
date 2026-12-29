@@ -137,11 +137,6 @@ fn draw_contents(
     let escape = !capturing
         && !popup_open
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    if scrim.clicked() || escape {
-        ui.ctx()
-            .data_mut(|d| d.remove::<crate::view_model::hotkeys::Editor>(capture_id));
-        actions.push(Action::CloseModal);
-    }
 
     let width = (full.width() - 48.0).min(680.0);
     let clipboard_feedback = vm
@@ -177,6 +172,16 @@ fn draw_contents(
     let known: Option<f32> = ui.ctx().data(|d| d.get_temp(height_id));
     let height = known.unwrap_or(420.0).min(max_h);
     let rect = Rect::from_center_size(full.center(), Vec2::new(width, height));
+    // Disabled controls and whitespace can pass a click through to the scrim.
+    let outside = scrim.clicked()
+        && scrim
+            .interact_pointer_pos()
+            .is_some_and(|point| !rect.contains(point));
+    if outside || escape {
+        ui.ctx()
+            .data_mut(|d| d.remove::<crate::view_model::hotkeys::Editor>(capture_id));
+        actions.push(Action::CloseModal);
+    }
     let reveal = Rect::from_min_max(
         rect.min - Vec2::splat(40.0),
         Pos2::new(

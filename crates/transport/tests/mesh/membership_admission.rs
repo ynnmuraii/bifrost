@@ -72,7 +72,7 @@ async fn scenario(full: bool) -> bool {
         victim_address,
         &[(member_id, member_address), (raw_id, raw_address)],
         &[],
-        if full { 1 } else { 2 },
+        if full { 2 } else { 3 },
     )
     .await;
     let member = spawn_node(

@@ -3,7 +3,7 @@
 use core::fmt;
 use std::io;
 
-use crate::peer::{PeerCredentials, PeerRejected};
+use crate::peer::PeerRejected;
 
 /// Everything that can go wrong on a local IPC link.
 #[derive(Debug)]
@@ -144,12 +144,4 @@ pub(crate) fn rejected_on(endpoint: &str, rejected: PeerRejected) -> IpcError {
         peer: rejected.peer,
         expected: format!("{} ({endpoint})", rejected.expected),
     })
-}
-
-/// Convenience for callers that want the credentials of a rejection.
-pub fn rejected_peer(error: &IpcError) -> Option<&PeerCredentials> {
-    match error {
-        IpcError::PeerRejected(rejected) => Some(&rejected.peer),
-        _ => None,
-    }
 }

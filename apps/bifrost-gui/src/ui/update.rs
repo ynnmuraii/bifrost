@@ -44,10 +44,18 @@ pub(super) fn settings(
     actions: &mut Vec<Action>,
 ) {
     let lang = vm.look.language;
-    let busy = matches!(
+    let local_busy = matches!(
         vm.update,
         State::Checking | State::Downloading { .. } | State::Restarting
-    ) || mesh_busy(vm);
+    );
+    let mesh_busy = mesh_busy(vm);
+    // A disconnected service retains its last restart notice. Once the wait
+    // ends a read-only check is safe; installation still requires an idle mesh.
+    let stale_restart = !vm.connection.is_connected()
+        && vm.status.as_ref().is_some_and(|status| {
+            matches!(Notice::parse(&status.update_notice), Notice::RestartCore)
+        });
+    let can_check = !local_busy && (!mesh_busy || stale_restart);
     widgets::duo(ui, |ui| {
         widgets::text(
             ui,
@@ -56,7 +64,15 @@ pub(super) fn settings(
             fam::sans(),
             pal.ink2,
         );
-        if widgets::button(ui, pal, text(lang, Key::CheckUpdates), Kind::Plain, !busy).clicked() {
+        if widgets::button(
+            ui,
+            pal,
+            text(lang, Key::CheckUpdates),
+            Kind::Plain,
+            can_check,
+        )
+        .clicked()
+        {
             actions.push(Action::Update(Update::Check));
         }
     });
@@ -81,13 +97,6 @@ pub(super) fn settings(
                     &[&release.tag_name.trim_start_matches('v')],
                 ),
             );
-            if let Some(notes) = &release.body {
-                ui.add(egui::Label::new(notes_job(
-                    pal,
-                    notes,
-                    ui.available_width(),
-                )));
-            }
             if vm.update_confirm && !vm.update_all_confirm {
                 widgets::hint(ui, pal, text(lang, Key::UpdateConfirm));
                 widgets::duo(ui, |ui| {
@@ -112,7 +121,7 @@ pub(super) fn settings(
         }
         State::Restarting => {
             ui.spinner();
-            widgets::hint(ui, pal, text(lang, Key::UpdateConfirm));
+            widgets::hint(ui, pal, text(lang, Key::UpdateRestarting));
         }
         State::Error(error) => {
             widgets::hint(ui, pal, text(lang, Key::UpdateError));
@@ -145,7 +154,7 @@ pub(super) fn settings(
             );
             button(ui, pal, vm, Key::Cancel, Update::Cancel, actions);
         });
-    } else if !busy && checked_release(vm).is_some() {
+    } else if !local_busy && !mesh_busy && checked_release(vm).is_some() {
         button(
             ui,
             pal,
@@ -154,6 +163,17 @@ pub(super) fn settings(
             Update::ConfirmAll,
             actions,
         );
+    }
+    // Keep the release and its actions together, above variable-height notes.
+    if let State::Available(crate::updater::Release {
+        body: Some(notes), ..
+    }) = &vm.update
+    {
+        ui.add(egui::Label::new(notes_job(
+            pal,
+            notes,
+            ui.available_width(),
+        )));
     }
     progress(ui, pal, vm);
     widgets::hint(ui, pal, text(lang, Key::AllowRemoteUpdates));

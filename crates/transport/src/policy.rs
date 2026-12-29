@@ -109,7 +109,7 @@ pub fn formation_overlap(existing_up_at_ns: u128, incoming_registered_at_ns: u12
 /// Membership gate: `docs/05-protocol.md`: «Достигнут предел членов (`N_max = 4`,
 /// `max_members ≤ 4`): линк пятого и последующих отклонён».
 ///
-/// `current` counts members already admitted (excluding local).
+/// `current` includes the local computer and every already admitted remote peer.
 pub fn admit_member(current: usize, max_members: u8) -> Result<(), MembershipFull> {
     let limit = usize::from(max_members.min(protocol::limits::N_MAX));
     if current >= limit {

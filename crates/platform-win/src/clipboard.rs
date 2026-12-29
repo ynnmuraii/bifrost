@@ -1,6 +1,6 @@
 //! Windows clipboard notifications, Unicode text, PNG/DIB images and secret markers.
 //!
-//! Text wins over image representations. Images are read only after secret-marker checks;
+//! Unmarked text wins over image representations. Secret payloads are never requested;
 //! native conversion belongs on a blocking worker, never on the hook or session thread.
 //! The listener only queues `WM_CLIPBOARDUPDATE`; sequence numbers suppress applied echoes.
 //!
@@ -21,7 +21,7 @@ pub enum ClipboardFormat {
     Dib,
 }
 
-/// Selects metadata only; a secret image must not be read or encoded.
+/// Selects metadata only. A marker rules out every representation, including plain text.
 pub fn choose_format(
     text: bool,
     png: bool,
@@ -29,10 +29,10 @@ pub fn choose_format(
     dib: bool,
     secret: bool,
 ) -> Option<ClipboardFormat> {
-    if text {
-        Some(ClipboardFormat::Text)
-    } else if secret {
+    if secret {
         None
+    } else if text {
+        Some(ClipboardFormat::Text)
     } else if png {
         Some(ClipboardFormat::Png)
     } else if dib_v5 {
@@ -54,9 +54,9 @@ pub const VIEWER_IGNORE: &str = "Clipboard Viewer Ignore";
 /// What one clipboard read found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
-    /// The selected representation; absent for unsupported or deliberately unread secret images.
+    /// The selected representation; absent for unsupported or deliberately unread secret items.
     pub content: Option<clipboard::ClipboardContent>,
-    /// Every secret marker the item carried, including deliberately unread images.
+    /// Every secret marker the item carried, including deliberately unread items.
     pub markers: Vec<Marker>,
     /// `GetClipboardSequenceNumber` at the moment of the read.
     pub sequence: u32,
@@ -92,18 +92,24 @@ pub fn decode_text(units: &[u16]) -> Result<String, clipboard::ClipboardError> {
     Ok(String::from_utf16_lossy(&units[..end]))
 }
 
+/// Called only when the history flag is present. A short DWORD is not consent.
+#[cfg(any(test, windows))]
+fn history_denied(flag: Option<u32>) -> bool {
+    flag.is_none_or(|value| value == 0)
+}
+
 /// Classifies the *names* of the registered formats an item carries.
 ///
 /// Pure, so the mapping is unit-testable without a clipboard: the adapter passes the
-/// registered names (and, for `CanIncludeInClipboardHistory`, whether its value was zero).
-pub fn classify_names(names: &[&str], history_allowed_zero: bool) -> Vec<Marker> {
+/// registered names (and, for `CanIncludeInClipboardHistory`, whether its flag precludes sharing).
+pub fn classify_names(names: &[&str], deny_history: bool) -> Vec<Marker> {
     let mut markers = Vec::new();
     for name in names {
         // Case-insensitive: the API's names are documented, but a producer may spell the
         // registered format however `RegisterClipboardFormat` was called.
         if name.eq_ignore_ascii_case(EXCLUDE_FROM_MONITOR) {
             markers.push(Marker::ExcludeFromMonitor);
-        } else if name.eq_ignore_ascii_case(CAN_INCLUDE_IN_HISTORY) && history_allowed_zero {
+        } else if name.eq_ignore_ascii_case(CAN_INCLUDE_IN_HISTORY) && deny_history {
             markers.push(Marker::NoHistory);
         } else if name.eq_ignore_ascii_case(VIEWER_IGNORE) {
             markers.push(Marker::ViewerIgnore);
@@ -121,8 +127,8 @@ pub use windows_impl::{
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        choose_format, classify_names, decode_text, image, ClipboardFormat, Snapshot,
-        CAN_INCLUDE_IN_HISTORY, EXCLUDE_FROM_MONITOR, VIEWER_IGNORE,
+        choose_format, classify_names, decode_text, history_denied, image, ClipboardFormat,
+        Snapshot, CAN_INCLUDE_IN_HISTORY, EXCLUDE_FROM_MONITOR, VIEWER_IGNORE,
     };
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -616,7 +622,7 @@ mod windows_impl {
         let history = register(CAN_INCLUDE_IN_HISTORY)?;
         if available(register(EXCLUDE_FROM_MONITOR)?)
             || available(register(VIEWER_IGNORE)?)
-            || (available(history) && read_dword(history)?.is_none_or(|value| value == 0))
+            || (available(history) && history_denied(read_dword(history)?))
         {
             return Err(ClipboardError::Content(clipboard::ClipboardError::Secret));
         }
@@ -667,8 +673,8 @@ mod windows_impl {
         }
         let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok();
 
-        let mut names: Vec<String> = Vec::new();
-        let mut history_allowed_zero = false;
+        let mut names = Vec::new();
+        let mut deny_history = false;
         let exclude = register(EXCLUDE_FROM_MONITOR)?;
         let history = register(CAN_INCLUDE_IN_HISTORY)?;
         let viewer = register(VIEWER_IGNORE)?;
@@ -682,19 +688,18 @@ mod windows_impl {
                 break;
             }
             if format == exclude {
-                names.push(EXCLUDE_FROM_MONITOR.to_owned());
+                names.push(EXCLUDE_FROM_MONITOR);
             } else if format == viewer {
-                names.push(VIEWER_IGNORE.to_owned());
+                names.push(VIEWER_IGNORE);
             } else if format == history {
-                names.push(CAN_INCLUDE_IN_HISTORY.to_owned());
+                names.push(CAN_INCLUDE_IN_HISTORY);
                 // The flag is a DWORD: `0` means "not allowed in history", which is the
                 // password-manager case this marker exists for.
-                history_allowed_zero = read_dword(format)? == Some(0);
+                deny_history = history_denied(read_dword(format)?);
             }
         }
 
-        let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
-        let markers = classify_names(&borrowed, history_allowed_zero);
+        let markers = classify_names(&names, deny_history);
         let png_format = register("PNG")?;
         let available = |format| unsafe { IsClipboardFormatAvailable(format) }.is_ok();
         let selected = choose_format(
@@ -846,7 +851,7 @@ mod tests {
             classify_names(&[VIEWER_IGNORE], false),
             vec![Marker::ViewerIgnore]
         );
-        // The history format only means "secret" when its value is zero.
+        // An explicitly denied history flag is a secret marker.
         assert_eq!(
             classify_names(&[CAN_INCLUDE_IN_HISTORY], true),
             vec![Marker::NoHistory]
@@ -912,13 +917,31 @@ mod tests {
     }
 
     #[test]
-    fn format_choice_keeps_text_first_and_never_reads_secret_images() {
+    fn protected_copies_do_not_request_even_plain_text() {
+        for png in [false, true] {
+            assert_eq!(choose_format(true, png, true, true, true), None);
+            assert_eq!(
+                choose_format(true, png, true, true, false),
+                Some(ClipboardFormat::Text)
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_history_flag_is_not_consent_to_share() {
+        for flag in [None, Some(0)] {
+            assert_eq!(
+                classify_names(&[CAN_INCLUDE_IN_HISTORY], history_denied(flag)),
+                [Marker::NoHistory]
+            );
+        }
+        assert!(classify_names(&[CAN_INCLUDE_IN_HISTORY], history_denied(Some(1))).is_empty());
+    }
+
+    #[test]
+    fn unmarked_content_prefers_text_then_png_then_dib() {
         assert_eq!(
             choose_format(true, true, true, true, false),
-            Some(ClipboardFormat::Text)
-        );
-        assert_eq!(
-            choose_format(true, true, true, true, true),
             Some(ClipboardFormat::Text)
         );
         assert_eq!(

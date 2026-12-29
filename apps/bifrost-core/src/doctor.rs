@@ -35,7 +35,9 @@
 //! * **Tray readiness is reported as observed, not guessed.** `bifrost_desktop::tray_is_ready`
 //!   reads a published marker; whether a `StatusNotifierWatcher` exists is only knowable
 //!   inside the tray process (`apps/bifrost-tray/src/linux.rs`), so the report says so
-//!   instead of pretending. Probing a missing marker never creates its directory.
+//!   instead of pretending. Probing a missing marker never creates its directory, and a
+//!   marker that refuses inspection is an `unknown`, not "no icon" — an unreadable fact is
+//!   not a negative fact.
 //!
 //! # Output contract
 //!
@@ -562,13 +564,19 @@ pub enum CoreFacts {
     Unknown(CoreUncertainty),
 }
 
-/// What a bind-and-drop probe of one port found.
+/// What a bind-and-drop probe of one port found. The number is part of the fact, so a
+/// check can never report a port other than the one that was probed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeFacts {
-    /// The port could be bound.
-    Free,
-    /// The port is taken; the OS error is publishable.
-    Busy(String),
+    /// The port could be bound; carries the number that was probed.
+    Free(u16),
+    /// The port is taken; carries the number and the publishable OS error.
+    Busy {
+        /// The port that was probed.
+        port: u16,
+        /// The OS error text.
+        reason: String,
+    },
     /// The probe could not run.
     Unavailable(String),
 }
@@ -613,8 +621,10 @@ pub struct Environment {
     /// The release signing key's SPKI DER length, or why it is unusable.
     pub release_key: Result<usize, String>,
     /// The tray marker: `Some(true)` when a tray of this user has its icon on screen,
-    /// `Some(false)` when the marker says there is none, `None` when the marker was not read
-    /// because reading it would have created a directory.
+    /// `Some(false)` when the marker says there is none, `None` when the marker could not be
+    /// read — because the instance directory is absent (and doctor must not create it) or
+    /// because the marker itself refused inspection. An unreadable marker is not evidence
+    /// of a missing icon.
     pub tray: Option<bool>,
 }
 
@@ -1108,7 +1118,7 @@ fn config_fault_text(lang: Lang, fault: &ConfigFault) -> String {
 fn core_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
     let mut out = Vec::new();
     let running = Builder::new("core.running", Group::Core, Key::DoctorCoreRunning);
-    let core_running = match &environment.core {
+    let blocked_by_core = match &environment.core {
         CoreFacts::Running => {
             out.push(running.done(
                 lang,
@@ -1116,7 +1126,7 @@ fn core_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
                 text(lang, Key::DoctorCoreRunningYes).to_owned(),
                 [("running", Fact::Boolean(true))],
             ));
-            true
+            Some(Key::DoctorSkipCoreRunning)
         }
         CoreFacts::NotRunning => {
             out.push(running.done(
@@ -1125,7 +1135,7 @@ fn core_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
                 text(lang, Key::DoctorCoreRunningNo).to_owned(),
                 [("running", Fact::Boolean(false))],
             ));
-            false
+            None
         }
         CoreFacts::Unknown(reason) => {
             // A control channel that exists but does not answer must not be reported as
@@ -1138,9 +1148,9 @@ fn core_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
                     Key::DoctorCoreRunningUnknown,
                     &[&text(lang, reason.key())],
                 ),
-                [("running", Fact::Boolean(false))],
+                [],
             ));
-            true
+            Some(reason.key())
         }
     };
 
@@ -1192,76 +1202,68 @@ fn core_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
         ),
     });
 
+    let (clipboard_off, discovery_off) = match &environment.config {
+        ConfigFacts::Valid {
+            clipboard_enabled,
+            discovery_enabled,
+            ..
+        } => (
+            (!clipboard_enabled).then_some(Key::DoctorSkipClipboardOff),
+            (!discovery_enabled).then_some(Key::DoctorSkipDiscoveryOff),
+        ),
+        // A missing value does not mean the user switched off the feature.
+        _ => (None, None),
+    };
     out.push(port_check(
         lang,
         "core.input_listener",
-        Key::DoctorInputListener,
-        Key::DoctorInputListenerOk,
-        Key::DoctorInputListenerBusy,
-        PortKind::Input,
+        [
+            Key::DoctorInputListener,
+            Key::DoctorInputListenerOk,
+            Key::DoctorInputListenerBusy,
+        ],
         environment.input_port.as_ref(),
-        environment,
-        core_running,
-        None,
+        &environment.config,
+        blocked_by_core,
     ));
     out.push(port_check(
         lang,
         "core.clipboard_listener",
-        Key::DoctorClipboardListener,
-        Key::DoctorClipboardListenerOk,
-        Key::DoctorClipboardListenerBusy,
-        PortKind::Clipboard,
+        [
+            Key::DoctorClipboardListener,
+            Key::DoctorClipboardListenerOk,
+            Key::DoctorClipboardListenerBusy,
+        ],
         environment.clipboard_port.as_ref(),
-        environment,
-        core_running,
-        // The clipboard listener only exists when the channel is on (`clipboard.enabled`),
-        // so a free port proves nothing while it is off.
-        (!clipboard_enabled(environment)).then_some(Key::DoctorSkipClipboardOff),
+        &environment.config,
+        blocked_by_core.or(clipboard_off),
     ));
     out.push(port_check(
         lang,
         "core.discovery",
-        Key::DoctorDiscovery,
-        Key::DoctorDiscoveryOk,
-        Key::DoctorDiscoveryBusy,
-        PortKind::Discovery,
+        [
+            Key::DoctorDiscovery,
+            Key::DoctorDiscoveryOk,
+            Key::DoctorDiscoveryBusy,
+        ],
         environment.discovery_port.as_ref(),
-        environment,
-        core_running,
-        (!discovery_enabled(environment)).then_some(Key::DoctorSkipDiscoveryOff),
+        &environment.config,
+        blocked_by_core.or(discovery_off),
     ));
     out
 }
 
 /// One port, one check: why it was not probed, or what the probe found.
-#[allow(clippy::too_many_arguments)]
 fn port_check(
     lang: Lang,
     id: &'static str,
-    title: Key,
-    ok: Key,
-    busy: Key,
-    kind: PortKind,
+    [title, ok, busy]: [Key; 3],
     probe: Option<&ProbeFacts>,
-    environment: &Environment,
-    core_running: bool,
-    disabled: Option<Key>,
+    config: &ConfigFacts,
+    skipped: Option<Key>,
 ) -> Check {
     let builder = Builder::new(id, Group::Core, title);
-    let port = configured_port(environment, kind);
-    if core_running {
-        return builder.done(
-            lang,
-            Status::Skipped,
-            fill(
-                lang,
-                Key::DoctorSkippedBecause,
-                &[&text(lang, Key::DoctorSkipCoreRunning)],
-            ),
-            [("probed", Fact::Boolean(false))],
-        );
-    }
-    if let Some(reason) = disabled {
+    if let Some(reason) = skipped {
         return builder.done(
             lang,
             Status::Skipped,
@@ -1270,22 +1272,22 @@ fn port_check(
         );
     }
     match probe {
-        Some(ProbeFacts::Free) => builder.done(
+        Some(ProbeFacts::Free(port)) => builder.done(
             lang,
             Status::Pass,
-            fill(lang, ok, &[&port]),
+            fill(lang, ok, &[port]),
             [
                 ("probed", Fact::Boolean(true)),
-                ("port", Fact::Number(port)),
+                ("port", Fact::Number(u64::from(*port))),
             ],
         ),
-        Some(ProbeFacts::Busy(reason)) => builder.done(
+        Some(ProbeFacts::Busy { port, reason }) => builder.done(
             lang,
             Status::Fail,
-            fill(lang, busy, &[&port, &reason.as_str()]),
+            fill(lang, busy, &[port, &reason.as_str()]),
             [
                 ("probed", Fact::Boolean(true)),
-                ("port", Fact::Number(port)),
+                ("port", Fact::Number(u64::from(*port))),
             ],
         ),
         Some(ProbeFacts::Unavailable(reason)) => builder.done(
@@ -1294,41 +1296,37 @@ fn port_check(
             fill(lang, Key::DoctorSkippedBecause, &[&reason.as_str()]),
             [("probed", Fact::Boolean(false))],
         ),
-        // No core and no probe result at all: the probe never ran, which is a fact about the
-        // run, not about the port.
-        None => builder.done(
-            lang,
-            Status::Skipped,
-            fill(
+        // No core and no probe result: the probe never ran. A configuration that *was*
+        // read but collides its two ports is already a `core.ports` failure; saying «could
+        // not be read» here would contradict the `paths.config` check that passed.
+        None => match config {
+            ConfigFacts::Valid {
+                port_input,
+                port_clipboard,
+                ..
+            } if port_input == port_clipboard => builder.done(
                 lang,
-                Key::DoctorSkippedBecause,
-                &[&text(lang, Key::DoctorSkipNoConfig)],
+                Status::Skipped,
+                fill(lang, Key::DoctorPortsCollide, &[port_input]),
+                [("probed", Fact::Boolean(false))],
             ),
-            [("probed", Fact::Boolean(false))],
-        ),
+            _ => builder.done(
+                lang,
+                Status::Skipped,
+                fill(
+                    lang,
+                    Key::DoctorSkippedBecause,
+                    &[&text(lang, Key::DoctorSkipNoConfig)],
+                ),
+                [("probed", Fact::Boolean(false))],
+            ),
+        },
     }
 }
 
-fn clipboard_enabled(environment: &Environment) -> bool {
-    matches!(
-        environment.config,
-        ConfigFacts::Valid {
-            clipboard_enabled: true,
-            ..
-        }
-    )
-}
-
-fn discovery_enabled(environment: &Environment) -> bool {
-    matches!(
-        environment.config,
-        ConfigFacts::Valid {
-            discovery_enabled: true,
-            ..
-        }
-    )
-}
-
+/// Whether the configuration was read, valid or recovered. A configuration that was
+/// missing or unusable did not say anything about the clipboard or the discovery channel,
+/// so no check may quote a reason that depends on their values.
 fn system_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
     let mut out = Vec::new();
 
@@ -1425,43 +1423,6 @@ fn system_checks(lang: Lang, environment: &Environment) -> Vec<Check> {
         ),
     });
     out
-}
-
-/// Which port a check means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PortKind {
-    /// The configured input/control port.
-    Input,
-    /// The configured clipboard port.
-    Clipboard,
-    /// The UDP discovery port, which is a protocol constant and not configurable.
-    Discovery,
-}
-
-fn configured_port(environment: &Environment, kind: PortKind) -> u64 {
-    let (input, clipboard) = match &environment.config {
-        ConfigFacts::Valid {
-            port_input,
-            port_clipboard,
-            ..
-        } => (*port_input, *port_clipboard),
-        _ => (
-            protocol::limits::PORT_INPUT_CONTROL,
-            protocol::limits::PORT_CLIPBOARD,
-        ),
-    };
-    u64::from(match kind {
-        PortKind::Input => input,
-        // Discovery is a protocol constant on the same number as the documented clipboard
-        // port, and it is not configurable.
-        PortKind::Clipboard | PortKind::Discovery => {
-            if kind == PortKind::Discovery {
-                protocol::limits::PORT_CLIPBOARD
-            } else {
-                clipboard
-            }
-        }
-    })
 }
 
 fn x11_missing(xtest: bool, xi2: bool, randr: bool) -> Vec<&'static str> {
@@ -1565,7 +1526,9 @@ pub fn collect(paths: &config::Paths) -> Environment {
     let session = session_facts(backend);
     let core = core_running(paths);
     // Probe only configured, enabled listeners when the control endpoint is absent.
-    // The concrete IP stays here; it must never be serialized into the report.
+    // The concrete IP stays here; it must never be serialized into the report. The UDP
+    // discovery probe is independent of the TCP pair: a collision between the two TCP
+    // ports says nothing about the discovery socket.
     let (input_port, clipboard_port, discovery_port) = match (&config, address, core) {
         (
             ConfigFacts::Valid {
@@ -1577,11 +1540,14 @@ pub fn collect(paths: &config::Paths) -> Environment {
             },
             Some(ip),
             CoreFacts::NotRunning,
-        ) if port_input != port_clipboard => (
-            Some(probe_tcp(ip, *port_input)),
-            clipboard_enabled.then(|| probe_tcp(ip, *port_clipboard)),
-            discovery_enabled.then(|| probe_udp(protocol::limits::PORT_CLIPBOARD)),
-        ),
+        ) => {
+            let distinct = port_input != port_clipboard;
+            (
+                distinct.then(|| probe_tcp(ip, *port_input)),
+                (distinct && *clipboard_enabled).then(|| probe_tcp(ip, *port_clipboard)),
+                discovery_enabled.then(|| probe_udp(protocol::limits::PORT_CLIPBOARD)),
+            )
+        }
         _ => (None, None, None),
     };
     Environment {
@@ -1604,7 +1570,10 @@ pub fn collect(paths: &config::Paths) -> Environment {
                 .unwrap_or(0),
         },
         release_key: release_key_facts(),
-        tray: Some(bifrost_desktop::tray_is_ready()),
+        // A marker that cannot be read (an unsafe instance directory, an unreadable file)
+        // must not be reported as "no icon": that is an unknown, and `tray_is_ready`
+        // returns `Ok(false)` only for a marker it actually read.
+        tray: bifrost_desktop::tray_is_ready().ok(),
     }
 }
 
@@ -1662,19 +1631,23 @@ fn probe_tcp(ip: std::net::IpAddr, port: u16) -> ProbeFacts {
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     );
-    probe_result(socket.and_then(|socket| socket.bind(&address.into())))
+    probe_result(socket.and_then(|socket| socket.bind(&address.into())), port)
 }
 
 fn probe_udp(port: u16) -> ProbeFacts {
-    probe_result(std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).map(drop))
+    probe_result(
+        std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).map(drop),
+        port,
+    )
 }
 
-fn probe_result(result: std::io::Result<()>) -> ProbeFacts {
+fn probe_result(result: std::io::Result<()>, port: u16) -> ProbeFacts {
     match result {
-        Ok(()) => ProbeFacts::Free,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            ProbeFacts::Busy(error.to_string())
-        }
+        Ok(()) => ProbeFacts::Free(port),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => ProbeFacts::Busy {
+            port,
+            reason: error.to_string(),
+        },
         Err(error) => ProbeFacts::Unavailable(error.to_string()),
     }
 }
@@ -2063,9 +2036,9 @@ mod tests {
                 audio_media_port: 47903,
             },
             core: CoreFacts::NotRunning,
-            input_port: Some(ProbeFacts::Free),
-            clipboard_port: Some(ProbeFacts::Free),
-            discovery_port: Some(ProbeFacts::Free),
+            input_port: Some(ProbeFacts::Free(47901)),
+            clipboard_port: Some(ProbeFacts::Free(47902)),
+            discovery_port: Some(ProbeFacts::Free(protocol::limits::PORT_CLIPBOARD)),
             clock: ClockFacts {
                 monotonic: true,
                 wall_unix_s: 1_800_000_000,
@@ -2132,9 +2105,9 @@ mod tests {
         environment.core = CoreFacts::Running;
         // The facts a probe would have produced are present and *must be ignored*: the check
         // has to report the skip, not a stale "free".
-        environment.input_port = Some(ProbeFacts::Free);
-        environment.clipboard_port = Some(ProbeFacts::Free);
-        environment.discovery_port = Some(ProbeFacts::Free);
+        environment.input_port = Some(ProbeFacts::Free(47901));
+        environment.clipboard_port = Some(ProbeFacts::Free(47902));
+        environment.discovery_port = Some(ProbeFacts::Free(protocol::limits::PORT_CLIPBOARD));
         let report = checks(Lang::En, &environment);
         for id in [
             "core.input_listener",
@@ -2165,14 +2138,21 @@ mod tests {
             "core.clipboard_listener",
             "core.discovery",
         ] {
-            assert_eq!(check(&report, id).status, Status::Skipped, "{id}");
+            let skipped = check(&report, id);
+            assert_eq!(skipped.status, Status::Skipped, "{id}");
+            assert!(skipped
+                .detail
+                .contains(text(Lang::En, Key::DoctorCoreTimeout)));
         }
     }
 
     #[test]
     fn a_busy_port_fails_and_names_the_port() {
         let mut environment = facts();
-        environment.input_port = Some(ProbeFacts::Busy("Address already in use".to_owned()));
+        environment.input_port = Some(ProbeFacts::Busy {
+            port: 47901,
+            reason: "Address already in use".to_owned(),
+        });
         let report = checks(Lang::En, &environment);
         let busy = check(&report, "core.input_listener");
         assert_eq!(busy.status, Status::Fail);
@@ -2180,8 +2160,38 @@ mod tests {
         assert!(busy.detail.contains("Address already in use"));
     }
 
+    /// A probe that never ran must not name a port, and an unreadable configuration must
+    /// not be quoted as «the channel is off»: both would tell the user a fact nobody
+    /// observed. Previously the skipped checks printed the documented defaults 47901/47902
+    /// and the «off in the configuration» reason for a configuration that was never read.
     #[test]
-    fn a_colliding_port_pair_fails_before_any_probe() {
+    fn missing_configuration_is_not_a_choice_to_disable_sharing() {
+        let mut environment = facts();
+        environment.config = ConfigFacts::Missing;
+        environment.input_port = None;
+        environment.clipboard_port = None;
+        environment.discovery_port = None;
+        for lang in [Lang::En, Lang::Ru] {
+            let report = checks(lang, &environment);
+            for id in [
+                "core.input_listener",
+                "core.clipboard_listener",
+                "core.discovery",
+            ] {
+                let check = check(&report, id);
+                assert_eq!(check.status, Status::Skipped);
+                assert!(
+                    check.detail.contains(text(lang, Key::DoctorSkipNoConfig)),
+                    "{id}: {}",
+                    check.detail
+                );
+                assert!(!check.data.contains_key("port"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_colliding_port_pair_blocks_only_the_tcp_probes() {
         let mut environment = facts();
         environment.config = ConfigFacts::Valid {
             config_version: 2,
@@ -2195,8 +2205,18 @@ mod tests {
             audio_role: "off",
             audio_media_port: 47903,
         };
+        // `collect` would not have probed a colliding pair, and the UDP probe is
+        // independent of it: only the discovery socket has a fact.
+        environment.input_port = None;
+        environment.clipboard_port = None;
         let report = checks(Lang::En, &environment);
         assert_eq!(check(&report, "core.ports").status, Status::Fail);
+        for id in ["core.input_listener", "core.clipboard_listener"] {
+            let listener = check(&report, id);
+            assert_eq!(listener.status, Status::Skipped);
+            assert_eq!(listener.detail, check(&report, "core.ports").detail);
+        }
+        assert_eq!(check(&report, "core.discovery").status, Status::Pass);
     }
 
     #[test]
@@ -2406,6 +2426,9 @@ mod tests {
         assert!(invalid.detail.contains("network.max_members"));
     }
 
+    /// A tray marker that could not be read is an unknown, never «no icon»: the previous
+    /// code flattened an unreadable marker into `Some(false)`, which turned an unsafe or
+    /// unreadable instance directory into a warning that named the wrong cause.
     #[test]
     fn a_clock_before_the_first_release_warns_and_a_missing_monotonic_clock_fails() {
         let mut environment = facts();

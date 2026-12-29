@@ -64,6 +64,9 @@ struct Peer {
     name: String,
     remote: SocketAddr,
     support: fsm::Support,
+    // Last authenticated UserStop and the media authority at receipt, scoped
+    // to this connection. The FIFO remains authoritative for all controls.
+    user_stop: Option<(fsm::SessionId, fsm::Support)>,
     trusted: bool,
     hello: Option<fsm::Hello>,
     focus_support: bool,
@@ -77,6 +80,24 @@ struct Peer {
     focus_request_at: Option<u64>,
     focus_reply_at: Option<u64>,
     focus_reply: bool,
+}
+impl Peer {
+    // Only a terminal signal may overtake queued commands. The model checks
+    // the session id and consumes the ordinary FIFO notification idempotently.
+    fn new_user_stop(&self, previous: &Self, role: model::AudioRole) -> Option<fsm::Control> {
+        let (session, at_stop) = self.user_stop?;
+        if !self.trusted || !self.support.control || previous.user_stop == self.user_stop {
+            return None;
+        }
+        let had_media = match role {
+            model::AudioRole::Listener => at_stop.system_source,
+            model::AudioRole::Source => at_stop.listener,
+        };
+        (at_stop.control && had_media).then_some(fsm::Control::Stop {
+            session,
+            reason: fsm::Reason::UserStop,
+        })
+    }
 }
 #[derive(Clone, Default)]
 struct Links {
@@ -394,6 +415,7 @@ impl Coordinator {
                     rekey_support: hello.audio_rekey,
                     artwork_support: hello.media_artwork,
                     artwork_rejected: 0,
+                    user_stop: None,
                     focus_sent_revision: 0,
                     focus_request_at: None,
                     focus_reply_at: None,
@@ -456,6 +478,26 @@ impl Coordinator {
     }
     pub(super) fn receive(&self, peer: NodeId, connection: [u8; 16], message: net::AudioControl) {
         if let Some(parent) = self.parent(peer, connection) {
+            // A subsequent capability snapshot can wake the actor before this
+            // FIFO item. Carry the terminal intent across that ordering boundary.
+            if let Some(net::audio_control::Body::Stop(stop)) = &message.body {
+                if stop.reason == net::AudioStopCode::UserStop as i32
+                    && protocol::validate::audio_control(&message).is_ok()
+                {
+                    let session = stop
+                        .session_id
+                        .as_slice()
+                        .try_into()
+                        .expect("validated session id");
+                    self.links.send_modify(|links| {
+                        if let Some(link) =
+                            links.peers.get_mut(&peer).filter(|p| p.parent == parent)
+                        {
+                            link.user_stop = Some((session, link.support));
+                        }
+                    });
+                }
+            }
             self.enqueue(Command {
                 parent,
                 message: Ok(message),
@@ -797,22 +839,30 @@ impl Actor {
             len += 1;
             bits[len] = net::Capability::AudioRekeyV1 as i32;
             len += 1;
-            if self
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.alive && worker.model_ready)
+            if self.system_applied()
+                && self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|w| w.alive && w.model_ready)
             {
-                if self.system_enabled()
-                    && available(self.ready.as_ref(), worker::Capability::SystemCapture)
-                {
-                    bits[len] = net::Capability::SystemAudioSource as i32;
-                    len += 1;
-                }
-                if self.system_enabled()
-                    && available(self.ready.as_ref(), worker::Capability::Render)
-                {
-                    bits[len] = net::Capability::AudioListener as i32;
-                    len += 1;
+                // OFF fences local work immediately. Until sync_system_off queues
+                // UserStop, advertise only the media capabilities already visible.
+                // A failed worker/device still withdraws its capability immediately.
+                let previous = self.system_off_pending().then(|| self.caps.borrow());
+                for (native, advertised) in [
+                    (
+                        worker::Capability::SystemCapture,
+                        net::Capability::SystemAudioSource,
+                    ),
+                    (worker::Capability::Render, net::Capability::AudioListener),
+                ] {
+                    let bit = advertised as i32;
+                    if available(self.ready.as_ref(), native)
+                        && previous.as_ref().is_none_or(|old| old.bits.contains(&bit))
+                    {
+                        bits[len] = bit;
+                        len += 1;
+                    }
                 }
             }
         }
@@ -1067,6 +1117,12 @@ impl Actor {
                 peer.focus_request_at = previous.focus_request_at;
                 peer.focus_reply_at = previous.focus_reply_at;
                 peer.focus_reply = previous.focus_reply;
+                if let Some(message) = peer.new_user_stop(previous, self.role()) {
+                    let _ = self.feed(fsm::Input::Receive {
+                        parent: peer.parent,
+                        message,
+                    });
+                }
             }
             if self.admitted.contains(&id) {
                 if !peer.trusted && trust_changed {
@@ -1101,6 +1157,9 @@ impl Actor {
             }
             self.peers.insert(id, peer);
         }
+        self.check_parent_permissions();
+    }
+    fn check_parent_permissions(&mut self) {
         if let Some((owner, _)) = self.focus_view.owner {
             if owner != self.local
                 && !self
@@ -2228,7 +2287,14 @@ impl Actor {
         }
     }
     async fn tick(&mut self) {
-        self.sync_links();
+        // A watch change can race the timer. Refresh it before consuming the
+        // tick and retry incomplete admissions, but do not clone the full mesh
+        // at 40 Hz when stable. Local focus and mic permissions still matter.
+        if self.admitted.len() != self.peers.len() || self.links.has_changed().unwrap_or(true) {
+            self.sync_links();
+        } else {
+            self.check_parent_permissions();
+        }
         if !self.config.enabled {
             self.artwork = artwork::State::default();
             return;
@@ -3174,7 +3240,14 @@ impl Actor {
             let remote = self
                 .model
                 .remote_hello(record.view.parent)
-                .is_some_and(|hello| hello.allowed)
+                .is_some_and(|hello| {
+                    // A retired session can outlive a peer's role or group. Its
+                    // consent must not be reinterpreted from an unrelated Hello.
+                    hello.allowed
+                        && hello.role != record.role
+                        && hello.group == Some(record.agreement.offer.group)
+                        && hello.listener == record.agreement.offer.listener
+                })
                 && self.current(record.view.parent);
             let local = self.allowed(*peer) && self.current(record.view.parent);
             let (gain_percent, muted) = self.gain(*peer);
@@ -3949,6 +4022,7 @@ mod observation_tests {
                     rekey_support: false,
                     artwork_support: false,
                     artwork_rejected: 0,
+                    user_stop: None,
                     focus_sent_revision: 0,
                     focus_request_at: None,
                     focus_reply_at: None,

@@ -102,7 +102,7 @@ pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
     // The tray is started with the window, not after it closes: by the time the user closes the
     // window the icon is normally there, and the close handler (`app::close_decision`) can
     // refuse to leave the user with neither.
-    if !bifrost_desktop::tray_is_ready() {
+    if !bifrost_desktop::tray_is_ready().unwrap_or(false) {
         let tray_args = tray_args.clone();
         let _ = std::thread::Builder::new()
             .name("bifrost-tray-start".into())
@@ -159,7 +159,7 @@ pub fn run_gui(mut args: Vec<String>) -> std::process::ExitCode {
             // The close handler only lets the window go while the icon is up; this covers a
             // tray that died in between.
             if !app::QUIT_DESKTOP.load(std::sync::atomic::Ordering::Acquire)
-                && !bifrost_desktop::tray_is_ready()
+                && !bifrost_desktop::tray_is_ready().unwrap_or(false)
             {
                 if let Err(error) =
                     bifrost_desktop::start_tray(&tray_args, bifrost_desktop::TRAY_START_TIMEOUT)

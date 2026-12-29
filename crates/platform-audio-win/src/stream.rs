@@ -4,9 +4,7 @@
 //! explicitly restart with the original selection (or re-resolve FollowDefault).
 use crate::{
     common::{Apartment, Event, ProAudio},
-    render_config::{
-        initialize_legacy_render, initialize_shared_render, RenderConfiguration, SAFE_PERIOD_FRAMES,
-    },
+    render_config::{initialize_shared_render, RenderConfiguration, SAFE_PERIOD_FRAMES},
     Error,
 };
 use rtrb::{Consumer, Producer};
@@ -568,11 +566,7 @@ pub fn start_render(
     selection: EndpointSelection,
     source: Consumer<StereoFrame>,
 ) -> Result<StreamHandle, Error> {
-    start_render_source(
-        selection,
-        RenderSource::Ring(source),
-        Some(SAFE_PERIOD_FRAMES),
-    )
+    start_render_source(selection, RenderSource::Ring(source), SAFE_PERIOD_FRAMES)
 }
 pub(crate) fn start_render_callback(
     selection: EndpointSelection,
@@ -581,7 +575,7 @@ pub(crate) fn start_render_callback(
     start_render_source(
         selection,
         RenderSource::Callback(callback),
-        Some(SAFE_PERIOD_FRAMES),
+        SAFE_PERIOD_FRAMES,
     )
 }
 /// Diagnostic candidate floor only; does not change production policy or endpoint settings.
@@ -591,20 +585,12 @@ pub fn start_render_for_probe(
     source: Consumer<StereoFrame>,
     floor_frames: u32,
 ) -> Result<StreamHandle, Error> {
-    start_render_source(selection, RenderSource::Ring(source), Some(floor_frames))
-}
-/// Diagnostic comparison using legacy shared initialization and the same two-period bound.
-#[doc(hidden)]
-pub fn start_legacy_render_for_probe(
-    selection: EndpointSelection,
-    source: Consumer<StereoFrame>,
-) -> Result<StreamHandle, Error> {
-    start_render_source(selection, RenderSource::Ring(source), None)
+    start_render_source(selection, RenderSource::Ring(source), floor_frames)
 }
 fn start_render_source(
     selection: EndpointSelection,
     mut source: RenderSource,
-    floor_frames: Option<u32>,
+    floor_frames: u32,
 ) -> Result<StreamHandle, Error> {
     start_worker(move |state, ready| {
         let setup = || -> Result<_, Error> {
@@ -615,10 +601,7 @@ fn start_render_source(
                     .get_default_device_for_role(&Direction::Render, &wasapi::Role::Multimedia)?,
                 EndpointSelection::Id(id) => enumerator.get_device(id)?,
             };
-            let (raw, config) = match floor_frames {
-                Some(floor) => initialize_shared_render(&device, floor)?,
-                None => initialize_legacy_render(&device, None)?,
-            };
+            let (raw, config) = initialize_shared_render(&device, floor_frames)?;
             let event = attach_event(&raw)?;
             let render: IAudioRenderClient = unsafe { raw.GetService()? };
             let clock: IAudioClock = unsafe { raw.GetService()? };

@@ -71,11 +71,6 @@ impl Segment {
             None
         }
     }
-
-    /// Intersection with an interval, or `None` when it is empty.
-    pub fn intersect_interval(&self, low: f64, high: f64) -> Option<Segment> {
-        self.overlap(&Segment::new(low, high))
-    }
 }
 
 /// One end of a [`TransitionLink`] (`Endpoint` in `protocol.proto`).
@@ -120,13 +115,7 @@ impl Endpoint {
     pub fn is_auto(&self) -> bool {
         self.display.as_str() == AUTO_DISPLAY_ID
     }
-
-    /// `true` when both endpoints address the same display edge.
-    pub fn same_edge(&self, other: &Endpoint) -> bool {
-        self.node == other.node && self.display == other.display && self.edge == other.edge
-    }
 }
-
 /// Stable link identifier (`LinkView.id` in `docs/ipc.proto`, `TRANSITION_LINK.link_id`
 /// primary key in the `docs/03-architecture.md` ERD, `[[topology.links]] id` in
 /// `config.example.toml`). It is the key of the authored link, so it is unique

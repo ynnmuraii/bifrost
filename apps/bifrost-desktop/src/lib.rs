@@ -5,9 +5,9 @@ mod process;
 pub mod web_link;
 pub mod workspace;
 pub use instance::{
-    acquire, acquire_clipboard, acquire_launcher, show_clipboard, signal_existing_gui, spawn_role,
-    start_tray, start_tray_from, stop_tray, stop_tray_and_wait, tray_is_ready, tray_is_running,
-    InstanceGuard, InstanceOutcome, Role, TrayReady, TRAY_START_TIMEOUT,
+    acquire, acquire_clipboard, acquire_launcher, show_clipboard, spawn_role, start_tray,
+    start_tray_from, stop_tray, stop_tray_and_wait, tray_is_ready, tray_is_running, InstanceGuard,
+    InstanceOutcome, Role, TrayReady, TRAY_START_TIMEOUT,
 };
 #[cfg(windows)]
 pub use process::named_pipe_is_released;

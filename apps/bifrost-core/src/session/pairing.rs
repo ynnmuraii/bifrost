@@ -267,6 +267,15 @@ impl Pairing {
     pub fn close(&mut self) -> Option<Window> {
         let window = self.window.take()?;
         self.gate.close();
+        // Dropping the prompt senders produces PAIRING_GONE immediately. A
+        // pending outgoing dial can still supply its prompt after this close.
+        if !self.dial.as_ref().is_some_and(|(id, _)| {
+            self.ceremonies
+                .get(id)
+                .is_some_and(|ceremony| !ceremony.superseded)
+        }) {
+            self.waiting.clear();
+        }
         // A ceremony of the closed window has nobody left to admit: tell each waiting
         // caller instead of leaving it until its own timeout.
         for ceremony in self
@@ -283,6 +292,7 @@ impl Pairing {
     /// may keep the remainder of a clock that stopped while asleep.
     pub(super) fn interrupt(&mut self) -> Option<Window> {
         let closed = self.close();
+        self.waiting.clear();
         let reason = "the desktop session was interrupted";
         for ceremony in self.ceremonies.values_mut() {
             ceremony.cancel(reason);
@@ -442,6 +452,9 @@ impl Pairing {
     pub fn dial_failed(&mut self, ceremony_id: &CeremonyId, code: &str, detail: String) {
         self.ceremonies.remove(ceremony_id);
         if let Some((_, dial)) = self.dial.take_if(|(id, _)| id == ceremony_id) {
+            if self.window.is_none() {
+                self.waiting.clear();
+            }
             let _ = dial.send(Err((code.to_owned(), detail)));
         }
     }
@@ -803,10 +816,48 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_window_resolves_a_stranded_prompt_waiter() {
+        use oneshot::error::TryRecvError;
+        let mut pairing = open_pairing();
+        let mut pending = pairing.wait_for_prompt();
+        assert!(pairing.close().is_some());
+        assert!(matches!(pending.try_recv(), Err(TryRecvError::Closed)));
+
+        let mut pairing = open_pairing();
+        let mut first = pairing.wait_for_prompt();
+        let mut second = pairing.wait_for_prompt();
+        assert!(pairing.expire(119_999).is_none());
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Empty)));
+        assert!(pairing.expire(120_000).is_some());
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Closed)));
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Closed)));
+    }
+
+    #[test]
+    fn failed_or_interrupted_dials_cannot_leave_the_cli_waiting_for_a_prompt() {
+        for interrupt in [false, true] {
+            let mut pairing = Pairing::default();
+            let (id, _answer, _cancelled) = pairing.begin();
+            let _dial = pairing.dial_started(id);
+            let mut waiter = pairing.wait_for_prompt();
+            if interrupt {
+                pairing.interrupt();
+            } else {
+                pairing.dial_failed(&id, "PAIRING_FAILED", "connection refused".into());
+            }
+            assert!(matches!(
+                waiter.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ));
+        }
+    }
+
+    #[test]
     fn closing_local_window_does_not_cancel_an_unrelated_outgoing_dial() {
         let mut pairing = open_pairing();
         let (id, _answer, mut cancelled) = pairing.begin();
         let mut dial = pairing.dial_started(id);
+        let mut waiter = pairing.wait_for_prompt();
         pairing.close();
         assert!(matches!(
             cancelled.try_recv(),
@@ -816,11 +867,11 @@ mod tests {
             pairing.on_event(super::expiry_tests::prompt(id), 1),
             Some(PublishedEvent::Prompt(_))
         ));
+        assert_eq!(waiter.try_recv().unwrap().ceremony_id, id);
         assert!(dial.try_recv().unwrap().is_ok());
         assert!(pairing.answer(&id, true).is_ok());
     }
 }
-
 #[cfg(test)]
 mod expiry_tests {
     use super::*;

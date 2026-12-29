@@ -1083,8 +1083,13 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                     return Ok(None);
                 }
             };
+            // Sample Instant first: time spent reading the host clock must not
+            // extend a deadline that was already running in the core.
+            let received_at = Instant::now();
+            let received_us = ::ipc::clock::host_monotonic_us();
+            let delivery_us = received_us.and_then(|now| now.checked_sub(begin.issued_at_us));
             if kind != input_model::CaptureKind::Observe {
-                let fresh = ::ipc::clock::host_monotonic_us().is_some_and(|now| {
+                let fresh = received_us.is_some_and(|now| {
                     begin.issued_at_us > held_lease.terminal_us && begin.issued_at_us <= now
                 });
                 let allowed = match kind {
@@ -1135,15 +1140,15 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                 None
             };
             let self_due = if kind == input_model::CaptureKind::Temporary {
-                match deadline_at(
-                    Instant::now(),
-                    ::ipc::clock::host_monotonic_us(),
-                    begin.self_deadline_us,
-                ) {
+                match deadline_at(received_at, received_us, begin.self_deadline_us) {
                     Some(due) => Some(due),
                     None => {
                         release_everything(backend, repeat, deadline, self_timeout, held_lease)
                             .await?;
+                        tracing::warn!(
+                            ?delivery_us,
+                            "temporary capture deadline expired or invalid at delivery"
+                        );
                         send_lease_error(
                             link,
                             "CAPTURE_FAILED",
@@ -1158,17 +1163,28 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                 None
             };
             held_lease.activity = None;
+            let startup = Instant::now();
             match backend
                 .begin_capture(kind, dev_capture_injected && begin.dev_capture_injected)
                 .await
             {
                 Ok(()) => {
-                    if self_due
-                        .or(promotion_due)
-                        .is_some_and(|due| Instant::now() >= due)
-                    {
+                    let completed = Instant::now();
+                    #[cfg(test)]
+                    let completed = match backend {
+                        Backend::Dry(dry) => dry.capture_completed_at.take().unwrap_or(completed),
+                        _ => completed,
+                    };
+                    if let Some(due) = self_due.or(promotion_due).filter(|due| completed >= *due) {
                         release_everything(backend, repeat, deadline, self_timeout, held_lease)
                             .await?;
+                        tracing::warn!(
+                            ?kind,
+                            ?delivery_us,
+                            remaining_us = due.saturating_duration_since(startup).as_micros(),
+                            backend_us = completed.duration_since(startup).as_micros(),
+                            "capture deadline expired during startup"
+                        );
                         send_lease_error(
                             link,
                             "CAPTURE_FAILED",
@@ -1190,6 +1206,14 @@ async fn handle_message<S: AsyncRead + AsyncWrite + Unpin>(
                         kind: begin.kind,
                     }))
                     .await?;
+                    if let Some(due) = self_due {
+                        tracing::debug!(
+                            ?delivery_us,
+                            remaining_us = due.saturating_duration_since(startup).as_micros(),
+                            backend_us = completed.duration_since(startup).as_micros(),
+                            "temporary capture ready"
+                        );
+                    }
                 }
                 Err(detail) => {
                     tracing::error!(detail = detail.as_str(), "BeginCapture failed");
@@ -5348,6 +5372,36 @@ mod tests {
             "a remote capture is not temporary"
         );
         assert_eq!(harness.held, Some(lease(7)));
+    }
+
+    #[tokio::test]
+    async fn a_backend_startup_that_outlives_the_budget_releases_capture_before_a_fresh_attempt() {
+        let mut h = Harness::new().await;
+        let Backend::Dry(dry) = &mut h.backend else {
+            unreachable!()
+        };
+        dry.capture_completed_at = Some(Instant::now() + Duration::from_secs(2));
+        let begin = |id| {
+            Msg::BeginCapture(::protocol::ipc::BeginCapture {
+                kind: ::protocol::ipc::CaptureKind::Temporary as i32,
+                lease_id: lease(id),
+                self_deadline_us: host_after_ms(500),
+                dev_capture_injected: false,
+                issued_at_us: ::ipc::clock::host_monotonic_us().unwrap(),
+            })
+        };
+        h.send(begin(7)).await;
+        assert!(matches!(h.recv().await, Msg::Error(err)
+            if err.code == "CAPTURE_FAILED" && err.lease_id == lease(7)
+                && err.detail.contains("during startup")));
+        assert!(h.held.is_none());
+        assert!(h.self_timeout.is_none());
+        assert!(!h.backend.dry_capture_armed());
+        h.send(begin(8)).await;
+        assert!(matches!(h.recv().await, Msg::CaptureReady(ready) if ready.lease_id == lease(8)));
+        assert_eq!(h.held, Some(lease(8)));
+        assert!(h.self_timeout.is_some());
+        assert!(h.backend.dry_capture_armed());
     }
 
     #[tokio::test]

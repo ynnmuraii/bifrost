@@ -8,7 +8,6 @@ fn editing_shortcuts_follow_only_the_selected_destination_and_next_lease() {
     let (h, ()) = Harness::start_with(false, true, |a, b| {
         for root in [a, b] {
             fs::create_dir_all(root.join("run/control-dry")).unwrap();
-            fs::write(root.join("run/no-input-events-dry"), "").unwrap();
             fs::write(root.join("run/hotkey-enabled-dry"), "").unwrap();
         }
     });

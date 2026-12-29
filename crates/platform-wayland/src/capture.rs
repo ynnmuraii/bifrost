@@ -137,12 +137,6 @@ impl EmergencyHandle {
     pub fn trigger(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
-
-    /// Whether the flag is currently raised.
-    #[must_use]
-    pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
 }
 
 /// Direct portal escape path, usable independently of core IPC and the capture pump.
@@ -708,17 +702,6 @@ impl WaylandCapture {
     /// The last EIS error the event stream produced, if any.
     pub fn take_ei_error(&mut self) -> Option<reis::Error> {
         self.ei_error.take()
-    }
-
-    /// Raises the emergency flag; the next [`WaylandCapture::next_event`] reports it.
-    pub fn notify_emergency(&self) {
-        self.emergency.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether an emergency was raised and not yet reported.
-    #[must_use]
-    pub fn emergency_flag(&self) -> bool {
-        self.emergency.load(Ordering::SeqCst)
     }
 
     /// A handle other tasks can use to raise the emergency flag.

@@ -644,10 +644,9 @@ pub struct Session {
     /// Why the applied document cannot be built right now (`None` when it can). While set,
     /// no link is active — the GUI must say so instead of drawing the links as working.
     topology_error: Option<String>,
-    /// The `[topology]` document to persist because it still names displays by a device name
-    /// Windows has renumbered. Filled by [`Session::rebuild_topology`], taken and handed to the
-    /// ordinary CAS path once by the main loop ([`Session::sync_display_ids`]).
-    display_id_migration: Option<String>,
+    /// One rebuild's alias correction and its exact CAS base. Never rebase a queued
+    /// correction onto a different document or a subsequent display manifest.
+    display_id_migration: Option<(crate::layout::Pair, config::TopologyConfig)>,
     /// The initial display reports can precede ownership. Remember the candidate,
     /// not a serialized draft that could outlive a user's edit.
     default_layout_peer: Option<NodeId>,
@@ -1007,6 +1006,7 @@ impl Session {
     /// Assembles the layout using the configured snapshot until a non-empty live report
     /// arrives for a member.
     fn rebuild_topology(&mut self) {
+        self.display_id_migration = None;
         self.default_layout_peer = None;
         self.pointer.invalidate();
         crate::topology::forget_revoked_nodes(&mut self.layout, &self.trust);
@@ -1082,21 +1082,9 @@ impl Session {
                 self.topology = Some(document);
                 self.inactive_links = built.inactive;
                 self.topology_error = None;
-                // A stored document that names a display by an old Windows device name still
-                // works through the alias `build` applies; this makes the stored revision carry
-                // the stable id too, through the ordinary CAS path (see `sync_display_ids`).
-                let aliases = crate::topology::display_aliases(&displays);
-                if !aliases.is_empty() {
-                    if let Some(text) = crate::topology::alias_layout(
-                        &self.layout,
-                        self.node_id.as_bytes(),
-                        &aliases,
-                    ) {
-                        if self.display_id_migration.as_deref() != Some(text.as_str()) {
-                            self.display_id_migration = Some(text);
-                        }
-                    }
-                }
+                self.display_id_migration = built
+                    .migrated
+                    .map(|layout| (self.layout_state.applied(), layout));
             }
             Err(error) => {
                 tracing::error!(
@@ -1112,6 +1100,14 @@ impl Session {
         self.edges.rebuild(self.topology.as_ref());
     }
 
+    /// An automatic edit must not consume the base or the pending slot of a user's edit.
+    fn automatic_layout_write_allowed(&self) -> bool {
+        self.layout_editing_disabled.is_none()
+            && self.layout_state.pending().is_none()
+            && self.layout_state.max_seen() == self.layout_state.applied()
+            && !self.persistence.pending_unresolved()
+    }
+
     /// Hands a pending display-id migration to the ordinary layout CAS path.
     ///
     /// Windows renumbers `\\.\DISPLAYn` when monitors change, so an applied document can name a
@@ -1121,7 +1117,7 @@ impl Session {
     /// is the only writer (`layout_store` persists exactly what the CAS applied), so a node that
     /// is not the coordinator leaves the alias in effect and says so.
     async fn sync_display_ids(&mut self) {
-        let Some(text) = self.display_id_migration.take() else {
+        let Some((expected, migrated)) = self.display_id_migration.take() else {
             return;
         };
         if !self.router.ownership().is_owner() {
@@ -1131,7 +1127,16 @@ impl Session {
             );
             return;
         }
-        let expected = self.layout_state.applied();
+        if expected != self.layout_state.applied() || !self.automatic_layout_write_allowed() {
+            return;
+        }
+        let text = match toml::to_string_pretty(&migrated) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::warn!(%error, "cannot render the display-id migration for the layout");
+                return;
+            }
+        };
         tracing::info!(
             expected_revision = expected.revision,
             "rewriting the layout's display ids to the ids the agent reports"
@@ -1165,10 +1170,7 @@ impl Session {
         if !self.link_generations.contains_key(&peer)
             || !self.trust.is_trusted(&peer)
             || self.trust.active().count() != 1
-            || self.layout_editing_disabled.is_some()
-            || self.layout_state.pending().is_some()
-            || self.layout_state.max_seen() != self.layout_state.applied()
-            || self.persistence.pending_unresolved()
+            || !self.automatic_layout_write_allowed()
         {
             return;
         }
@@ -4058,7 +4060,7 @@ impl Session {
                 }
             }
         }
-        if let Msg::ClipboardChanged(changed) = &message {
+        if let Msg::ClipboardChanged(changed) = message {
             if changed.portal_generation != self.portal_policy_generation.unwrap_or_default() {
                 return Ok(());
             }
@@ -7270,6 +7272,89 @@ mod persistence_completion_tests {
 
     fn document(id: &str) -> String {
         format!("[[displays]]\nnode = \"self\"\nid = \"{id}\"\nlogical = [0.0, 0.0, 1920.0, 1080.0]\nprimary = true\n")
+    }
+
+    fn renumbered_display(s: &mut Session) {
+        s.layout.displays = vec![config::DisplayConfig {
+            node: "self".into(),
+            id: r"\\.\DISPLAY1".into(),
+            logical: [0., 0., 1920., 1080.],
+            primary: true,
+        }];
+        s.agent_displays_known = true;
+        s.agent_displays = vec![protocol::ipc::DisplayInfo {
+            name: r"\\.\DISPLAY1".into(),
+            id: "stable-panel".into(),
+            lw: 1920.,
+            lh: 1080.,
+            scale: 1.,
+            primary: true,
+            ..Default::default()
+        }];
+        s.rebuild_topology();
+    }
+
+    #[tokio::test]
+    async fn alias_migration_cannot_replace_the_pending_draft_when_editing_is_disabled() {
+        let mut fixture = test_support::build_coordinator("alias-draft").await;
+        let s = &mut fixture.session;
+        let base = s.layout_state.applied();
+        let pending = document("manual");
+        s.hold_layout_pending(base, &pending)
+            .await
+            .unwrap()
+            .unwrap();
+        let draft_id = s.layout_state.pending_id();
+        renumbered_display(s);
+        s.layout_editing_disabled = Some("newer stored revision".into());
+        s.sync_display_ids().await;
+        assert_eq!(s.layout_state.pending_id(), draft_id);
+        assert_eq!(s.layout_state.pending(), Some(pending.as_str()));
+        s.layout_editing_disabled = None;
+        s.rebuild_topology();
+        s.sync_display_ids().await;
+        assert_eq!(
+            s.layout_state.applied(),
+            base,
+            "a pending edit must keep its base"
+        );
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn alias_migration_uses_only_the_latest_live_manifest_and_runs_once() {
+        let mut fixture = test_support::build_coordinator("alias-live").await;
+        let s = &mut fixture.session;
+        let base = s.layout_state.applied();
+        renumbered_display(s);
+        // A subsequent report no longer ties this name to the same panel.
+        s.agent_displays[0].name.clear();
+        s.agent_displays[0].id = "replacement".into();
+        s.rebuild_topology();
+        s.sync_display_ids().await;
+        assert_eq!(s.layout_state.applied(), base);
+        assert_eq!(s.layout.displays[0].id, r"\\.\DISPLAY1");
+        renumbered_display(s);
+        s.sync_display_ids().await;
+        assert_eq!(s.layout.displays[0].id, "stable-panel");
+        s.rebuild_topology();
+        s.sync_display_ids().await;
+        assert_eq!(s.layout_state.applied().revision, base.revision + 1);
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn alias_migration_never_publishes_over_a_known_newer_revision() {
+        let mut fixture = test_support::build_coordinator("alias-divergent").await;
+        let s = &mut fixture.session;
+        let base = s.layout_state.applied();
+        renumbered_display(s);
+        let newer = crate::layout::Pair::new(base.revision + 1, s.node_id);
+        s.layout_state = crate::layout::Layout::restore(base, newer);
+        s.sync_display_ids().await;
+        assert_eq!(s.layout_state.applied(), base);
+        assert_eq!(s.layout_state.max_seen(), newer);
+        fixture.close().await;
     }
 
     fn deferred(handled: Handled) -> oneshot::Receiver<ctl::Response> {

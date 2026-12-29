@@ -517,7 +517,6 @@ fn write_if_revision(
 
 enum MuteCommand {
     Read(SyncSender<Result<bool, Error>>),
-    Set(bool, SyncSender<Result<(), Error>>),
     SetIfRevision(bool, u64, SyncSender<Result<MuteWrite, Error>>),
     Stop,
 }
@@ -595,11 +594,6 @@ impl CaptureMute {
                                 .map_err(Error::from);
                             let _ = reply.try_send(result);
                         }
-                        MuteCommand::Set(muted, reply) => {
-                            let result =
-                                unsafe { volume.SetMute(muted, &context) }.map_err(Error::from);
-                            let _ = reply.try_send(result);
-                        }
                         MuteCommand::SetIfRevision(muted, expected, reply) => {
                             let result = write_if_revision(&callback_revision, expected, || {
                                 // The projection erases S_FALSE, which is not our change.
@@ -648,17 +642,6 @@ impl CaptureMute {
             .as_ref()
             .ok_or(Error::WorkerStopped)?
             .send(MuteCommand::Read(reply))
-            .map_err(|_| Error::WorkerStopped)?;
-        result.recv().map_err(|_| Error::WorkerStopped)?
-    }
-
-    /// Explicitly changes only the capture endpoint selected by `open`.
-    pub fn set_mute(&self, muted: bool) -> Result<(), Error> {
-        let (reply, result) = mpsc::sync_channel(1);
-        self.commands
-            .as_ref()
-            .ok_or(Error::WorkerStopped)?
-            .send(MuteCommand::Set(muted, reply))
             .map_err(|_| Error::WorkerStopped)?;
         result.recv().map_err(|_| Error::WorkerStopped)?
     }

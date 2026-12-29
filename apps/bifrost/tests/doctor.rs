@@ -341,6 +341,7 @@ fn an_unreadable_control_endpoint_does_not_authorize_listener_probes() {
         .iter()
         .find(|c| c["id"] == "core.input_listener")
         .unwrap();
+    assert!(running["data"].get("running").is_none());
     assert_eq!(input["data"]["probed"], false);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -436,6 +437,108 @@ fn doctor_reports_backup_recovery_without_rewriting_the_primary() {
     let invalid = doctor(&root, &["--json"]);
     assert_eq!(invalid.code, 1);
     assert!(!invalid.stdout.contains("private-value"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn diagnostic_check<'a>(document: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
+    document["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("missing {id}"))
+}
+
+#[test]
+fn listener_checks_never_quote_a_configuration_they_could_not_read() {
+    let root = unique_root("invalid-config");
+    let directory = root.join("config");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("config.toml"), "config_version = 'invalid'").unwrap();
+    let run = doctor(&root, &["--json", "--lang", "en"]);
+    let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(diagnostic_check(&doc, "paths.config")["status"], "fail");
+    for id in [
+        "core.input_listener",
+        "core.clipboard_listener",
+        "core.discovery",
+    ] {
+        let check = diagnostic_check(&doc, id);
+        assert_eq!(check["status"], "skipped", "{id}");
+        assert_eq!(check["data"]["probed"], false);
+        assert!(check["data"].get("port").is_none());
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("the configuration could not be read"),
+            "{check}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn colliding_tcp_ports_do_not_suppress_the_independent_discovery_probe() {
+    let root = unique_root("collision");
+    let port = free_port();
+    write_config(&root, port, port);
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("config/config.toml"))
+            .unwrap(),
+        "\n[clipboard]\nenabled = true"
+    )
+    .unwrap();
+    let run = doctor(&root, &["--json", "--lang", "ru"]);
+    let doc: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let collision = diagnostic_check(&doc, "core.ports");
+    assert_eq!(collision["status"], "fail");
+    for id in ["core.input_listener", "core.clipboard_listener"] {
+        let check = diagnostic_check(&doc, id);
+        assert_eq!(check["status"], "skipped", "{id}");
+        assert_eq!(check["detail"], collision["detail"]);
+        assert_eq!(check["data"]["probed"], false);
+    }
+    let discovery = diagnostic_check(&doc, "core.discovery");
+    assert_eq!(discovery["data"]["probed"], true, "{discovery}");
+    assert_eq!(discovery["data"]["port"], 47902);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unsafe_tray_marker_is_unknown_and_is_never_followed_or_repaired() {
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+    let root = unique_root("tray-unreadable");
+    let runtime = root.join("runtime");
+    let instance = runtime.join("bifrost");
+    let marker = instance.join("tray.ready");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&instance)
+        .unwrap();
+    let report = || {
+        let output = Command::new(binary())
+            .arg("--root")
+            .arg(&root)
+            .args(["doctor", "--json"])
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        let doc = serde_json::from_slice(&output.stdout).unwrap();
+        diagnostic_check(&doc, "system.tray").clone()
+    };
+    assert_eq!(report()["status"], "warn");
+    symlink("not-a-marker", &marker).unwrap();
+    let unknown = report();
+    assert_eq!(unknown["status"], "unknown");
+    assert!(unknown["data"].get("icon_on_screen").is_none());
+    assert!(marker.is_symlink());
+    assert!(!instance.join("not-a-marker").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 

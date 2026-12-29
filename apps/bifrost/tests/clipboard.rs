@@ -962,8 +962,6 @@ fn follow_cluster(label: &str) -> Cluster {
             common::enable_clipboard(root);
             common::append_config(root, "settle_ms = 3000\n");
             std::fs::create_dir_all(root.join("run/control-dry")).expect("dry controls");
-            std::fs::write(root.join("run/no-input-events-dry"), b"0")
-                .expect("disable automatic synthetic key edges");
         }
     });
     cluster.wait_mesh(Duration::from_secs(40));

@@ -10,12 +10,11 @@
 //!
 //! This module holds the belief state and the pure decisions. The *ordering* of the
 //! effects (release first, grant second) is enforced by [`crate::router`], which cannot
-//! publish a grant while the lease slot is not idle — see [`Ownership::may_grant`].
-
-use geometry::NodeId;
+//! publish a grant while the lease slot is not idle.
 
 use crate::flow::OwnershipState;
 use crate::wire::{order, ClaimReason, ErrorCode};
+use geometry::NodeId;
 
 /// A claim this node made and is waiting to see granted (or to time out).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,15 +255,6 @@ impl Ownership {
     /// The pair we are being deposed by, when a deposition is in progress.
     pub const fn deposed_by(&self) -> Option<(u64, NodeId)> {
         self.deposed_by
-    }
-
-    /// May a grant be published right now?
-    ///
-    /// Only when the release is finished: «owner сначала завершает освобождение ... и
-    /// лишь затем публикует `OwnerState{granted=true}`». The router calls this with the
-    /// lease slot idle flag, which makes the ordering impossible to invert by accident.
-    pub fn may_grant(&self, lease_idle: bool) -> bool {
-        lease_idle && (self.pending_grant.is_some() || self.deposed_by.is_some())
     }
 
     /// Finishes the hand-off: drops our ownership and returns the canvas.

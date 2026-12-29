@@ -75,7 +75,7 @@ pub(super) fn source(path: &Path) -> Result<(fs::File, u64), Issue> {
 const MAX_INBOX: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 128;
 
-fn private_inbox(dir: &Path) -> io::Result<()> {
+fn private_directory(dir: &Path) -> io::Result<()> {
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -104,6 +104,7 @@ fn private_inbox(dir: &Path) -> io::Result<()> {
 pub(super) struct Part {
     path: PathBuf,
     final_path: PathBuf,
+    _slot: config::FileLock,
 }
 impl Drop for Part {
     fn drop(&mut self) {
@@ -121,7 +122,24 @@ impl Part {
         if !protocol::files::valid_offer(offer) {
             return Err(Issue::Name);
         }
-        private_inbox(dir).map_err(|_| Issue::Disk)?;
+        private_directory(dir).map_err(|_| Issue::Disk)?;
+        // Never sweep the user-facing inbox by name. One private slot per
+        // root, locked through publication and Drop, also covers orphaned
+        // blocking workers and a second process using the same state dir.
+        let staging = dir.with_file_name(".bifrost-incoming");
+        private_directory(&staging).map_err(|_| Issue::Disk)?;
+        let path = staging.join("payload.part");
+        let slot = config::FileLock::acquire_within(&path, std::time::Duration::ZERO)
+            .map_err(|_| Issue::Disk)?;
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() && !reparse(&meta) => {
+                // A crash between hard_link and Drop can leave two names
+                // for a saved file. Unlink only the private name, never truncate.
+                fs::remove_file(&path).map_err(|_| Issue::Disk)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(Issue::Disk),
+        }
         let final_path = dir.join(&offer.name);
         match final_path.symlink_metadata() {
             Ok(_) => return Err(Issue::Exists),
@@ -139,8 +157,6 @@ impl Part {
                 return Err(Issue::Limit);
             }
         }
-        let id = u128::from_be_bytes(identity::random16().map_err(|_| Issue::Disk)?);
-        let path = dir.join(format!(".bifrost-{id:032x}.part"));
         let mut open = fs::OpenOptions::new();
         open.create_new(true).write(true);
         #[cfg(unix)]
@@ -149,7 +165,14 @@ impl Part {
             open.mode(0o600);
         }
         let file = open.open(&path).map_err(|_| Issue::Disk)?;
-        Ok((Self { path, final_path }, file))
+        Ok((
+            Self {
+                path,
+                final_path,
+                _slot: slot,
+            },
+            file,
+        ))
     }
 
     pub fn protect(&self) -> Result<(), Issue> {
@@ -172,7 +195,7 @@ impl Part {
     }
 
     pub fn publish(self) -> Result<(), Issue> {
-        // Both names are in the same private directory. hard_link fails if
+        // The private slot and the inbox are siblings. hard_link fails if
         // *anything* has appeared under the destination name since consent.
         fs::hard_link(&self.path, &self.final_path).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
@@ -248,6 +271,87 @@ mod tests {
                 .unwrap()
                 .contains("ZoneId=3"));
         }
+    }
+
+    #[test]
+    fn files_a_second_reservation_cannot_steal_a_live_part_or_sweep_user_files() {
+        let (_root, inbox, offer) = fixture();
+        let (part, mut file) = Part::reserve(&inbox, &offer).unwrap();
+        file.write_all(b"new").unwrap();
+        drop(file);
+        let user = inbox.join(".bifrost-0123456789abcdef0123456789abcdef.part");
+        fs::write(&user, b"keep").unwrap();
+        let other = Part::reserve(&inbox, &offer);
+        assert_eq!(fs::read(&user).unwrap(), b"keep");
+        assert!(other.is_err(), "receive slot still in use");
+        part.protect().unwrap();
+        part.publish().unwrap();
+        assert_eq!(fs::read(inbox.join(offer.name)).unwrap(), b"new");
+    }
+
+    #[test]
+    fn files_an_interrupted_part_does_not_consume_the_last_inbox_slot() {
+        let (_root, inbox, offer) = fixture();
+        let (part, file) = Part::reserve(&inbox, &offer).unwrap();
+        let leftover = part.path.clone();
+        drop(file);
+        drop(part);
+        // Recreate the exact state a process leaves before dropping the part.
+        fs::write(&leftover, b"partial").unwrap();
+        for i in 1..MAX_ENTRIES {
+            fs::File::create(inbox.join(i.to_string())).unwrap();
+        }
+        let (part, mut file) = Part::reserve(&inbox, &offer).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        file.write_all(b"abc").unwrap();
+        drop(file);
+        part.protect().unwrap();
+        part.publish().unwrap();
+        assert!(!leftover.exists());
+        assert_eq!(fs::read(inbox.join(offer.name)).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(&inbox).unwrap().count(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn files_recovery_unlinks_the_part_without_truncating_the_published_file() {
+        let (_root, inbox, offer) = fixture();
+        let (part, mut file) = Part::reserve(&inbox, &offer).unwrap();
+        let leftover = part.path.clone();
+        file.write_all(b"old").unwrap();
+        drop(file);
+        part.protect().unwrap();
+        part.publish().unwrap();
+        let saved = inbox.join(&offer.name);
+        fs::hard_link(&saved, &leftover).unwrap();
+        let next = FileOffer {
+            name: "other.txt".into(),
+            ..offer
+        };
+        let (part, mut file) = Part::reserve(&inbox, &next).unwrap();
+        file.write_all(b"new").unwrap();
+        drop(file);
+        part.protect().unwrap();
+        part.publish().unwrap();
+        assert!(!leftover.exists());
+        assert_eq!(fs::read(saved).unwrap(), b"old");
+        assert_eq!(fs::read(inbox.join(next.name)).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_staging_does_not_follow_links_or_remove_their_targets() {
+        use std::os::unix::fs::symlink;
+        let (root, inbox, offer) = fixture();
+        let (part, file) = Part::reserve(&inbox, &offer).unwrap();
+        let pending = part.path.clone();
+        drop(file);
+        drop(part);
+        let regular = root.0.join("keep.txt");
+        fs::write(&regular, b"keep").unwrap();
+        symlink(&regular, &pending).unwrap();
+        assert!(matches!(Part::reserve(&inbox, &offer), Err(Issue::Disk)));
+        assert!(pending.is_symlink());
+        assert_eq!(fs::read(regular).unwrap(), b"keep");
     }
 
     #[test]

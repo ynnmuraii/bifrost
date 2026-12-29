@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use input_model::{HidKey, KeyState, MouseButton, Position};
-use platform_x11::{capture::*, keymap::*, PressedLedger};
+use platform_x11::{capture::*, hotkeys::HotkeyState, keymap::*, PressedLedger};
 use x11rb::protocol::xinput::Fp3232;
 
 #[test]
@@ -39,11 +39,6 @@ fn physical_keys_and_emergency_modifiers_have_stable_codes() {
         assert_eq!(hid_key_to_x11_keycode(HidKey { page, usage: 0x04 }), None);
     }
     assert_eq!(EMERGENCY_F12_X11_KEYCODE, 96);
-    for code in 0..=u8::MAX {
-        assert_eq!(is_ctrl_keycode(code), [37, 105].contains(&code));
-        assert_eq!(is_alt_keycode(code), [64, 108].contains(&code));
-        assert_eq!(is_shift_keycode(code), [50, 62].contains(&code));
-    }
 }
 
 #[test]
@@ -75,14 +70,21 @@ fn emergency_chord_requires_all_three_modifiers_on_either_side() {
         for alt in [64, 108] {
             for shift in [50, 62] {
                 for mask in 0..8 {
-                    let mut state = ModifierState::new();
+                    let mut state = HotkeyState::default();
                     for (bit, code) in [(1, ctrl), (2, alt), (4, shift)] {
                         if mask & bit != 0 {
-                            state.observe(code, KeyState::Down);
+                            assert_eq!(state.edge(code, true), (false, None));
                         }
                     }
-                    assert_eq!(state.emergency_chord(), mask == 7);
-                    assert_eq!(state.is_clear(), mask == 0);
+                    let matched = mask == 7;
+                    assert_eq!(
+                        state.edge(EMERGENCY_F12_X11_KEYCODE, true),
+                        (matched, matched.then_some(0))
+                    );
+                    assert_eq!(
+                        state.edge(EMERGENCY_F12_X11_KEYCODE, false),
+                        (matched, None)
+                    );
                 }
             }
         }
@@ -90,30 +92,43 @@ fn emergency_chord_requires_all_three_modifiers_on_either_side() {
 }
 
 #[test]
-fn releasing_either_modifier_side_clears_it_and_other_keys_are_ignored() {
+fn emergency_remains_available_until_the_last_side_is_released() {
     for pair in [[37, 105], [64, 108], [50, 62]] {
         for released in pair {
-            let mut state = ModifierState::new();
-            for code in pair {
-                state.observe(code, KeyState::Down);
+            let other = if released == pair[0] {
+                pair[1]
+            } else {
+                pair[0]
+            };
+            let mut state = HotkeyState::default();
+            for code in [37, 105, 64, 108, 50, 62] {
+                state.edge(code, true);
             }
-            state.observe(released, KeyState::Up);
-            assert!(state.is_clear());
+            state.edge(released, false);
+            assert_eq!(state.edge(EMERGENCY_F12_X11_KEYCODE, true), (true, Some(0)));
+            assert_eq!(state.edge(EMERGENCY_F12_X11_KEYCODE, true), (true, None));
+            assert_eq!(state.edge(EMERGENCY_F12_X11_KEYCODE, false), (true, None));
+            state.edge(other, false);
+            assert_eq!(state.edge(EMERGENCY_F12_X11_KEYCODE, true), (false, None));
         }
     }
-    for held in [false, true] {
-        let mut state = ModifierState {
-            ctrl: held,
-            alt: held,
-            shift: held,
-        };
-        let before = state;
-        for code in 0..=u8::MAX {
-            if ![37, 105, 64, 108, 50, 62].contains(&code) {
-                state.observe(code, KeyState::Down);
-                state.observe(code, KeyState::Up);
-                assert_eq!(state, before);
-            }
+}
+
+#[test]
+fn only_the_exact_emergency_chord_is_consumed() {
+    for code in 0..=u8::MAX {
+        let mut state = HotkeyState::default();
+        for modifier in [37, 64, 50] {
+            state.edge(modifier, true);
+        }
+        let emergency = code == EMERGENCY_F12_X11_KEYCODE;
+        assert_eq!(state.edge(code, true), (emergency, emergency.then_some(0)));
+        if !emergency {
+            let exact = ![133, 134].contains(&code); // Super is an extra modifier.
+            assert_eq!(
+                state.edge(EMERGENCY_F12_X11_KEYCODE, true),
+                (exact, exact.then_some(0))
+            );
         }
     }
 }

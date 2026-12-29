@@ -49,6 +49,9 @@ pub struct Dry {
     pub(super) armed: bool,
     #[cfg(test)]
     pub(crate) capture_started: bool,
+    /// Inject one startup completion instant without sleeping on the test host.
+    #[cfg(test)]
+    pub(crate) capture_completed_at: Option<std::time::Instant>,
     /// Optional no-desktop fault harness controls; never injects OS input.
     pub(super) control_dir: Option<PathBuf>,
     local_passthrough: u64,
@@ -143,6 +146,8 @@ impl Dry {
             armed: false,
             #[cfg(test)]
             capture_started: false,
+            #[cfg(test)]
+            capture_completed_at: None,
             control_dir: std::env::var_os("BIFROST_DRY_CONTROL_DIR").map(PathBuf::from),
             local_passthrough: 0,
             control_pointer_jitter: false,

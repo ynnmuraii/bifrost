@@ -233,7 +233,7 @@ impl eframe::App for GuiApp {
             // Logged at INFO because it is rare and because an owner
             // once reported the window minimising on «Открыть окно сопряжения» with a
             // collapsed dock, and the file has to answer that next time.
-            let tray_ready = bifrost_desktop::tray_is_ready();
+            let tray_ready = bifrost_desktop::tray_is_ready().unwrap_or(false);
             let decision = close_decision(tray_ready);
             tracing::info!(
                 origin = "a native close request (the title bar's X, Alt+F4, a taskbar close)",

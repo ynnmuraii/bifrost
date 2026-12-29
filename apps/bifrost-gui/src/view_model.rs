@@ -2481,38 +2481,6 @@ impl ViewModel {
             .collect()
     }
 
-    /// One line per link anchored at a whole desktop instead of at a named display.
-    ///
-    /// «Весь рабочий стол (авто)» says what the link is, and the screens listed after it are
-    /// what the core resolves it to against the live manifests right now — the monitors on the
-    /// outer edge of each side. Empty when every link names its displays.
-    pub fn auto_link_lines(&self) -> Vec<String> {
-        let lang = self.look.language;
-        self.editor
-            .links
-            .iter()
-            .filter_map(|link| {
-                let from = link.from.as_ref()?;
-                let to = link.to.as_ref()?;
-                let anchored =
-                    |endpoint: &ipc::EndpointView| endpoint.display_id == config::AUTO_DISPLAY;
-                if !anchored(from) && !anchored(to) {
-                    return None;
-                }
-                let screens = if link.auto_displays.is_empty() {
-                    text(lang, Key::TheDisplaysHaveNotArrivedYet).to_owned()
-                } else {
-                    link.auto_displays.join(", ")
-                };
-                Some(fill_named(
-                    lang,
-                    Key::LinkLinkTheWholeDesktopAutoScreens,
-                    &[("link", &link.id), ("screens", &screens)],
-                ))
-            })
-            .collect()
-    }
-
     /// One line per **other** computer, or the sentence that says there are none.
     ///
     /// This computer is not a peer of itself: listing it here read as a third machine and the

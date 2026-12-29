@@ -36,22 +36,6 @@
 
 use clipboard::{ClipboardContent, Marker};
 
-// The MIME/hint/echo vocabulary is shared with the portal route (`crate::portal_clipboard`)
-// and lives in `crate::selection`; these re-exports keep this module's own names — and its
-// tests — reading the same as before the two routes existed. They are `pub(crate)`: the
-// crate root publishes the vocabulary once, from `selection`.
-// The adapter itself only needs the four the glue calls; the rest are named by this module's
-// tests, which assert the two routes cannot drift apart.
-#[cfg(target_os = "linux")]
-pub(crate) use crate::selection::{
-    content_mime_of, kde_hint_marker, offers_kde_hint, swallow_echo, PayloadError,
-    KDE_PASSWORD_HINT,
-};
-#[cfg(test)]
-pub(crate) use crate::selection::{
-    kde_hint_is_secret, text_mime_of, IMAGE_MIME, KDE_SECRET, TEXT_FALLBACK_MIMES, TEXT_MIME,
-};
-
 /// One content item the local selection now holds.
 ///
 /// Nothing here is logged: sizes and marker names only, never the payload.
@@ -95,9 +79,10 @@ mod glue {
     use clipboard::files::{self, Selection as FileSelection};
     use clipboard::ContentKind;
 
-    use super::{
-        content_mime_of, kde_hint_marker, offers_kde_hint, swallow_echo, Change, ClipboardContent,
-        PayloadError, KDE_PASSWORD_HINT,
+    use super::{Change, ClipboardContent};
+    use crate::selection::{
+        content_mime_of, kde_hint_marker, offers_kde_hint, swallow_echo, PayloadError,
+        KDE_PASSWORD_HINT,
     };
 
     /// How long [`Clipboard::connect`] waits for the global to be bound.
@@ -295,6 +280,14 @@ mod glue {
             self.offers.iter_mut().find(|offer| offer.offer.id() == id)
         }
 
+        /// Destroy the proxy and forget its MIME list together, including for PRIMARY.
+        fn discard_offer(&mut self, object: ExtDataControlOfferV1) {
+            if let Some(index) = self.offers.iter().position(|o| o.offer == object) {
+                self.offers.swap_remove(index);
+            }
+            object.destroy();
+        }
+
         fn fail_applies(&mut self, detail: &str) {
             for (_, applied) in self.pending_applies.drain(..) {
                 let _ = applied.send(Err(detail.to_owned()));
@@ -450,28 +443,18 @@ mod glue {
                     state.selection_generation = state.selection_generation.wrapping_add(1);
                     // The previous selection's offer is dead the moment a new one arrives.
                     if let Some(previous) = state.selection.take() {
-                        if let Some(index) = state
-                            .offers
-                            .iter()
-                            .position(|offer| offer.offer.id() == previous.id())
-                        {
-                            let stale = state.offers.remove(index);
-                            stale.offer.destroy();
-                        }
+                        state.discard_offer(previous);
                     }
                     state.selection = id;
                 }
                 ext_data_control_device_v1::Event::Finished => {
                     if let Some(selection) = state.selection.take() {
-                        selection.destroy();
+                        state.discard_offer(selection);
                     }
                     state.finished = true;
                 }
                 ext_data_control_device_v1::Event::PrimarySelection { id: Some(id) } => {
-                    // PRIMARY is deliberately not carried (`docs/03-architecture.md`:
-                    // «Clipboard: только CLIPBOARD, без PRIMARY»), so the offer is released
-                    // here rather than leaked.
-                    id.destroy();
+                    state.discard_offer(id);
                 }
                 _ => {}
             }
@@ -685,7 +668,7 @@ mod glue {
 
         /// Asks for the payload of a selection the loop has not requested yet.
         fn request_pending(&mut self) {
-            let Some(selection) = self.state.selection.clone() else {
+            let Some(selection) = self.state.selection.as_ref() else {
                 return;
             };
             let Some(offer) = self
@@ -708,22 +691,18 @@ mod glue {
                 ));
                 return;
             }
-            let Some((mime, kind)) =
-                content_mime_of(&offer.mimes).map(|(mime, kind)| (mime.to_owned(), kind))
-            else {
+            let Some((mime, kind)) = content_mime_of(&offer.mimes) else {
                 return;
             };
             let hint = offers_kde_hint(&offer.mimes);
             offer.requested = true;
-            let offer = offer.offer.clone();
-            let served = self.served_tx.clone();
             request(
-                &offer,
-                &mime,
+                &offer.offer,
+                mime,
                 kind,
                 hint,
                 self.state.selection_generation,
-                served,
+                self.served_tx.clone(),
             );
         }
     }
@@ -786,7 +765,7 @@ mod glue {
     }
 
     /// Issues bounded reads off the event loop. The secret hint is consumed before any
-    /// payload bytes, so secret PNG selections are dropped without reading their image.
+    /// payload bytes, so marked selections are dropped without requesting their payload.
     fn request(
         offer: &ExtDataControlOfferV1,
         mime: &str,
@@ -842,7 +821,7 @@ mod glue {
         }
     }
 
-    /// PNG secret checks precede even its receive request; report marker-only invalidation.
+    /// Secret checks precede the receive request; report only the markers to invalidate carry.
     ///
     /// Shared with the portal route (`crate::portal_clipboard`) so both Wayland clipboard
     /// backends apply the same bounds, the same timeout and the same UTF-8/PNG validation to
@@ -853,7 +832,7 @@ mod glue {
         markers: &[clipboard::Marker],
         timeout: Duration,
     ) -> Result<ClipboardContent, clipboard::ClipboardError> {
-        if kind == ContentKind::Png && !markers.is_empty() {
+        if !markers.is_empty() {
             return Ok(ClipboardContent::Text(String::new()));
         }
         let read = receive().ok_or(clipboard::ClipboardError::Invalid)?;
@@ -1078,6 +1057,39 @@ mod glue {
     mod apply_tests {
         use super::*;
 
+        static COMPOSITOR: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        #[test]
+        fn primary_offers_release_their_metadata_without_replacing_the_clipboard() {
+            if std::env::var("BIFROST_TEST_KWIN_FILES").as_deref() != Ok("1") {
+                return;
+            }
+            let _guard = COMPOSITOR.blocking_lock();
+            let mut app = App::connect().expect("isolated data control");
+            app.set_selection(Some(ClipboardContent::Text("ordinary".into())));
+            app.queue.roundtrip(&mut app.state).unwrap();
+            let current = app.state.selection.as_ref().unwrap().id();
+            for _ in 0..32 {
+                let content = Arc::new(ClipboardContent::Text(String::new()));
+                let source = app.manager.create_data_source(&app.qh, content);
+                source.offer("application/x-primary-only".into());
+                app.device.set_primary_selection(Some(&source));
+                app.queue.roundtrip(&mut app.state).unwrap();
+                source.destroy();
+            }
+            assert!(
+                !app.state
+                    .offers
+                    .iter()
+                    .any(|o| o.mimes.iter().any(|m| m == "application/x-primary-only")),
+                "discarded PRIMARY offers retained their MIME lists"
+            );
+            assert_eq!(app.state.selection.as_ref().unwrap().id(), current);
+            app.set_selection(None);
+            app.queue.roundtrip(&mut app.state).unwrap();
+            assert!(app.state.offers.is_empty());
+        }
+
         fn observed_pipe(
             bytes: Vec<u8>,
             kind: ContentKind,
@@ -1110,6 +1122,7 @@ mod glue {
             if std::env::var("BIFROST_TEST_KWIN_FILES").as_deref() != Ok("1") {
                 return;
             }
+            let _guard = COMPOSITOR.lock().await;
             let reader = Clipboard::connect().expect("isolated data control");
             let sender = Clipboard::connect().unwrap();
             let path = "/tmp/Report #7 (тест).txt";
@@ -1323,6 +1336,25 @@ mod glue {
         }
 
         #[test]
+        fn secret_text_is_not_requested_and_reports_marker_only_invalidation() {
+            let mut requested = false;
+            let result = read_content(
+                || {
+                    requested = true;
+                    None
+                },
+                ContentKind::Text,
+                &[clipboard::Marker::KdeSecret],
+                Duration::from_secs(1),
+            );
+            assert!(
+                !requested,
+                "a marked selection must not request the text pipe"
+            );
+            assert_eq!(result, Ok(ClipboardContent::Text(String::new())));
+        }
+
+        #[test]
         fn secret_png_is_not_requested_and_reports_marker_only_invalidation() {
             for value in [Some(b"secret".as_slice()), None] {
                 let markers: Vec<_> = kde_hint_marker(true, value).into_iter().collect();
@@ -1372,7 +1404,7 @@ mod glue {
         }
 
         #[test]
-        fn text_keeps_secret_markers_and_requires_utf8() {
+        fn unmarked_text_requires_utf8() {
             for bytes in ["привет".as_bytes(), b"\xff".as_slice(), b"".as_slice()] {
                 let (read, write) = rustix::pipe::pipe().unwrap();
                 rustix::io::write(&write, bytes).unwrap();
@@ -1380,7 +1412,7 @@ mod glue {
                 let content = read_content(
                     || Some(read),
                     ContentKind::Text,
-                    &[clipboard::Marker::KdeSecret],
+                    &[],
                     Duration::from_secs(1),
                 );
                 assert_eq!(
@@ -1549,56 +1581,3 @@ pub use glue::Clipboard;
 pub(crate) use glue::{
     read_bounded, read_content, serve, HINT_BYTES, HINT_TIMEOUT, TRANSFER_TIMEOUT,
 };
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-
-    /// The adapter's names are the shared vocabulary's names: a route-specific copy would let
-    /// the two Wayland clipboard backends drift apart, which is exactly what moving them to
-    /// `crate::selection` prevents. The behaviour itself is tested there, once.
-    #[test]
-    fn this_adapter_speaks_the_shared_selection_vocabulary() {
-        let mimes = |names: &[&str]| -> Vec<String> {
-            names.iter().map(|name| (*name).to_owned()).collect()
-        };
-        assert_eq!(TEXT_MIME, crate::selection::TEXT_MIME);
-        assert_eq!(IMAGE_MIME, crate::selection::IMAGE_MIME);
-        assert_eq!(KDE_PASSWORD_HINT, crate::selection::KDE_PASSWORD_HINT);
-        assert_eq!(KDE_SECRET, crate::selection::KDE_SECRET);
-        assert_eq!(TEXT_FALLBACK_MIMES, crate::selection::TEXT_FALLBACK_MIMES);
-        assert_eq!(
-            text_mime_of(&mimes(&["UTF8_STRING"])),
-            crate::selection::text_mime_of(&mimes(&["UTF8_STRING"]))
-        );
-        assert_eq!(
-            content_mime_of(&mimes(&[IMAGE_MIME])),
-            crate::selection::content_mime_of(&mimes(&[IMAGE_MIME]))
-        );
-        assert_eq!(
-            offers_kde_hint(&mimes(&[KDE_PASSWORD_HINT])),
-            crate::selection::offers_kde_hint(&mimes(&[KDE_PASSWORD_HINT]))
-        );
-        assert_eq!(
-            kde_hint_is_secret(b"secret"),
-            crate::selection::kde_hint_is_secret(b"secret")
-        );
-        assert_eq!(
-            kde_hint_marker(true, None),
-            crate::selection::kde_hint_marker(true, None)
-        );
-        let content = ClipboardContent::Text("x".into());
-        let mut mine = Some(Arc::new(content.clone()));
-        let mut shared = Some(Arc::new(content.clone()));
-        assert_eq!(
-            swallow_echo(&mut mine, &content),
-            crate::selection::swallow_echo(&mut shared, &content)
-        );
-        assert_eq!(
-            PayloadError::TooLarge,
-            crate::selection::PayloadError::TooLarge
-        );
-    }
-}

@@ -168,6 +168,7 @@ pub struct Receiver {
     jitter: JitterBuffer,
     decoder: OpusDecoder,
     resampler: DriftResampler,
+    priming_frames: usize,
     drift: DriftController,
     coarse_corrections: u64,
     profile: Profile,
@@ -185,11 +186,17 @@ impl Receiver {
         if render_target == 0 {
             return Err(MediaError::InvalidFormat);
         }
+        let frame = usize::from(profile.frame_samples());
+        let resampler = DriftResampler::new(frame)?;
+        // At unity ratio the filter withholds part of its first input. Reset
+        // restores that same phase. Account for it separately from group delay.
+        let priming_frames = frame.saturating_sub(resampler.inner.output_frames_next());
         Ok(Self {
             opener,
             jitter: JitterBuffer::new(profile),
             decoder: OpusDecoder::new(profile)?,
-            resampler: DriftResampler::new(usize::from(profile.frame_samples()))?,
+            resampler,
+            priming_frames,
             drift: DriftController::new(render_target, profile.frame_samples()),
             coarse_corrections: 0,
             profile,
@@ -232,7 +239,7 @@ impl Receiver {
     pub fn next_playout_deadline(&self) -> Option<u64> {
         self.jitter.next_deadline()
     }
-    /// Encoded media and interpolation delay only; caller-owned PCM queues are separate.
+    /// Encoded media and resampler delay (priming + filter); caller-owned PCM queues are separate.
     /// Jitter storage overlaps its scheduling target and must not be added to it.
     pub fn latency_diagnostics(&self) -> LatencyDiagnostics {
         LatencyDiagnostics {
@@ -240,7 +247,9 @@ impl Receiver {
                 .min(2_000_000) as u32,
             jitter_buffer_us: (u64::from(self.jitter.buffered_samples()) * 1_000_000 / 48_000)
                 .min(2_000_000) as u32,
-            resampler_delay_us: (self.resampler.output_delay() as u64 * 1_000_000 / 48_000)
+            resampler_delay_us: ((self.resampler.output_delay() + self.priming_frames) as u64
+                * 1_000_000
+                / 48_000)
                 .min(2_000_000) as u32,
             ..LatencyDiagnostics::default()
         }
@@ -274,14 +283,19 @@ impl Receiver {
                 )
                 .map_err(MediaError::Jitter)?;
             if self.jitter.health().discontinuities != discontinuities {
-                self.decoder.reset()?;
-                self.resampler.reset();
-                self.drift.reset(self.render_target);
-                self.fade_in = true;
-                self.concealed = 0;
+                self.reset_playout()?;
             }
         }
         Ok(header)
+    }
+    fn reset_playout(&mut self) -> Result<(), MediaError> {
+        self.decoder.reset()?;
+        self.resampler.reset();
+        self.drift.reset(self.render_target);
+        self.paused = true;
+        self.fade_in = true;
+        self.concealed = 0;
+        Ok(())
     }
     /// Call once per due codec frame on a worker. Return is per-channel output frames;
     /// append them to the caller's render ring. Pending/rebuffer returns zero, never blocks.
@@ -303,13 +317,8 @@ impl Receiver {
             Playout::Pending => return Ok(0),
             Playout::Underrun => {
                 if !self.paused {
-                    self.decoder.reset()?;
-                    self.resampler.reset();
-                    self.drift.reset(self.render_target);
+                    self.reset_playout()?;
                 }
-                self.paused = true;
-                self.fade_in = true;
-                self.concealed = 0;
                 return Ok(0);
             }
             Playout::Frame { len, .. } => {
@@ -343,15 +352,9 @@ impl Receiver {
                 self.concealed += frame as u32;
             }
         }
-        self.paused = false;
         if self.concealed >= 5760 {
             self.jitter.rebuffer();
-            self.decoder.reset()?;
-            self.resampler.reset();
-            self.drift.reset(self.render_target);
-            self.paused = true;
-            self.fade_in = true;
-            self.concealed = 0;
+            self.reset_playout()?;
             return Ok(0);
         }
         if self.jitter_target != self.jitter.target_samples() {
@@ -380,9 +383,17 @@ impl Receiver {
             self.fade_in = false;
         }
         let update = self.drift.update(now / 48, render_fill);
-        let n = self
-            .resampler
-            .process(&self.pcm[..frame * 2], update.ratio, output)?;
+        // Put the one-off shortfall before the first sound. Otherwise a fixed
+        // mixer quantum pads the *end* of that block, breaking continuous PCM.
+        let pad = if self.paused { self.priming_frames } else { 0 };
+        output[..pad * 2].fill(0.0);
+        let n = pad
+            + self.resampler.process(
+                &self.pcm[..frame * 2],
+                update.ratio,
+                &mut output[pad * 2..],
+            )?;
+        self.paused = false;
         match update.correction {
             CoarseCorrection::None => Ok(n),
             CoarseCorrection::DropFrame => {
@@ -414,6 +425,42 @@ mod tests {
     use super::*;
     use crate::crypto::DirectionMaterial;
     use zeroize::Zeroizing;
+
+    #[test]
+    fn first_playout_fills_the_mixer_quantum_without_a_silent_tail() {
+        for profile in [Profile::Ethernet, Profile::Wifi] {
+            let material =
+                || DirectionMaterial::new(Zeroizing::new([42; 32]), Zeroizing::new([12; 4]));
+            let mut sender =
+                Sender::new(profile, Sealer::new(material(), [8; 16], 0).unwrap(), 0).unwrap();
+            let mut receiver =
+                Receiver::new(profile, Opener::new(material(), [8; 16]).unwrap(), 960).unwrap();
+            let frames = usize::from(profile.frame_samples());
+            let mut packet = [0; 1200];
+            let pcm: Vec<_> = (0..frames)
+                .flat_map(|i| [(i as f32 * 0.1).sin() * 0.2; 2])
+                .collect();
+            let mut output = vec![0.0; receiver.output_capacity_samples()];
+            let mut played = 0;
+            for block in 0..12 {
+                let now = block * frames as u64;
+                let len = sender.encode(now / 48, &pcm, &mut packet).unwrap();
+                receiver.receive(now, &mut packet[..len], |_| true).unwrap();
+                let n = receiver.playout(now, 960.0, &mut output).unwrap();
+                if n != 0 {
+                    assert_eq!(n, frames, "{profile:?}, frame {played}");
+                    if played == 0 {
+                        assert!(
+                            output[n * 2 - 10..n * 2].iter().any(|s| s.abs() > 0.01),
+                            "tail gap"
+                        );
+                    }
+                    played += 1;
+                }
+            }
+            assert!(played >= 2);
+        }
+    }
 
     #[test]
     fn continuous_source_grid_recovers_after_concealment_limit_and_burst_loss() {
@@ -580,6 +627,9 @@ mod tests {
             receiver.receive(now, &mut packet[..n], |_| true).unwrap();
             let n = receiver.playout(now, 960.0, &mut output).unwrap();
             if n != 0 {
+                if audible == 0 {
+                    assert_eq!(n, 960, "restarting the converter must not leave a gap");
+                }
                 assert!(output[..n * 2].iter().all(|sample| sample.is_finite()));
                 audible += usize::from(output[..n * 2].iter().any(|sample| sample.abs() > 0.01));
             }

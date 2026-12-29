@@ -582,16 +582,16 @@ impl Drop for LocalPreparation {
 }
 
 fn prepare_copy(
-    chunks: Vec<Vec<u8>>,
+    mut chunks: Vec<Vec<u8>>,
     expected_hash: Option<Vec<u8>>,
     markers: Vec<cb::Marker>,
     kind: cb::ContentKind,
 ) -> Result<PreparedCopy, cb::ClipboardError> {
-    let size = chunks.iter().map(Vec::len).sum();
-    let mut payload = Vec::with_capacity(size);
-    for chunk in chunks {
-        payload.extend_from_slice(&chunk);
-    }
+    let payload = if chunks.len() == 1 {
+        chunks.pop().unwrap()
+    } else {
+        chunks.concat()
+    };
     let sha256: [u8; 32] = cb::sha256(&payload).try_into().expect("SHA-256 length");
     if expected_hash.is_some_and(|expected| expected.as_slice() != sha256) {
         return Err(cb::ClipboardError::HashMismatch);
@@ -618,7 +618,7 @@ fn retain_content(content: cb::ClipboardContent) -> (Option<SharedText>, Arc<Vec
     }
 }
 
-type AssembledCopy = Result<Option<LocalAssembly>, cb::ClipboardError>;
+type AssembledCopy = Result<Option<(LocalAssembly, Vec<u8>)>, cb::ClipboardError>;
 
 impl Clipboard {
     /// Without an approved adapter, keep local copy processing but open no sockets.
@@ -972,7 +972,7 @@ impl Clipboard {
     ///
     /// Nothing is decided — and nothing is offered — until the last chunk arrived with a
     /// matching hash and valid UTF-8.
-    pub async fn on_agent_frame(&mut self, message: &ipc::ClipboardChanged) -> Vec<Out> {
+    pub async fn on_agent_frame(&mut self, message: ipc::ClipboardChanged) -> Vec<Out> {
         let fresh = self
             .local
             .as_ref()
@@ -996,8 +996,8 @@ impl Clipboard {
             }
             return out;
         }
-        let assembly = match self.take_chunk(message) {
-            Ok(Some(assembly)) => assembly,
+        let (assembly, expected_hash) = match self.take_chunk(message) {
+            Ok(Some(copy)) => copy,
             Ok(None) => return out,
             Err(error) => {
                 tracing::warn!(?error, "clipboard chunks from the agent refused");
@@ -1007,7 +1007,6 @@ impl Clipboard {
             }
         };
         let generation = self.local_generation;
-        let expected_hash = message.sha256.clone();
         let gate = Arc::clone(&self.local_preparation.gate);
         let events = self.runtime.events.clone();
         self.local_preparation.kind = Some(assembly.kind);
@@ -1061,9 +1060,9 @@ impl Clipboard {
 
     /// Assembles one chunk.
     ///
-    /// `Ok(None)` means more chunks are expected; `Ok(Some(..))` is the last one, with the
-    /// payload and the markers the platform reported for the whole copy.
-    fn take_chunk(&mut self, message: &ipc::ClipboardChanged) -> AssembledCopy {
+    /// The last chunk returns the assembly and its expected hash. Move the IPC buffers
+    /// into the worker queue; only the worker joins and hashes a multi-chunk copy.
+    fn take_chunk(&mut self, message: ipc::ClipboardChanged) -> AssembledCopy {
         let kind = if message.mime.is_empty() {
             cb::ContentKind::Text
         } else {
@@ -1100,7 +1099,7 @@ impl Clipboard {
                 kind,
                 mime: message.mime.clone(),
                 markers: message.markers.clone(),
-                chunks: Vec::new(),
+                chunks: Vec::with_capacity(count as usize),
                 received: 0,
             });
         }
@@ -1123,7 +1122,7 @@ impl Clipboard {
             return Err(cb::ClipboardError::Invalid);
         }
         assembly.received += message.data.len() as u64;
-        assembly.chunks.push(message.data.clone());
+        assembly.chunks.push(message.data);
         assembly.next += 1;
         if assembly.next < count {
             return Ok(None);
@@ -1132,7 +1131,7 @@ impl Clipboard {
         if assembly.received != assembly.size {
             return Err(cb::ClipboardError::Invalid);
         }
-        Ok(Some(assembly))
+        Ok(Some((assembly, message.sha256)))
     }
 
     #[cfg(test)]
@@ -5296,7 +5295,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let out = endpoint.on_agent_frame(&changed).await;
+            let out = endpoint.on_agent_frame(changed.clone()).await;
             assert!(out.iter().any(|event| matches!(event, Out::CarryCleared)));
             assert!(!out.iter().any(|event| matches!(
                 event,
@@ -5315,7 +5314,7 @@ mod tests {
                     } else {
                         Vec::new()
                     };
-                    let out = endpoint.on_agent_frame(&changed).await;
+                    let out = endpoint.on_agent_frame(changed.clone()).await;
                     assert!(!out.iter().any(|out| matches!(out, Out::Carried { .. })));
                 }
                 let event = tokio::time::timeout(
@@ -5491,12 +5490,10 @@ mod tests {
             sha256: cb::sha256(b"new copy"),
             ..Default::default()
         };
-        let out = tokio::time::timeout(
-            Duration::from_millis(100),
-            endpoint.on_agent_frame(&changed),
-        )
-        .await
-        .expect("session handler must not await preparation");
+        let out =
+            tokio::time::timeout(Duration::from_millis(100), endpoint.on_agent_frame(changed))
+                .await
+                .expect("session handler must not await preparation");
         assert!(out.iter().any(|out| matches!(out, Out::CarryCleared)));
         assert!(endpoint.carried.is_none());
         assert!(received.try_recv().is_err());
@@ -5535,7 +5532,7 @@ mod tests {
             .unwrap();
         let bytes = b"local sample";
         endpoint
-            .on_agent_frame(&ipc::ClipboardChanged {
+            .on_agent_frame(ipc::ClipboardChanged {
                 origin_version: 1,
                 chunk_count: 1,
                 size_bytes: bytes.len() as u64,
@@ -7181,7 +7178,7 @@ mod tests {
                 mime: kind.mime().to_owned(),
                 ..Default::default()
             };
-            assert_eq!(endpoint.take_chunk(&message).is_ok(), allowed);
+            assert_eq!(endpoint.take_chunk(message).is_ok(), allowed);
             endpoint.local = None;
         }
         for mismatch in 0..4 {
@@ -7192,7 +7189,7 @@ mod tests {
                 mime: cb::IMAGE_MIME.to_owned(),
                 ..Default::default()
             };
-            assert!(endpoint.take_chunk(&message).unwrap().is_none());
+            assert!(endpoint.take_chunk(message.clone()).unwrap().is_none());
             message.chunk_index = 1;
             message.data = b"\x89PNG\r\n\x1a\n".to_vec();
             message.sha256 = cb::sha256(&message.data);
@@ -7203,7 +7200,7 @@ mod tests {
                 _ => message.markers = vec!["kde_secret".to_owned()],
             }
             assert!(matches!(
-                endpoint.take_chunk(&message),
+                endpoint.take_chunk(message),
                 Err(cb::ClipboardError::Invalid)
             ));
         }
@@ -7229,7 +7226,7 @@ mod tests {
                 markers: vec![marker.to_owned()],
                 ..Default::default()
             };
-            endpoint.on_agent_frame(&secret).await;
+            endpoint.on_agent_frame(secret).await;
             assert!(endpoint
                 .on_local_prepared(generation, prepared)
                 .await

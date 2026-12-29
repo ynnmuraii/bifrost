@@ -604,8 +604,7 @@ pub struct NetworkConfig {
     /// «backoff 0.5..5 s».
     #[serde(default = "default_backoff")]
     pub reconnect_backoff_ms: [u64; 2],
-    /// Members allowed in the workspace: `1..4` (`N_max = 4`); 3 is supported
-    /// and tested.
+    /// Members including this computer: `1..=4` (`N_max = 4`); 3 is supported and tested.
     #[serde(default = "default_max_members")]
     pub max_members: u8,
     /// Required to bind an unspecified address (`0.0.0.0` / `::`).

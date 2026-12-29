@@ -535,6 +535,74 @@ fn is_peer_down(peer: NodeId) -> impl Fn(&LinkEvent) -> bool {
     move |event: &LinkEvent| matches!(event, LinkEvent::Down { peer: event_peer, .. } if *event_peer == peer)
 }
 
+/// Only the hub trusts all dialers. A successful pinned handshake with the
+/// next identity must not add another neighbor after the local slot is counted.
+async fn check_membership_limit(limit: u8) {
+    let root = temp_root("member-limit");
+    let hub = Arc::new(identity_at(&root, "hub"));
+    let addr = free_address().await;
+    let hub_id = hub.node_id();
+    let mut trusted = Vec::new();
+    let mut remotes = Vec::new();
+    for &name in ["b", "c", "d", "e"].iter().take(usize::from(limit)) {
+        let identity = Arc::new(identity_at(&root, name));
+        let address = free_address().await;
+        trusted.push((identity.node_id(), address));
+        remotes.push((name, identity, address));
+    }
+    let mut server = spawn_node("hub", hub, addr, &trusted, &[], limit).await;
+    let mut clients = Vec::new();
+    for (index, (name, identity, address)) in remotes.into_iter().enumerate() {
+        let id = identity.node_id();
+        clients.push(spawn_node(name, identity, address, &[(hub_id, addr)], &[addr], 2).await);
+        let decision = wait_for_event(
+            &mut server.events,
+            |event| match event {
+                LinkEvent::Up { peer, .. }
+                | LinkEvent::Down {
+                    peer,
+                    reason: LinkDownReason::MembershipFull,
+                    ..
+                } => *peer == id,
+                _ => false,
+            },
+            FORM_TIMEOUT,
+        )
+        .await;
+        if index + 1 == usize::from(limit) {
+            assert!(matches!(decision, Some(LinkEvent::Down { reason: LinkDownReason::MembershipFull, .. })),
+                "max_members={limit}: the local computer and {index} remote members already fill the workspace");
+            assert!(!server.manager.members().await.contains(&id));
+        } else {
+            assert!(
+                matches!(decision, Some(LinkEvent::Up { .. })),
+                "member must fit"
+            );
+        }
+    }
+    assert_eq!(server.manager.member_count().await, usize::from(limit) - 1);
+    for client in clients {
+        client.kill().await;
+    }
+    server.kill().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_only_workspace_refuses_the_first_remote_identity() {
+    check_membership_limit(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_workspace_includes_the_local_computer() {
+    check_membership_limit(3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fifth_computer_is_refused_after_three_remote_peers_join() {
+    check_membership_limit(4).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_membership_cap_refuses_the_extra_member() {
     let root = temp_root("membership");
@@ -551,14 +619,14 @@ async fn the_membership_cap_refuses_the_extra_member() {
         identity_c.node_id(),
     );
 
-    // A accepts one member only and dials nobody; B and C both dial it, so one is refused.
+    // A has one free place besides itself. B and C dial it concurrently.
     let mut a = spawn_node(
         "a",
         Arc::clone(&identity_a),
         address_a,
         &[(id_b, address_b), (id_c, address_c)],
         &[],
-        1,
+        2,
     )
     .await;
     let mut b = spawn_node(

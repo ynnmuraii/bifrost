@@ -1,8 +1,5 @@
 //! Pure X11 shortcut key naming and physical-edge matching.
 
-/// X11 core modifier bits (lock modifiers are deliberately ignored).
-pub const SHORTCUT_MODIFIERS: u16 = 1 | 4 | 8 | 64;
-
 /// Adds candidate grabs first; a refusal retires only additions, never the live set.
 pub fn replace_grabs<E>(
     current: &[(u8, u16)],

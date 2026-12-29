@@ -1276,6 +1276,112 @@ fn profiles_require_confirmed_writes_and_cancel_pending_work_on_disconnect_or_de
         assert!(!vm.look.reduce_motion);
     }
 }
+/// A confirmed write followed by a refused one is a mixed result: the failure is reported
+/// (never a silent success), the undo notice survives, the window re-reads the document,
+/// and «Отменить применение» reverts exactly the confirmed write.
+#[test]
+fn a_partially_applied_profile_offers_undo_and_the_undo_reverts_the_confirmed_write() {
+    use bifrost_gui::view_model::profiles::Edit;
+    let dir = support::ProfileDir::new();
+    let mut vm = dir.open();
+    let blocked = config::edge::Policy {
+        mode: config::edge::Mode::Blocked,
+        ..Default::default()
+    };
+    let mut docked = linked_doc(8);
+    docked.links[0].policy = Some(blocked.into());
+    vm.apply(event(Msg::TopologyDoc(docked)));
+    let mut owned = status_with("LOCAL");
+    owned.layout_revision = 8;
+    vm.apply(event(Msg::Status(owned)));
+    vm.look.reduce_motion = true;
+    vm.local(&Action::Profile(Edit::Save("Office".into())));
+    // The workspace drifts: the crossing is freed and the pointer is sped up.
+    let mut freed = linked_doc(9);
+    freed.links[0].policy = Some(config::edge::Policy::default().into());
+    vm.apply(event(Msg::TopologyDoc(freed.clone())));
+    let mut tuned = status_with("LOCAL");
+    tuned.layout_revision = 9;
+    tuned.members[1]
+        .pointer_profile
+        .as_mut()
+        .unwrap()
+        .motion_percent = 135;
+    vm.apply(event(Msg::Status(tuned)));
+    vm.look.reduce_motion = false;
+    vm.local(&Action::Profile(Edit::Preview(0)));
+    vm.local(&Action::Profile(Edit::Apply));
+    let (id, Msg::SetEdgeRule(rule)) = vm.take_outgoing().pop().unwrap() else {
+        panic!("the crossing rule is written first")
+    };
+    assert_eq!(rule.link_id, "link-0");
+    assert_eq!(rule.revision, 9);
+    assert_eq!(
+        config::edge::Policy::try_from(rule.policy.as_ref().unwrap()).unwrap(),
+        blocked
+    );
+    vm.apply(answer(
+        id,
+        Msg::OpResult(protocol::ipc::OpResult {
+            ok: true,
+            ..Default::default()
+        }),
+    ));
+    let (id, Msg::GetTopology(_)) = vm.take_outgoing().pop().unwrap() else {
+        panic!("the rule is read back")
+    };
+    let mut confirmed = linked_doc(9);
+    confirmed.links[0].policy = Some(blocked.into());
+    vm.apply(answer(id, Msg::TopologyDoc(confirmed)));
+    let (id, Msg::SetPointer(pointer)) = vm.take_outgoing().pop().unwrap() else {
+        panic!("the pointer profile is written after the rule")
+    };
+    assert_eq!(pointer.profile.unwrap().motion_percent, 100);
+    vm.apply(answer(
+        id,
+        Msg::OpResult(protocol::ipc::OpResult {
+            ok: false,
+            error_code: "UNKNOWN_PEER".into(),
+        }),
+    ));
+    let mixed = vm.outcome.as_ref().expect("a mixed result is reported");
+    assert!(!mixed.is_success());
+    assert!(!vm.profiles.busy());
+    assert!(vm.profiles.can_undo(), "a confirmed write leaves an undo");
+    let refresh = vm.take_outgoing();
+    assert!(
+        matches!(
+            &refresh[..],
+            [(_, Msg::GetTopology(_)), (_, Msg::GetStatus(_))]
+        ),
+        "the window re-reads the document and the status, got {refresh:?}"
+    );
+    // The undo reverts the confirmed rule and sends nothing for the refused pointer.
+    vm.local(&Action::Profile(Edit::Undo));
+    vm.local(&Action::Profile(Edit::Apply));
+    let (id, Msg::SetEdgeRule(rule)) = vm.take_outgoing().pop().unwrap() else {
+        panic!("the undo reverts the confirmed rule")
+    };
+    assert_eq!(
+        config::edge::Policy::try_from(rule.policy.as_ref().unwrap()).unwrap(),
+        config::edge::Policy::default(),
+        "the undo restores the policy that was live before the profile"
+    );
+    vm.apply(answer(
+        id,
+        Msg::OpResult(protocol::ipc::OpResult {
+            ok: true,
+            ..Default::default()
+        }),
+    ));
+    let (id, Msg::GetTopology(_)) = vm.take_outgoing().pop().unwrap() else {
+        panic!("the undone rule is read back")
+    };
+    vm.apply(answer(id, Msg::TopologyDoc(freed)));
+    assert!(vm.outcome.as_ref().unwrap().is_success());
+    assert!(!vm.profiles.can_undo(), "an undo is not itself undone");
+    assert!(vm.take_outgoing().is_empty());
+}
 
 #[test]
 fn marks_require_current_receipts_and_an_older_core_never_gets_a_new_command() {

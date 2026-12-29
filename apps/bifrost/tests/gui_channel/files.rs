@@ -233,6 +233,39 @@ fn files_never_overwrite_an_existing_destination() {
 }
 
 #[test]
+fn files_a_receiver_crash_never_publishes_the_part_or_contaminates_the_next_copy() {
+    let _guard = common::serial();
+    let mut h = Harness::start(false, false);
+    let (mut a, mut b) = windows(&h);
+    let input = h.a.root.join("interrupted.bin");
+    fs::File::create(&input)
+        .unwrap()
+        .set_len(16 * 1024 * 1024)
+        .unwrap();
+    assert!(send(&mut a, &h.b, &input).ok);
+    let offer = wait(&mut b, Phase::Incoming);
+    assert!(decide(&mut b, &offer, Choice::Accept));
+    let report = wait(&mut b, Phase::Receiving);
+    assert!(report.processed < report.size);
+    common::Node::kill_pid(h.b.pid()).expect("only the isolated dry receiver");
+    drop((a, b));
+    h.b.restart_without_input();
+    h.a.restart_without_input();
+    let (mut a, mut b) = windows(&h);
+    let inbox = h.b.root.join("state/received");
+    assert!(!inbox.join("interrupted.bin").exists());
+    let next = h.a.root.join("next.txt");
+    fs::write(&next, b"fresh").unwrap();
+    assert!(send(&mut a, &h.b, &next).ok);
+    let offer = wait(&mut b, Phase::Incoming);
+    assert!(decide(&mut b, &offer, Choice::Accept));
+    wait(&mut b, Phase::Saved);
+    wait(&mut a, Phase::Sent);
+    assert_eq!(fs::read(inbox.join("next.txt")).unwrap(), b"fresh");
+    assert_eq!(fs::read_dir(inbox).unwrap().count(), 1);
+}
+
+#[test]
 fn files_cancelling_in_flight_or_losing_the_parent_removes_unpublished_parts() {
     let _guard = common::serial();
     for fault in 0..5 {
@@ -262,7 +295,13 @@ fn files_cancelling_in_flight_or_losing_the_parent_removes_unpublished_parts() {
         }
         let inbox = h.b.root.join("state/received");
         h.b.wait_for("provisional data removed", DEADLINE, |s| {
-            s.is_idle() && fs::read_dir(&inbox).unwrap().count() == 0
+            s.is_idle()
+                && !h
+                    .b
+                    .root
+                    .join("state/.bifrost-incoming/payload.part")
+                    .exists()
+                && fs::read_dir(&inbox).unwrap().count() == 0
         })
         .unwrap();
         assert!(!inbox.join("large.bin").exists());

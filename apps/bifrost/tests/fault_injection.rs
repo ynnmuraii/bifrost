@@ -706,6 +706,8 @@ fn a_resume_at_either_end_releases_held_input_before_the_next_edge() {
         physical(&h.a, "224 up\n");
         h.a.wait_for("local key-up", wait, |s| s.is_idle()).unwrap();
         cross(&h);
+        // A gap in manual pointer samples must not generate extra key presses.
+        std::fs::remove_file(h.a.dry_control_dir().join("held-pointer.txt")).unwrap();
         h.a.trigger_dry_click();
         h.b.wait_for("new click after resume", wait, |_| {
             h.b.dry_injected_buttons().len() >= (round + 1) * 2

@@ -117,15 +117,6 @@ impl LeaveReason {
             LeaveReason::OwnershipLost => 9,
         }
     }
-
-    /// Whether this reason is a *local* intent (edge, hotkey, emergency) as opposed
-    /// to a failure or an ownership event.
-    pub const fn is_local_intent(self) -> bool {
-        matches!(
-            self,
-            LeaveReason::ReturnEdge | LeaveReason::Hotkey | LeaveReason::Emergency
-        )
-    }
 }
 
 /// `ClaimReason` (`docs/protocol.proto`).
@@ -203,13 +194,7 @@ impl Capabilities {
     pub const fn receiver_ready(self) -> bool {
         self.inject && self.absolute_pointer
     }
-
-    /// Whether this node can act as a source while an emergency hotkey is required.
-    pub const fn source_ready(self) -> bool {
-        self.capture && self.emergency_hotkey
-    }
 }
-
 /// A network message of the input/control link, restricted to the focus/lease layer.
 ///
 /// Lease messages carry the envelope's `lease_id` (`Envelope.lease_id`, «exactly 16 on

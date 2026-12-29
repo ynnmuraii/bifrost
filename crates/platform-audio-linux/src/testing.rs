@@ -76,9 +76,6 @@ impl OwnedNullSink {
                 .map_err(|_| BackendError::InvalidArgument)?,
         )
     }
-    pub fn module_id(&self) -> Option<u32> {
-        self.module
-    }
     pub fn unload(&mut self) -> Result<(), BackendError> {
         let Some(module) = self.module else {
             return Ok(());

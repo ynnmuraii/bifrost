@@ -8,6 +8,10 @@ Each release is described in English and Russian. / Каждый выпуск о
 
 - The window and tray distinguish controlling a remote computer from receiving input. Pick any available computer in the tray, return here, or turn off clipboard sharing. Connection quality is shown alongside the measured delay.
 - The map fills the workspace. Select a display or bridge to adjust its properties, and open **Add computer** when you need pairing. The window now fits 760 × 520 logical pixels.
+- If the service fails to reconnect within 30 seconds after an update, the window stays open. Starting the service later no longer closes the window or interrupts a new update check.
+- Settings keep the update controls above release notes. Clicking a disabled control no longer dismisses the dialog.
+- Turning off system audio no longer reports a revoked permission when the other computer stops sharing. Switching roles no longer applies permissions from a different audio group to the previous session.
+- Playback starts and resumes without a short gap at the end of the first audio frame.
 - Double-click this computer’s name to rename it without restarting. Compatible peers update their maps and can tell you where clipboard sharing is off.
 - Align a pair of connected displays and try the crossing for a minute. Only a round trip through the selected edge and explicit confirmation save the change.
 - Matching edge marks appear on supported screens during setup. **Find cursor** highlights the active pointer on Windows and X11 without moving it or taking focus. Use the tray or assign a shortcut in **Keys**.
@@ -25,13 +29,17 @@ Each release is described in English and Russian. / Каждый выпуск о
 - First launch guides you through discovery, code comparison, placement and a real round trip. You can skip the guide or repeat a crossing check from the map.
 - Navigate bridges and display properties by keyboard, preview placement before saving and adjust edge marks with a screen reader.
 - Copying a history item now reports success only after the system clipboard accepts the text. An unavailable or busy clipboard no longer produces a false confirmation.
+- Bifrost checks password-manager markers before requesting text. Unreadable markers block the copy. Selecting text on Wayland no longer leaves old format lists in memory.
+- On X11, copying a reply immediately after receiving text no longer sends the reply twice or displaces the next copy. Two applications can paste the same large item at once. Incomplete transfers and items with unreadable password-manager hints are refused.
 - Pause clipboard sharing from the window or tray. Use local history during the pause and resume without changing saved permissions.
 - Search the full text or computer name in clipboard history with Ctrl+F. Pick a match with the arrows and copy it with Enter. Transfer failures now give a next step rather than raw service messages.
 - Open Quick clipboard from the tray or a shortcut without opening the main window. On Windows and X11 it opens near the pointer. Wayland chooses the position.
 - Opt in under Keys to take control with the keyboard, mouse or touchpad on a connected Windows or X11 computer. Switching stays manual by default.
 - Keep independent keyboard layouts, show RU or EN when they differ, or try to match the language on both computers. Matching Caps Lock and Num Lock is a separate X11 option. Keys no longer sends you to a settings file.
 - Send a file to a trusted computer after both sides enable Files. Review the recipient, accept or decline, track progress and cancel. Windows and X11 also accept drops onto the map. Received files never overwrite an existing file.
+- If the receiver crashes, incomplete transfers no longer take up space in the received folder. The next accepted transfer clears the temporary copy.
 - Pick one copied file from the clipboard and copy the saved file into a folder on Windows, X11 or Wayland with data control. File lists stay out of shared text and history.
+- Diagnostics distinguish unreadable settings or tray state from disabled sharing or a missing icon. A TCP port conflict no longer skips the UDP discovery check.
 - On Windows and X11, drag a received file into a folder with a new gesture after saving. Bifrost never switches computers during a drag.
 - Save named workspace profiles, compare screen layouts and undo changes. Reconnecting familiar displays offers a preview, never an automatic switch or permission change.
 - The map waits for the control computer to be ready before accepting a move, so a first edit during startup no longer gets stranded as an offline change.
@@ -42,11 +50,14 @@ Each release is described in English and Russian. / Каждый выпуск о
 - Reconnecting after a lost input session no longer lets a pointer resting on the edge take control again. Move away from the edge and cross it again.
 - System sleep ends the active input session. Waking up releases held input, checks the displays again and cancels pending pairing, file and link requests. Saved pairings are unchanged.
 - A new two-computer setup now gets its first bridge even when the monitors are detected before control is assigned. Bifrost leaves existing layouts and unsaved edits alone.
+- If a monitor is renumbered, Bifrost no longer overwrites a pending layout edit or saves a correction from an obsolete display report.
 - Reconnecting computers compare the saved layout and its actual author together. A delayed or failed save cannot be advertised as the new layout.
 - Start a workday check in Diagnostics. It counts completed outward crossings while you mark accidental ones and stuck keys. The tray can mark an accidental crossing even when the main window is closed.
 - Network delay now shows submillisecond values. Use frame counts from a camera recording in Diagnostics to estimate the time to the first visible pointer movement separately.
 - Address changes on the selected network adapter no longer depend on LAN discovery. Looking for the adapter and saving its address no longer block input.
 - If the selected network isn’t ready at sign-in, Bifrost waits without switching to another network. The window and tray show when it is waiting, and pairing uses the current address.
+- The workspace limit now includes this computer. The default allows two other computers, not three. For four computers, set `network.max_members = 4` on each. A fifth computer is refused.
+- `pair-prompt` no longer waits for a timeout after the pairing window closes or a dial fails. An unrelated outgoing attempt can still finish.
 - Windows and Linux network notifications prompt an immediate adapter check. If the selected adapter disappears, Bifrost releases its ports and reconnects when it returns. A busy clipboard port no longer prevents input on a selected LAN.
 - Refresh the address list in Settings after changing networks. Bifrost checks the selected adapter again before saving, without freezing the window.
 - This development branch includes the clipboard, input recovery and network fixes documented below. Restart the core, window and tray together when upgrading from a build with the previous Linux socket paths.
@@ -55,6 +66,10 @@ Each release is described in English and Russian. / Каждый выпуск о
 
 - Окно и трей различают управление другим компьютером и приём ввода. В трее можно выбрать любой доступный компьютер, вернуть управление или отключить буфер. Рядом с измеренной задержкой появилась оценка качества связи.
 - Карта занимает рабочую область. Свойства открываются при выборе экрана или моста, сопряжение — через «Добавить компьютер». Минимальный размер окна уменьшен до 760 × 520 логических пикселей.
+- Если после обновления служба не подключилась за 30 секунд, окно остаётся открытым. Поздний запуск службы больше не закрывает его и не прерывает новую проверку обновлений.
+- В настройках кнопки обновления видны над описанием выпуска. Щелчок по недоступной кнопке больше не закрывает окно настроек.
+- При обычном отключении системного звука на другом компьютере больше не появляется сообщение об отзыве доступа. После смены ролей разрешения новой аудиогруппы не приписываются прежнему сеансу.
+- При запуске и возобновлении звука убрана короткая пауза в конце первого аудиокадра.
 - Имя компьютера можно изменить двойным щелчком без перезапуска. У совместимых соседей обновится карта. В разделе буфера видно, где ещё нужно включить обмен.
 - Настройте переход между двумя экранами и попробуйте его в течение минуты. Для сохранения пройдите через выбранный край туда и обратно и подтвердите результат.
 - Во время настройки на совместимых экранах появляются метки. «Найти курсор» подсвечивает активный указатель в Windows и X11 без перемещения и смены фокуса. Используйте трей или назначьте сочетание в «Клавишах».
@@ -72,13 +87,17 @@ Each release is described in English and Russian. / Каждый выпуск о
 - При первом запуске Bifrost помогает найти второй компьютер, сверить код, расположить экраны и проверить переход туда и обратно. Настройку можно пропустить, а проверку повторить с карты.
 - Клавиатурой можно выбирать мосты и свойства экранов. Расположение видно до сохранения, а метки перехода можно двигать через экранный диктор.
 - Копирование из истории подтверждается только после записи текста в системный буфер. Если буфер занят или недоступен, ложного успеха больше нет.
+- Bifrost проверяет метку менеджера паролей до чтения текста. Если метку не удалось прочитать, копия не передаётся. На Wayland выделение текста больше не оставляет в памяти списки старых форматов.
+- В X11 ответ, скопированный сразу после получения текста, больше не отправляется дважды и не вытесняет следующую копию. Два приложения могут одновременно вставить один большой объект. Неполные данные и содержимое с нечитаемой меткой менеджера паролей не передаются.
 - Передачу через буфер можно приостановить из окна или трея. Местная история доступна и во время паузы, сохранённые разрешения не меняются.
 - В истории буфера Ctrl+F ищет по всему тексту и имени компьютера. Стрелки выбирают запись, Enter копирует. При сбое передачи окно подсказывает, что делать.
 - «Быстрый буфер» открывает историю из трея или сочетанием клавиш без главного окна. В Windows и X11 панель появляется у указателя, в Wayland позицию выбирает система.
 - В Windows и X11 можно передавать управление компьютеру, за клавиатурой, мышью или тачпадом которого вы работаете. Режим включается отдельно в «Клавишах».
 - В «Клавишах» можно оставить независимые раскладки, показывать различия RU/EN или согласовывать язык при переходе. В X11 отдельно включается согласование Caps Lock и Num Lock. Открывать файл настроек не нужно.
 - «Файлы» включаются отдельно на обоих компьютерах. Перед отправкой проверьте получателя, при приёме — имя и размер. Есть прогресс и отмена. В Windows и X11 файл можно перетащить на карту. Существующие файлы не заменяются.
+- После сбоя приёмника незаконченная передача не занимает место в папке полученных файлов. При следующем приёме Bifrost удалит временную копию.
 - Файл можно взять из буфера и после приёма вставить в папку в Windows, X11 и Wayland с data control. Список файлов не попадает в обмен текстом и историю.
+- Диагностика отличает недоступные настройки и состояние трея от выключенного обмена и отсутствующего значка. При совпадении портов TCP проверка обнаружения по UDP всё равно выполняется.
 - В Windows и X11 принятый файл можно перетащить в папку за его имя. Для этого нужен новый жест, без перехода с зажатой кнопкой мыши.
 - В профилях можно сохранять рабочие места, сравнивать схемы экранов и отменять применение. При подключении знакомых экранов Bifrost предлагает просмотр, не переключая управление и не меняя разрешения.
 - При запуске карта ждёт, пока станет известно, какой компьютер принимает изменения. Первая перестановка экранов больше не попадает из-за этого в очередь несохранённых правок.
@@ -89,11 +108,14 @@ Each release is described in English and Russian. / Каждый выпуск о
 - После обрыва связи указатель у края экрана больше не передаёт управление сам при восстановлении сети. Для нового перехода отведите его от края и верните обратно.
 - При выходе из сна Bifrost завершает старый сеанс ввода, отпускает нажатые им клавиши и кнопки, заново проверяет экраны и отменяет запросы на сопряжение, файлы и ссылки. Сохранённые пары остаются.
 - У новой пары теперь появляется первый мост и в том случае, если экраны определились раньше, чем стало известно, кто управляет. Сохранённая схема и отложенные правки не заменяются.
+- При смене номера монитора Bifrost больше не заменяет отложенную правку схемы и не сохраняет исправление по устаревшему списку экранов.
 - При восстановлении связи компьютеры сравнивают номер сохранённой схемы вместе с её автором. Незавершённое или неудачное сохранение не объявляется новой схемой.
 - В «Диагностике» можно начать отсчёт за рабочий день. Bifrost считает переходы через край, а вы отмечаете случайные переходы и залипания клавиш. Случайный переход можно отметить и из трея.
 - Задержка сети точнее отображается при значениях меньше миллисекунды. Время до первого видимого движения указателя можно отдельно оценить в «Диагностике» по числу кадров видеозаписи.
 - Bifrost подхватывает новый адрес выбранного адаптера, даже если поиск компьютеров выключен. Проверка адаптеров и сохранение адреса больше не задерживают ввод.
 - Если сеть при входе в систему ещё недоступна, Bifrost дожидается выбранного адаптера. Окно и трей показывают ожидание, а при сопряжении виден действующий адрес.
+- В лимит участников теперь входит и этот компьютер. По умолчанию можно подключить ещё два, а не три. Для четырёх компьютеров задайте `network.max_members = 4` на каждом. Подключение пятого отклоняется.
+- `pair-prompt` не ждёт тайм-аута после закрытия окна сопряжения или ошибки подключения. Независимая исходящая попытка может завершиться.
 - При уведомлении от Windows или Linux Bifrost сразу перепроверяет сеть. При потере выбранного адаптера программа освобождает порты и подключается после его возврата. Занятый порт буфера больше не мешает управлению по выбранной сети.
 - После смены сети список адресов можно обновить в настройках. Перед сохранением Bifrost перепроверит выбранный адаптер, не блокируя окно.
 - В ветку разработки вошли описанные ниже исправления буфера, возврата ввода и подключения к сети. При обновлении со сборки с прежними путями сокетов Linux перезапустите службу, окно и трей вместе.

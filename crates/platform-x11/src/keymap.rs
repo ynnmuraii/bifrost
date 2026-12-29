@@ -26,7 +26,7 @@
 //!   back/forward — as some "1..5" tables do — would collide with vertical
 //!   scrolling, so [`mouse_button_to_x11_button`] uses 1/2/3/8/9.
 
-use input_model::{evdev_to_hid_usage, hid_key_to_evdev, HidKey, KeyState, MouseButton};
+use input_model::{evdev_to_hid_usage, hid_key_to_evdev, HidKey, MouseButton};
 
 /// Offset between a Linux evdev code and the X11 keycode of the current XKB
 /// keymap under the standard `evdev` rules.
@@ -56,18 +56,6 @@ pub const X11_BUTTON_FORWARD: u8 = 9;
 
 /// HID keyboard-page usage of `F12`.
 pub const HID_USAGE_F12: u16 = 0x45;
-/// HID keyboard-page usage of left Ctrl.
-pub const HID_USAGE_LEFT_CTRL: u16 = 0xE0;
-/// HID keyboard-page usage of left Shift.
-pub const HID_USAGE_LEFT_SHIFT: u16 = 0xE1;
-/// HID keyboard-page usage of left Alt.
-pub const HID_USAGE_LEFT_ALT: u16 = 0xE2;
-/// HID keyboard-page usage of right Ctrl.
-pub const HID_USAGE_RIGHT_CTRL: u16 = 0xE4;
-/// HID keyboard-page usage of right Shift.
-pub const HID_USAGE_RIGHT_SHIFT: u16 = 0xE5;
-/// HID keyboard-page usage of right Alt (AltGr).
-pub const HID_USAGE_RIGHT_ALT: u16 = 0xE6;
 
 /// X11 keycode of `F12` (evdev `KEY_F12` = 88, + 8).
 ///
@@ -77,28 +65,8 @@ pub const HID_USAGE_RIGHT_ALT: u16 = 0xE6;
 /// must check manually that it does not switch virtual terminals.
 pub const EMERGENCY_F12_X11_KEYCODE: u8 = keycode_for_hid_usage(HID_USAGE_F12);
 
-/// X11 keycode of left Ctrl (evdev `KEY_LEFTCTRL` = 29, + 8).
-pub const LEFT_CTRL_X11_KEYCODE: u8 = keycode_for_hid_usage(HID_USAGE_LEFT_CTRL);
-/// X11 keycode of left Shift (evdev `KEY_LEFTSHIFT` = 42, + 8).
-pub const LEFT_SHIFT_X11_KEYCODE: u8 = keycode_for_hid_usage(HID_USAGE_LEFT_SHIFT);
-/// X11 keycode of left Alt (evdev `KEY_LEFTALT` = 56, + 8).
-pub const LEFT_ALT_X11_KEYCODE: u8 = keycode_for_hid_usage(HID_USAGE_LEFT_ALT);
-/// X11 keycode of right Ctrl (evdev `KEY_RIGHTCTRL` = 97, + 8).
-pub const RIGHT_CTRL_X11_KEYCODE: u8 = keycode_for_hid_usage(HID_USAGE_RIGHT_CTRL);
-/// X11 keycode of right Shift (evdev `KEY_RIGHTSHIFT` = 54, + 8).
-pub const RIGHT_SHIFT_X11_KEYCODE: u8 = keycode_for_hid_usage(HID_USAGE_RIGHT_SHIFT);
-/// X11 keycode of right Alt / AltGr (evdev `KEY_RIGHTALT` = 100, + 8).
-pub const RIGHT_ALT_X11_KEYCODE: u8 = keycode_for_hid_usage(HID_USAGE_RIGHT_ALT);
-
-/// Keycodes that mean "Ctrl" on the current XKB keymap.
-pub const CTRL_KEYCODES: [u8; 2] = [LEFT_CTRL_X11_KEYCODE, RIGHT_CTRL_X11_KEYCODE];
-/// Keycodes that mean "Alt" on the current XKB keymap.
-pub const ALT_KEYCODES: [u8; 2] = [LEFT_ALT_X11_KEYCODE, RIGHT_ALT_X11_KEYCODE];
-/// Keycodes that mean "Shift" on the current XKB keymap.
-pub const SHIFT_KEYCODES: [u8; 2] = [LEFT_SHIFT_X11_KEYCODE, RIGHT_SHIFT_X11_KEYCODE];
-
 /// Compile-time helper: HID keyboard usage -> X11 keycode, panicking on a usage
-/// the shared `input-model` table does not map. Only used for the constants above,
+/// the shared `input-model` table does not map. Only used for the emergency key,
 /// where a failure is a programming error and must break the build.
 const fn keycode_for_hid_usage(usage: u16) -> u8 {
     match hid_key_to_evdev(HidKey::keyboard(usage)) {
@@ -189,71 +157,5 @@ pub const fn wheel_from_x11_button(button: u8) -> Option<(i32, i32)> {
         X11_BUTTON_WHEEL_LEFT => Some((-WHEEL_UNITS_PER_NOTCH, 0)),
         X11_BUTTON_WHEEL_RIGHT => Some((WHEEL_UNITS_PER_NOTCH, 0)),
         _ => None,
-    }
-}
-
-/// `true` if `keycode` is Ctrl (left or right).
-pub const fn is_ctrl_keycode(keycode: u8) -> bool {
-    keycode == LEFT_CTRL_X11_KEYCODE || keycode == RIGHT_CTRL_X11_KEYCODE
-}
-
-/// `true` if `keycode` is Alt (left or right; AltGr counts, as XKB puts
-/// `Alt_R`/`ISO_Level3_Shift` on the right Alt keycode).
-pub const fn is_alt_keycode(keycode: u8) -> bool {
-    keycode == LEFT_ALT_X11_KEYCODE || keycode == RIGHT_ALT_X11_KEYCODE
-}
-
-/// `true` if `keycode` is Shift (left or right).
-pub const fn is_shift_keycode(keycode: u8) -> bool {
-    keycode == LEFT_SHIFT_X11_KEYCODE || keycode == RIGHT_SHIFT_X11_KEYCODE
-}
-
-/// The modifier state tracked from raw key events, used for the emergency chord.
-///
-/// This is deliberately only about the three modifiers of `Ctrl+Alt+Shift`: the
-/// full adapter keeps a real XKB state mask, capture only needs to know whether it
-/// can abort. A modifier goes up as soon as *one* of its keycodes is released —
-/// holding both Ctrls and releasing one therefore clears `ctrl`, which is the safe
-/// direction for an emergency abort.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ModifierState {
-    /// Ctrl is held (either side).
-    pub ctrl: bool,
-    /// Alt/AltGr is held (either side).
-    pub alt: bool,
-    /// Shift is held (either side).
-    pub shift: bool,
-}
-
-impl ModifierState {
-    /// A state with no modifier held.
-    pub const fn new() -> Self {
-        Self {
-            ctrl: false,
-            alt: false,
-            shift: false,
-        }
-    }
-
-    /// Folds one key edge into the tracked state. Non-modifier keycodes are ignored.
-    pub fn observe(&mut self, keycode: u8, state: KeyState) {
-        let down = state.is_down();
-        if is_ctrl_keycode(keycode) {
-            self.ctrl = down;
-        } else if is_alt_keycode(keycode) {
-            self.alt = down;
-        } else if is_shift_keycode(keycode) {
-            self.shift = down;
-        }
-    }
-
-    /// `true` when all three modifiers of the emergency chord are held.
-    pub const fn emergency_chord(&self) -> bool {
-        self.ctrl && self.alt && self.shift
-    }
-
-    /// `true` when no tracked modifier is held.
-    pub const fn is_clear(&self) -> bool {
-        !self.ctrl && !self.alt && !self.shift
     }
 }

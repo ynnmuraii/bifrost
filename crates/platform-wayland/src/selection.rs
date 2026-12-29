@@ -102,31 +102,22 @@ pub fn offers_kde_hint(mimes: &[String]) -> bool {
         .any(|mime| mime.eq_ignore_ascii_case(KDE_PASSWORD_HINT))
 }
 
-/// Classifies the KDE hint's *value*, as read from the selection.
-///
-/// Pure: the adapter reads the value, this decides. The rule is the one
-/// `platform_x11::clipboard::kde_hint_is_secret` applies to the same hint over X11, so a copy
-/// is classified the same way whichever Linux backend this node runs.
-pub fn kde_hint_is_secret(value: &[u8]) -> bool {
-    std::str::from_utf8(value)
-        .map(|text| text.trim_matches('\0').eq_ignore_ascii_case(KDE_SECRET))
-        .unwrap_or(false)
-}
-
-/// The secret marker a KDE hint yields.
-///
-/// `value` is `None` when the hint was offered but its value could not be read (the source
-/// never answered the transfer). That case is still marked: an unreadable hint is the one
-/// place where precision and safety disagree, and a password leaving the machine is the worse
-/// outcome (`ADR-008`: «Контент, помеченный менеджером паролей, по умолчанию не передаётся»).
+/// Only an absent hint or an explicit, readable non-secret hint permits a payload.
+/// Treat a broken pipe, a truncated hint and embedded control characters alike on
+/// the portal and data-control routes. A terminating NUL is conventional.
 pub fn kde_hint_marker(offered: bool, value: Option<&[u8]>) -> Option<Marker> {
     if !offered {
         return None;
     }
-    match value {
-        Some(bytes) => kde_hint_is_secret(bytes).then_some(Marker::KdeSecret),
-        None => Some(Marker::KdeSecret),
-    }
+    let hint = value
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .map(|text| text.trim_end_matches('\0').trim());
+    hint.is_none_or(|text| {
+        text.is_empty()
+            || text.chars().any(char::is_control)
+            || text.eq_ignore_ascii_case(KDE_SECRET)
+    })
+    .then_some(Marker::KdeSecret)
 }
 
 /// Why a **text-only** clipboard route refused a payload.
@@ -276,14 +267,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_offered_hint_refuses_a_copy_on_both_wayland_routes() {
+        for hint in [
+            b"".as_slice(),
+            b"\xff",
+            b"\0",
+            b"secret\0other",
+            b" secret ",
+        ] {
+            assert_eq!(kde_hint_marker(true, Some(hint)), Some(Marker::KdeSecret));
+        }
+        assert_eq!(kde_hint_marker(true, Some(b"normal\0")), None);
+        assert_eq!(kde_hint_marker(false, None), None);
+    }
+
+    #[test]
     fn the_kde_hint_is_offered_and_classified_the_same_everywhere() {
         assert!(!offers_kde_hint(&mimes(&[TEXT_MIME])));
         assert!(offers_kde_hint(&mimes(&[TEXT_MIME, KDE_PASSWORD_HINT])));
         assert!(offers_kde_hint(&mimes(&["X-KDE-PASSWORDMANAGERHINT"])));
-        assert!(kde_hint_is_secret(b"secret"));
-        assert!(kde_hint_is_secret(b"SECRET\0"));
-        assert!(!kde_hint_is_secret(b"notsecret"));
-        assert!(!kde_hint_is_secret(&[0xff]));
+        assert_eq!(
+            kde_hint_marker(true, Some(b"SECRET\0")),
+            Some(Marker::KdeSecret)
+        );
+        assert_eq!(kde_hint_marker(true, Some(b"notsecret")), None);
         // An unreadable hint is still a secret: precision and safety disagree here, and the
         // password leaving the machine is the worse outcome.
         assert_eq!(kde_hint_marker(true, None), Some(Marker::KdeSecret));

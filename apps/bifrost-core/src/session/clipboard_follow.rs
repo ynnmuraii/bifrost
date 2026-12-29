@@ -1070,7 +1070,7 @@ mod tests {
             .await;
         let bytes = b"synthetic test item";
         endpoint
-            .on_agent_frame(&protocol::ipc::ClipboardChanged {
+            .on_agent_frame(protocol::ipc::ClipboardChanged {
                 origin_version: 1,
                 chunk_count: 1,
                 size_bytes: bytes.len() as u64,

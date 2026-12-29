@@ -80,6 +80,7 @@ fn listener_fixture_at(phase: fsm::Phase) -> (OwnedRoot, Coordinator, Actor, Nod
             rekey_support: false,
             artwork_support: false,
             artwork_rejected: 0,
+            user_stop: None,
             focus_sent_revision: 0,
             focus_request_at: None,
             focus_reply_at: None,
@@ -189,6 +190,203 @@ fn listener_fixture_at(phase: fsm::Phase) -> (OwnedRoot, Coordinator, Actor, Nod
     });
     actor.effects.clear();
     (root, coordinator, actor, peer, parent)
+}
+
+#[tokio::test]
+async fn mid_turn_off_fences_media_before_publishing_its_withdrawal() {
+    let (_root, coordinator, mut actor, peer, _) = listener_fixture();
+    let session = actor.records[&peer].view.session;
+    let mut stored = config::Config {
+        audio: actor.config.clone(),
+        ..Default::default()
+    };
+    stored.network.listen_address = "127.0.0.1".into();
+    stored.save(actor.paths.config_file()).unwrap();
+    let (handle, mut stops, _shutdown, _native) = AudioHandle::controlled_stop(1);
+    actor.worker.as_mut().unwrap().handle = handle;
+    let available = |cap: worker::Capability| worker::CapabilityAvailability {
+        capability: cap as i32,
+        availability: worker::Availability::Available as i32,
+        ..Default::default()
+    };
+    actor.ready = Some(worker::Ready {
+        backend: worker::BackendKind::Dry as i32,
+        probed: true,
+        capabilities: vec![available(worker::Capability::Render)],
+    });
+    let listening = || {
+        coordinator
+            .caps
+            .borrow()
+            .bits
+            .contains(&(net::Capability::AudioListener as i32))
+    };
+    actor.publish_caps();
+    assert!(listening());
+    let (out, _replies) = Replies::channel(1);
+    coordinator
+        .submit(Request {
+            request_id: 1,
+            connection_id: [11; 16],
+            message: gui::gui_frame::Msg::SetSystemAudioSharing(gui::SetSystemAudioSharing {
+                enabled: false,
+                ..Default::default()
+            }),
+            out,
+        })
+        .unwrap();
+    // OFF can be admitted after sync_system_off while the preceding turn awaits I/O.
+    assert!(
+        !actor.system_enabled(),
+        "OFF must fence local media immediately"
+    );
+    actor
+        .ready
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .push(available(worker::Capability::SystemCapture));
+    actor.publish_caps();
+    assert!(listening(), "withdrawal overtook the matching UserStop");
+    assert!(
+        !coordinator
+            .caps
+            .borrow()
+            .bits
+            .contains(&(net::Capability::SystemAudioSource as i32)),
+        "a pending OFF must not publish new media capabilities"
+    );
+    actor.sync_system_off().await.unwrap();
+    assert_eq!(stops.try_recv().unwrap(), session);
+    assert_eq!(
+        actor.records[&peer].view.reason,
+        Some(fsm::Reason::UserStop)
+    );
+    actor.publish_caps();
+    assert!(!listening());
+}
+
+#[tokio::test]
+async fn queued_user_stop_precedes_only_its_matching_media_withdrawal() {
+    for watch_first in [true, false] {
+        let (_root, coordinator, mut actor, peer, parent) = listener_fixture();
+        let view = actor.records[&peer].view;
+        let stop = wire::encode_control(
+            &fsm::Control::Stop {
+                session: view.session,
+                reason: fsm::Reason::UserStop,
+            },
+            model::AudioRole::Source,
+            40002,
+            parent.connection_id,
+        )
+        .unwrap();
+        coordinator.receive(peer, parent.connection_id, stop);
+        coordinator.capabilities_changed(peer, &[net::Capability::AudioControlV1 as i32]);
+        // The watch notification can win select! before the earlier command is read.
+        if watch_first {
+            actor.sync_links();
+        }
+        let command = actor.commands.try_recv().unwrap();
+        actor.on_network(command.parent, command.message.unwrap());
+        let after = actor.records[&peer].view;
+        assert_eq!(after.reason, Some(fsm::Reason::UserStop));
+        assert_eq!(after.phase, fsm::Phase::Stopping);
+        assert_eq!(
+            actor
+                .effects
+                .iter()
+                .filter(|e| matches!(e, fsm::Effect::StopChild { .. }))
+                .count(),
+            1
+        );
+        actor.feed(fsm::Input::ChildStopped(view)).unwrap();
+        assert_eq!(actor.records[&peer].view.phase, fsm::Phase::Stopped);
+    }
+}
+
+#[tokio::test]
+async fn stale_or_late_stop_does_not_turn_real_authority_loss_into_success() {
+    for (wrong_session, late_stop, revoke_control) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (_root, coordinator, mut actor, peer, parent) = listener_fixture();
+        let view = actor.records[&peer].view;
+        let mut session = view.session;
+        if wrong_session {
+            session[0] ^= 1;
+        }
+        let stop = wire::encode_control(
+            &fsm::Control::Stop {
+                session,
+                reason: fsm::Reason::UserStop,
+            },
+            model::AudioRole::Source,
+            40002,
+            parent.connection_id,
+        )
+        .unwrap();
+        let caps = [net::Capability::AudioControlV1 as i32];
+        if late_stop {
+            coordinator.capabilities_changed(peer, &caps);
+        }
+        coordinator.receive(peer, parent.connection_id, stop);
+        if !late_stop {
+            coordinator.capabilities_changed(peer, if revoke_control { &[] } else { &caps });
+        }
+        actor.sync_links();
+        let command = actor.commands.try_recv().unwrap();
+        actor.on_network(command.parent, command.message.unwrap());
+        let after = actor.records[&peer].view;
+        assert_eq!(after.phase, fsm::Phase::Failed);
+        assert_eq!(after.reason, Some(fsm::Reason::Revoked));
+    }
+}
+
+#[tokio::test]
+async fn session_consent_does_not_follow_a_peer_into_a_different_role_group_or_listener() {
+    for (role, group, new_listener) in [
+        (model::AudioRole::Listener, [3; 16], true),
+        (model::AudioRole::Source, [99; 16], false),
+        (model::AudioRole::Source, [3; 16], true),
+    ] {
+        let (_root, _coordinator, mut actor, _peer, parent) = listener_fixture();
+        let remote_sends = |actor: &Actor| {
+            let status = actor.snapshot().expect("valid listener status");
+            status.sessions[0]
+                .consent
+                .as_ref()
+                .unwrap()
+                .remote
+                .as_ref()
+                .unwrap()
+                .allow_system_send
+        };
+        assert!(remote_sends(&actor));
+        let mut hello = actor.model.remote_hello(parent).unwrap();
+        hello.consent_revision += 1;
+        hello.role = role;
+        hello.group = Some(group);
+        if new_listener {
+            hello.listener = if role == model::AudioRole::Listener {
+                parent.peer
+            } else {
+                [99; 32]
+            };
+        }
+        actor
+            .feed(fsm::Input::Receive {
+                parent,
+                message: fsm::Control::Hello(hello),
+            })
+            .unwrap();
+        assert!(
+            !remote_sends(&actor),
+            "new scope still reported permission to send to this listener"
+        );
+    }
 }
 
 async fn install_paused_snapshot(actor: &mut Actor, peer: NodeId, parent: fsm::Parent) {

@@ -102,15 +102,10 @@ try {
     // listener's notification is the other signal, and the read is what matters here.
     let _ = wait_for_change(&listener, before);
     let snapshot = read_clipboard().expect("reading the marked clipboard");
-    assert_eq!(
-        snapshot.markers,
-        vec![Marker::ExcludeFromMonitor],
-        "the marked format must classify as a secret (text {:?})",
-        snapshot.content
-    );
-    println!(
-        "marked: markers {:?} on {:?}",
-        snapshot.markers, snapshot.content
+    assert_eq!(snapshot.markers, vec![Marker::ExcludeFromMonitor]);
+    assert!(
+        snapshot.content.is_none(),
+        "a marked item must remain unread"
     );
 
     // 3. Clean up: leave plain text behind, never the marked item.

@@ -442,12 +442,13 @@ impl Node {
 
     pub fn hold_dry_pointer(&self, x: f64, y: f64) {
         let sample = format!("{x} {y}");
-        std::fs::write(self.dry_control_dir().join("held-pointer.txt"), &sample)
-            .expect("hold the synthetic pointer");
+        let dir = self.dry_control_dir();
+        let pending = dir.join("held-pointer.tmp");
+        std::fs::write(&pending, &sample).expect("stage the synthetic pointer");
+        std::fs::rename(pending, dir.join("held-pointer.txt")).expect("hold the synthetic pointer");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let observed =
-                std::fs::read_to_string(self.dry_control_dir().join("pointer-observed.txt"));
+            let observed = std::fs::read_to_string(dir.join("pointer-observed.txt"));
             if observed.as_deref().is_ok_and(|value| value == sample) {
                 return;
             }
@@ -1585,23 +1586,27 @@ fn spawn_node(
     let file = std::fs::File::create(&log).expect("log file");
     let err = file.try_clone().expect("log file");
     let mut command = Command::new(core_exe());
+    // The automatic key sequence must not fill a gap between manual samples.
+    let dry_control_dir = root.join("run/control-dry");
+    let controlled = dry_control_dir.is_dir();
     command
         .arg("--root")
         .arg(&root)
         .args(["run", "--dry-inject", "--dry-input-events"])
-        .arg(if root.join("run/no-input-events-dry").is_file() {
-            "0"
-        } else {
-            "4"
-        })
+        .arg(
+            if controlled || root.join("run/no-input-events-dry").is_file() {
+                "0"
+            } else {
+                "4"
+            },
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(err));
     if audio::dry_launch(&root) {
         command.arg("--test-audio-dry");
     }
-    let dry_control_dir = root.join("run/control-dry");
-    if dry_motion && label == "a" && !dry_control_dir.is_dir() {
+    if dry_motion && label == "a" && !controlled {
         command.arg("--dry-motion");
     }
     if dry_displays {
@@ -1616,7 +1621,7 @@ fn spawn_node(
     if root.join("run/hotkey-enabled-dry").is_file() {
         command.env("BIFROST_DRY_HOTKEY_FILE", root.join("run/hotkey-dry"));
     }
-    if dry_control_dir.is_dir() {
+    if controlled {
         command.env("BIFROST_DRY_CONTROL_DIR", dry_control_dir);
         command.env("BIFROST_LOG", "debug");
     }

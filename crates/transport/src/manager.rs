@@ -849,7 +849,7 @@ impl LinkManager {
         self.inner.lock().await.links.keys().copied().collect()
     }
 
-    /// The member count, for the membership gate.
+    /// Live remote peers, excluding the local computer (as reported in status).
     pub async fn member_count(&self) -> usize {
         self.inner.lock().await.links.len()
     }
@@ -1278,32 +1278,23 @@ impl LinkManager {
             return;
         }
 
-        // Membership: «пятый член получает `MEMBERSHIP_FULL`».
-        let member_count = {
-            let inner = self.inner.lock().await;
-            inner.links.len()
-        };
-        let already_member = {
-            let inner = self.inner.lock().await;
-            inner.links.contains_key(&peer)
-        };
-        if !already_member {
-            if let Err(full) = policy::admit_member(member_count, self.max_members) {
-                let _ = full;
-                // The dedicated refusal slot seals normal traffic immediately. The link's
-                // bounded graceful cleanup flushes it, drains unread input, then aborts both
-                // halves even if a rejected peer keeps answering Pong.
-                pending.handle.refuse_membership(connection_id);
-                let _ = self
-                    .events_tx
-                    .send(LinkEvent::Down {
-                        peer,
-                        generation: key,
-                        reason: LinkDownReason::MembershipFull,
-                    })
-                    .await;
-                return;
-            }
+        // `max_members` includes this computer. The manager processes Up events
+        // serially; any losing link for this peer was removed above, so a
+        // simultaneous redial can take its existing slot even at capacity.
+        let members = 1 + self.inner.lock().await.links.len();
+        if policy::admit_member(members, self.max_members).is_err() {
+            // Refuse normal traffic immediately, then flush the reason before
+            // closing both halves, even if the refused peer keeps answering Pong.
+            pending.handle.refuse_membership(connection_id);
+            let _ = self
+                .events_tx
+                .send(LinkEvent::Down {
+                    peer,
+                    generation: key,
+                    reason: LinkDownReason::MembershipFull,
+                })
+                .await;
+            return;
         }
 
         let up_at_ns = self.clock.now_ns();
@@ -2318,7 +2309,7 @@ mod tests {
         let local_id = local.node_id();
         let peer = expected.node_id();
         let mut manager = discovery_manager(Arc::clone(&local), &[peer, other.node_id()]);
-        manager.max_members = 1;
+        manager.max_members = 2;
         insert_live(&mut *manager.inner.lock().await, other.node_id());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

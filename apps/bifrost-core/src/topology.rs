@@ -80,6 +80,8 @@ pub struct Built {
     pub topology: Topology,
     /// The configured links left out of `topology`, including unresolved auto links.
     pub inactive: Vec<InactiveLink>,
+    /// A changed local document, using the same display aliases that validated the links.
+    pub migrated: Option<config::TopologyConfig>,
 }
 
 /// The assembled document, or why it cannot be used.
@@ -131,13 +133,7 @@ impl std::error::Error for BuildError {}
 pub fn build(documents: &Documents<'_>) -> Result<Built, BuildError> {
     // Rewrite rules and endpoints together before applying persistent pair decisions.
     let aliases = display_aliases(documents.local_displays);
-    let migrated = if aliases.is_empty() {
-        None
-    } else {
-        let mut layout = documents.topology.clone();
-        layout.rewrite_display_ids(&documents.local_node_id, &aliases);
-        Some(layout)
-    };
+    let migrated = alias_layout(documents.topology, &documents.local_node_id, &aliases);
     let authored = migrated.as_ref().unwrap_or(documents.topology);
     let links = authored
         .to_transition_links(&documents.local_node_id)
@@ -270,7 +266,11 @@ pub fn build(documents: &Documents<'_>) -> Result<Built, BuildError> {
     let topology = Topology::new(revision, author, nodes, links);
 
     match geometry::validate_topology(&topology) {
-        Ok(()) => Ok(Built { topology, inactive }),
+        Ok(()) => Ok(Built {
+            topology,
+            inactive,
+            migrated,
+        }),
         Err(errors) => {
             // `UnknownDisplay` is the only soft error: it names a link that cannot resolve
             // because the monitor is not reported, which says nothing about the rest of the
@@ -316,6 +316,7 @@ pub fn build(documents: &Documents<'_>) -> Result<Built, BuildError> {
                 Ok(()) => Ok(Built {
                     topology: filtered,
                     inactive,
+                    migrated,
                 }),
                 Err(errors) => Err(BuildError::Invalid(errors.into_errors())),
             }
@@ -328,11 +329,26 @@ pub fn build(documents: &Documents<'_>) -> Result<Built, BuildError> {
 /// and the device name it currently answers at, which is what makes an alias out of that:
 /// `device name -> stable id`. Entries without a name, and entries whose name already is the
 /// id (the platform had no interface to read), produce no alias.
-#[must_use]
-pub fn display_aliases(displays: &[ipc::DisplayInfo]) -> BTreeMap<String, String> {
+///
+/// Two kinds of name are refused outright, because either would silently move an authored
+/// endpoint to a monitor the user did not choose:
+///
+/// * a device name that two different stable ids answer at: which monitor the authored row
+///   means is not the collect order's to decide, so the name maps to nothing;
+/// * a device name that is itself the id of a live display: a row naming it already resolves
+///   to that display, and rewriting it would re-route the link onto whichever display
+///   happens to carry the name now.
+fn display_aliases(displays: &[ipc::DisplayInfo]) -> BTreeMap<String, String> {
     displays
         .iter()
-        .filter(|display| !display.name.is_empty() && display.name != display.id)
+        .filter(|display| {
+            !display.name.is_empty()
+                && !display.id.is_empty()
+                && !displays.iter().any(|other| {
+                    other.id == display.name
+                        || (other.name == display.name && other.id != display.id)
+                })
+        })
         .map(|display| (display.name.clone(), display.id.clone()))
         .collect()
 }
@@ -340,26 +356,20 @@ pub fn display_aliases(displays: &[ipc::DisplayInfo]) -> BTreeMap<String, String
 /// The `[topology]` document to persist once a stored layout names a display by a device name
 /// Windows has since renumbered, or `None` when nothing has to move.
 ///
-/// The rewrite itself is [`config::TopologyConfig::rewrite_display_ids`]; this renders the
-/// result as the TOML the ordinary CAS path carries ([`crate::Session::layout_edit_document`]),
-/// so the document is written by the coordinator's one writer and never by a side door.
-#[must_use]
-pub fn alias_layout(
+/// Keep the rewritten document alongside the built topology; the coordinator can
+/// then publish it without computing the aliases and copying the layout a second time.
+fn alias_layout(
     layout: &config::TopologyConfig,
     local_node_id: &[u8; 32],
     aliases: &BTreeMap<String, String>,
-) -> Option<String> {
-    let mut rewritten = layout.clone();
-    if !rewritten.rewrite_display_ids(local_node_id, aliases) {
+) -> Option<config::TopologyConfig> {
+    if aliases.is_empty() {
         return None;
     }
-    match toml::to_string_pretty(&rewritten) {
-        Ok(text) => Some(text),
-        Err(error) => {
-            tracing::warn!(%error, "cannot render the display-id migration for the layout");
-            None
-        }
-    }
+    let mut rewritten = layout.clone();
+    rewritten
+        .rewrite_display_ids(local_node_id, aliases)
+        .then_some(rewritten)
 }
 
 /// The stable id of the link [`auto_layout`] writes.
@@ -2956,6 +2966,74 @@ bidirectional = true
         assert_eq!(aliases[WINDOWS_DEVICE_NAME], STABLE_WINDOWS_ID);
     }
 
+    /// A device name two different monitors answer at is not an alias: which one the
+    /// authored document means is not the manifest order's to decide, so the stored link
+    /// stays where the user wrote it — in either manifest order.
+    #[test]
+    fn an_ambiguous_device_name_yields_no_alias_in_either_order() {
+        for order in [false, true] {
+            let mut displays = vec![
+                named_info(
+                    "stable-a",
+                    WINDOWS_DEVICE_NAME,
+                    [0.0, 0.0, 1920.0, 1080.0],
+                    [0, 0, 1920, 1080],
+                    true,
+                ),
+                named_info(
+                    "stable-b",
+                    WINDOWS_DEVICE_NAME,
+                    [1920.0, 0.0, 1920.0, 1080.0],
+                    [1920, 0, 1920, 1080],
+                    false,
+                ),
+            ];
+            if order {
+                displays.reverse();
+            }
+            let aliases = display_aliases(&displays);
+            assert!(
+                aliases.is_empty(),
+                "neither monitor may win the shared device name"
+            );
+            assert!(
+                alias_layout(&renumbered_layout(), &local_id(), &aliases).is_none(),
+                "the stored link must not move to either ambiguous monitor"
+            );
+        }
+    }
+
+    /// A device name that is itself the id of a live display is not an alias: a stored row
+    /// naming it already resolves to that display, and rewriting it would re-route the link
+    /// onto whichever display happens to answer at the name now.
+    #[test]
+    fn a_name_that_is_a_live_display_id_is_not_an_alias() {
+        let displays = [
+            named_info(
+                STABLE_WINDOWS_ID,
+                WINDOWS_DEVICE_NAME,
+                [0.0, 0.0, 1920.0, 1080.0],
+                [0, 0, 1920, 1080],
+                true,
+            ),
+            // A display whose stable id is the device name the first one answers at:
+            // a stored `\\.\DISPLAY1` endpoint already names this one.
+            named_info(
+                WINDOWS_DEVICE_NAME,
+                "",
+                [1920.0, 0.0, 1920.0, 1080.0],
+                [1920, 0, 1920, 1080],
+                false,
+            ),
+        ];
+        let aliases = display_aliases(&displays);
+        assert!(
+            aliases.is_empty(),
+            "the device name is a live display id, not an alias"
+        );
+        assert!(alias_layout(&renumbered_layout(), &local_id(), &aliases).is_none());
+    }
+
     #[test]
     fn a_link_naming_a_renumbered_device_name_resolves_through_the_alias() {
         let config = renumbered_layout();
@@ -2995,13 +3073,11 @@ bidirectional = true
     }
 
     #[test]
-    fn a_renumbered_layout_renders_a_migration_and_leaves_peers_alone() {
+    fn a_renumbered_layout_migrates_local_rows_and_leaves_peers_alone() {
         let aliases =
             BTreeMap::from([(WINDOWS_DEVICE_NAME.to_owned(), STABLE_WINDOWS_ID.to_owned())]);
-        let text = alias_layout(&renumbered_layout(), &local_id(), &aliases)
-            .expect("the local rows move, so a document is rendered");
-        let parsed: config::TopologyConfig =
-            toml::from_str(&text).expect("the migration renders a readable layout document");
+        let parsed =
+            alias_layout(&renumbered_layout(), &local_id(), &aliases).expect("the local rows move");
 
         assert_eq!(parsed.displays[0].id, STABLE_WINDOWS_ID);
         assert_eq!(
@@ -3034,8 +3110,7 @@ bidirectional = true
         );
         let aliases =
             BTreeMap::from([(WINDOWS_DEVICE_NAME.to_owned(), STABLE_WINDOWS_ID.to_owned())]);
-        let text = alias_layout(&config, &local_id(), &aliases).expect("the old row moves");
-        let parsed: config::TopologyConfig = toml::from_str(&text).expect("readable document");
+        let parsed = alias_layout(&config, &local_id(), &aliases).expect("the old row moves");
         let self_rows: Vec<&str> = parsed
             .displays
             .iter()

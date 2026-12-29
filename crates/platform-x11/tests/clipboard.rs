@@ -1,8 +1,8 @@
 //! Real X11 CLIPBOARD transfers through a second, independent X connection.
 //!
-//! Both tests touch the CLIPBOARD selection, so they may only run on a dedicated display. A
+//! These tests touch the CLIPBOARD selection, so they may only run on a dedicated display. A
 //! `DISPLAY` proves nothing: it may name the working desktop whose clipboard the test would
-//! overwrite. The PNG test therefore requires the same explicit opt-in as the agent's X11
+//! overwrite. The automated tests require the same explicit opt-in as the agent's X11
 //! backend tests, and CI sets it only inside its own `xvfb-run` wrapper:
 //!
 //! ```text
@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -184,18 +184,11 @@ fn clipboard_round_trips_against_an_external_client() {
         "the helper taking CLIPBOARD was observed"
     );
     let snapshot = clipboard.read().expect("reading the helper's selection");
-    assert_eq!(
-        snapshot.content,
-        Some(ClipboardContent::Text(secret.to_owned()))
-    );
+    assert!(snapshot.content.unwrap().as_bytes().is_empty());
     assert_eq!(
         snapshot.markers,
         vec![Marker::KdeSecret],
         "x-kde-passwordManagerHint=secret is classified as a secret"
-    );
-    println!(
-        "kde hint: read {:?} with {:?}",
-        snapshot.content, snapshot.markers
     );
     drop(owner);
 
@@ -215,11 +208,187 @@ fn clipboard_round_trips_against_an_external_client() {
     println!("plain: read {:?} with no marker", snapshot.content);
 }
 
+static SELECTION: Mutex<()> = Mutex::new(());
+
+#[test]
+fn immediate_reply_after_apply_is_one_external_change_in_either_size_order() {
+    if !isolated_xvfb() {
+        return;
+    }
+    let _guard = SELECTION.lock().unwrap_or_else(|e| e.into_inner());
+    let local = Clipboard::connect().unwrap();
+    let peer = Clipboard::connect().unwrap();
+    for size in [97, 130_039, 97] {
+        let outgoing = "a".repeat(size);
+        let reply = "b".repeat(size);
+        local.set(ClipboardContent::Text(outgoing.clone())).unwrap();
+        assert!(wait_for_change(&peer));
+        let sent = peer.read().unwrap().content.unwrap();
+        assert!(sent.as_bytes() == outgoing.as_bytes());
+
+        // Don't poll the local actor between its write and the other client's reply.
+        // A self-notification would now read the *reply*, not the original text.
+        peer.set(ClipboardContent::Text(reply.clone())).unwrap();
+        assert!(wait_for_change(&local));
+        let received = local.read().unwrap().content.unwrap();
+        assert!(received.as_bytes() == reply.as_bytes());
+        assert!(
+            local.wait(Duration::ZERO).is_none(),
+            "a single reply was offered twice ({size} bytes)"
+        );
+    }
+
+    local
+        .begin_set_file("/tmp/report.txt")
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert!(wait_for_change(&local), "file selection must retire text");
+    assert!(matches!(
+        local.read(),
+        Err(platform_x11::ClipboardError::Content(
+            clipboard::ClipboardError::Superseded
+        ))
+    ));
+}
+
+#[test]
+fn two_requestors_can_paste_the_same_large_selection_concurrently() {
+    if !isolated_xvfb() {
+        return;
+    }
+    let _guard = SELECTION.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = Clipboard::connect().unwrap();
+    let text = "a".repeat(130_039);
+    owner.set(ClipboardContent::Text(text.clone())).unwrap();
+    let (a, sa) = x11rb::connect(None).unwrap();
+    let (b, sb) = x11rb::connect(None).unwrap();
+    let wa = raw_window(&a, sa);
+    let wb = raw_window(&b, sb);
+    let utf8 = intern(&a, "UTF8_STRING");
+    let property = raw_request(&a, wa, utf8);
+    // Both clients have been promised INCR before either deletes its property.
+    let second = raw_read(&b, wb, utf8);
+    let first = raw_receive(&a, wa, utf8, property);
+    for received in [first, second] {
+        assert!(received.incr && received.chunks > 1);
+        assert!(received.bytes == text.as_bytes());
+    }
+}
+
+#[test]
+fn full_or_duplicate_paste_slots_are_refused_without_displacing_a_reader() {
+    if !isolated_xvfb() {
+        return;
+    }
+    let _guard = SELECTION.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = Clipboard::connect().unwrap();
+    let text = "a".repeat(DEFAULT_MAX_REQUEST_SIZE + 1);
+    owner.set(ClipboardContent::Text(text.clone())).unwrap();
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let target = intern(&conn, "UTF8_STRING");
+    let first = raw_window(&conn, screen);
+    let property = raw_request(&conn, first, target);
+    assert_eq!(try_raw_request(&conn, first, target), None);
+    let refused = (0..32)
+        .map(|_| raw_window(&conn, screen))
+        .find(|&window| try_raw_request(&conn, window, target).is_none())
+        .expect("stalled readers must be bounded");
+    assert!(raw_receive(&conn, first, target, property).bytes == text.as_bytes());
+    assert!(raw_read(&conn, refused, target).bytes == text.as_bytes());
+}
+
+#[test]
+fn changing_owner_cannot_mix_one_items_hint_with_another_items_text() {
+    if !isolated_xvfb() {
+        return;
+    }
+    let _guard = SELECTION.lock().unwrap_or_else(|e| e.into_inner());
+    let reader = Clipboard::connect().unwrap();
+    let (conn, screen) = x11rb::connect(None).unwrap();
+    let window = raw_window(&conn, screen);
+    let selection = intern(&conn, "CLIPBOARD");
+    conn.set_selection_owner(window, selection, 0u32)
+        .unwrap()
+        .check()
+        .unwrap();
+    assert!(wait_for_change(&reader));
+    thread::scope(|scope| {
+        let read = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let Event::SelectionRequest(request) = raw_event(&conn, deadline, |event| {
+                matches!(event, Event::SelectionRequest(_))
+            }) else {
+                unreachable!()
+            };
+            assert_eq!(request.target, intern(&conn, "TARGETS"));
+            // Replace the owner before the first one answers the outstanding request.
+            let new_owner = RawOwner::start(Some("next"), None, Some("secret"));
+            let event = SelectionNotifyEvent {
+                response_type: xproto::SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: request.time,
+                requestor: request.requestor,
+                selection,
+                target: request.target,
+                property: 0,
+            };
+            conn.send_event(false, request.requestor, EventMask::NO_EVENT, event)
+                .unwrap();
+            conn.flush().unwrap();
+            new_owner
+        });
+        let result = reader.read();
+        let _owner = read.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(platform_x11::ClipboardError::Content(
+                clipboard::ClipboardError::Superseded
+            ))
+        ));
+        assert!(wait_for_change(&reader));
+        let next = reader.read().unwrap();
+        assert_eq!(next.markers, [Marker::KdeSecret]);
+        assert!(next.content.unwrap().as_bytes().is_empty());
+    });
+}
+
+#[test]
+fn incr_uses_the_end_marker_and_refuses_a_truncated_selection() {
+    if !isolated_xvfb() {
+        return;
+    }
+    let _guard = SELECTION.lock().unwrap_or_else(|e| e.into_inner());
+    let png = large_png();
+    let reader = Clipboard::connect().unwrap();
+    for bound in [
+        0,
+        (DEFAULT_MAX_REQUEST_SIZE / 2) as u32,
+        png.len() as u32 + 1,
+    ] {
+        let _owner = RawOwner::start_with_bound(None, Some(png.clone()), None, Some(bound));
+        assert!(wait_for_change(&reader));
+        let result = reader.read();
+        if bound as usize > png.len() {
+            assert!(matches!(
+                result,
+                Err(platform_x11::ClipboardError::Content(
+                    clipboard::ClipboardError::Invalid
+                ))
+            ));
+        } else {
+            assert!(result.unwrap().content.unwrap().as_bytes() == png);
+        }
+    }
+}
+
 #[test]
 fn png_round_trips_through_independent_x11_clients() {
     if !isolated_xvfb() {
         return;
     }
+    let _guard = SELECTION.lock().unwrap_or_else(|e| e.into_inner());
     // The opt-in promises a dedicated server: a missing display is a broken acceptance
     // environment, not a reason to pass silently.
     let (probe, _) =
@@ -428,6 +597,15 @@ fn raw_event(conn: &RustConnection, deadline: Instant, matches: impl Fn(&Event) 
 }
 
 fn raw_read(conn: &RustConnection, window: u32, target: Atom) -> RawRead {
+    let property = raw_request(conn, window, target);
+    raw_receive(conn, window, target, property)
+}
+
+fn raw_request(conn: &RustConnection, window: u32, target: Atom) -> Atom {
+    try_raw_request(conn, window, target).expect("owner refused the requested target")
+}
+
+fn try_raw_request(conn: &RustConnection, window: u32, target: Atom) -> Option<Atom> {
     let selection = intern(conn, "CLIPBOARD");
     let property = intern(conn, "_BIFROST_TEST_PNG_READ");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -442,10 +620,15 @@ fn raw_read(conn: &RustConnection, window: u32, target: Atom) -> RawRead {
     }) else {
         unreachable!("matched SelectionNotify");
     };
-    assert_eq!(
-        notify.property, property,
-        "owner refused the requested target"
-    );
+    if notify.property == 0 {
+        return None;
+    }
+    assert_eq!(notify.property, property);
+    Some(property)
+}
+
+fn raw_receive(conn: &RustConnection, window: u32, target: Atom, property: Atom) -> RawRead {
+    let deadline = Instant::now() + Duration::from_secs(3);
     let read_property = || {
         let reply = conn
             .get_property(
@@ -554,6 +737,15 @@ struct RawOwner {
 
 impl RawOwner {
     fn start(text: Option<&str>, png: Option<Vec<u8>>, hint: Option<&str>) -> Self {
+        Self::start_with_bound(text, png, hint, None)
+    }
+
+    fn start_with_bound(
+        text: Option<&str>,
+        png: Option<Vec<u8>>,
+        hint: Option<&str>,
+        bound: Option<u32>,
+    ) -> Self {
         let (conn, screen_num) = x11rb::connect(None).expect("the helper display");
         let window = raw_window(&conn, screen_num);
         let atoms = [
@@ -596,6 +788,7 @@ impl RawOwner {
                             text.as_deref(),
                             png.as_ref(),
                             hint.as_deref(),
+                            bound,
                             &request,
                         ) {
                             transfers.fetch_add(1, Ordering::SeqCst);
@@ -673,6 +866,7 @@ fn serve(
     text: Option<&str>,
     png: Option<&Arc<Vec<u8>>>,
     hint: Option<&str>,
+    bound: Option<u32>,
     request: &SelectionRequestEvent,
 ) -> Option<RawIncr> {
     let property = if request.property == 0 {
@@ -724,7 +918,7 @@ fn serve(
                 property,
                 atoms[7],
                 32,
-                &(bytes.len() as u32).to_ne_bytes(),
+                &bound.unwrap_or(bytes.len() as u32).to_ne_bytes(),
             );
             active = Some(RawIncr {
                 window: request.requestor,

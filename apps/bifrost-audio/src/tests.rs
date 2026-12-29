@@ -125,7 +125,7 @@ mod local {
     #[tokio::test]
     async fn dry_capture_pump_keeps_realtime_cadence() {
         let mut fixture = child().await;
-        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = udp();
         let local = ports().0;
         fixture
             .core
@@ -243,13 +243,28 @@ mod local {
             .take()
             .unwrap()
     }
+    // The test releases each reservation before the worker binds over IPC. Never
+    // hand that address to another launch (or a mock peer) in this test process.
+    fn udp() -> UdpSocket {
+        static ASSIGNED: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let mut collisions = Vec::new();
+        loop {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            if ASSIGNED
+                .lock()
+                .unwrap()
+                .insert(socket.local_addr().unwrap().port())
+            {
+                return socket;
+            }
+            // Keep duplicate draws bound so the OS must pick a different port.
+            collisions.push(socket);
+        }
+    }
     fn ports() -> (u32, u32) {
-        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
-        (
-            u32::from(a.local_addr().unwrap().port()),
-            u32::from(b.local_addr().unwrap().port()),
-        )
+        let port = || u32::from(udp().local_addr().unwrap().port());
+        (port(), port())
     }
     fn start(role: i32, local: u32, peer: u32) -> w::StartSession {
         w::StartSession {
@@ -985,7 +1000,7 @@ mod local {
         }
         let mut fixture = child_with_factory(Some(slow_backend)).await;
         let (a, _) = ports();
-        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = udp();
         peer.set_nonblocking(true).unwrap();
         let mut session = start(1, a, u32::from(peer.local_addr().unwrap().port()));
         session.initial_authorization_ms = 50;

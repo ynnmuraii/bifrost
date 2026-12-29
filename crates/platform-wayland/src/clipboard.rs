@@ -173,9 +173,7 @@ pub(crate) fn portal_markers(
     allow_unclassified: bool,
 ) -> Vec<Marker> {
     if offered_kde_hint {
-        let readable =
-            hint_value.filter(|bytes| !bytes.is_empty() && std::str::from_utf8(bytes).is_ok());
-        return crate::selection::kde_hint_marker(true, readable)
+        return crate::selection::kde_hint_marker(true, hint_value)
             .into_iter()
             .collect();
     }
@@ -281,6 +279,15 @@ mod tests {
                 availability_for(true, false, true, kind),
                 Availability::Unavailable(Unavailable::PortalReportsDisabled)
             );
+        }
+    }
+
+    #[test]
+    fn a_malformed_hint_does_not_count_as_permission() {
+        for allow in [true, false] {
+            for hint in [b"\0".as_slice(), b"secret\0other", b" secret "] {
+                assert_eq!(portal_markers(true, Some(hint), allow), [Marker::KdeSecret]);
+            }
         }
     }
 

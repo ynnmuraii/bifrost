@@ -4,7 +4,7 @@
 //! Redirection for `SelectionRequest`/`SelectionNotify` is not a thing in X11: a selection is
 //! a property on the *requestor's* window, so a payload larger than the requestor's maximum
 //! request size is transferred by the ICCCM `INCR` convention — the owner answers with the
-//! property type `INCR` and a 32-bit total size, then writes the data in chunks, each chunk
+//! property type `INCR` and a 32-bit lower bound, then writes the data in chunks, each chunk
 //! acknowledged by the requestor deleting the property, and a zero-length chunk ends it.
 //!
 //! That protocol is pure bookkeeping, so it lives here without x11rb and is unit-tested on
@@ -30,11 +30,11 @@ pub const KDE_SECRET: &str = "secret";
 /// Why an `INCR` transfer was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncrError {
-    /// The requestor was handed more bytes than the owner announced.
+    /// The lower bound or cumulative bytes exceed the local size limit.
     Overrun,
     /// A chunk arrived after the transfer had already ended.
     AfterEnd,
-    /// The announced total was zero: an empty selection is not an `INCR` transfer.
+    /// An owner cannot start a transfer for an empty selection.
     Empty,
 }
 
@@ -73,7 +73,7 @@ impl Owner {
     /// requestor's delete of the property after it completes the transfer.
     pub fn next_slice(&mut self) -> Range<usize> {
         let start = self.sent;
-        let end = (start + self.chunk).min(self.total);
+        let end = start.saturating_add(self.chunk).min(self.total);
         self.sent = end;
         start..end
     }
@@ -82,53 +82,40 @@ impl Owner {
     pub fn is_finished(&self) -> bool {
         self.sent >= self.total
     }
-
-    /// The total this transfer announced.
-    pub fn total(&self) -> usize {
-        self.total
-    }
 }
 
-/// The requestor's half: how much of the announced payload has arrived.
+/// The requestor tracks a minimum, not a byte count: only an empty property ends INCR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Requestor {
-    total: usize,
-    received: usize,
+    minimum: usize,
+    remaining: usize,
     finished: bool,
 }
 
 impl Requestor {
-    /// Starts collecting an `INCR` payload that announced `total` bytes.
-    pub fn start(total: usize) -> Result<Self, IncrError> {
-        if total == 0 {
-            return Err(IncrError::Empty);
+    /// A zero minimum is valid for owners that do not know the length.
+    pub fn start(minimum: usize, limit: usize) -> Result<Self, IncrError> {
+        if minimum > limit {
+            return Err(IncrError::Overrun);
         }
-        Ok(Requestor {
-            total,
-            received: 0,
+        Ok(Self {
+            minimum,
+            remaining: limit,
             finished: false,
         })
     }
 
-    /// Takes one property write's worth of bytes.
+    /// Accept one property within the independent local limit, including the end marker.
     pub fn accept(&mut self, bytes: usize) -> Result<(), IncrError> {
-        // A zero-length write is the end marker. It is legal once the announced total has
-        // arrived *and* while it has not — that is how a truncating owner is noticed rather
-        // than silently accepted.
-        if bytes == 0 {
-            self.finished = true;
-            return Ok(());
-        }
         if self.finished {
             return Err(IncrError::AfterEnd);
         }
-        if self.received + bytes > self.total {
-            return Err(IncrError::Overrun);
-        }
-        self.received += bytes;
-        if self.received == self.total {
-            self.finished = true;
-        }
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or(IncrError::Overrun)?;
+        self.minimum = self.minimum.saturating_sub(bytes);
+        self.finished = bytes == 0;
         Ok(())
     }
 
@@ -137,14 +124,9 @@ impl Requestor {
         self.finished
     }
 
-    /// How many bytes are still expected.
-    pub fn expected(&self) -> usize {
-        self.total.saturating_sub(self.received)
-    }
-
-    /// Whether the announced total arrived in full.
+    /// Whether the owner terminated the transfer after sending at least its lower bound.
     pub fn is_complete(&self) -> bool {
-        self.finished && self.received == self.total
+        self.finished && self.minimum == 0
     }
 }
 
@@ -191,6 +173,26 @@ fn read_content<E: From<clipboard::ClipboardError>>(
                 .any(|target| target == name)
         })
     };
+    // Refuse an unreadable advertised hint before asking for either payload. A missing
+    // hint *target* is different; legacy clients may still answer the explicit probe.
+    let hint = read(KDE_PASSWORD_HINT)?;
+    let secret = if offers(KDE_PASSWORD_HINT.as_bytes()) {
+        !hint.as_deref().is_some_and(|value| {
+            value
+                .strip_suffix(&[0])
+                .unwrap_or(value)
+                .eq_ignore_ascii_case(b"normal")
+        })
+    } else {
+        hint.as_deref().is_some_and(kde_hint_is_secret)
+    };
+    if secret {
+        // Invalidate any previous carry without reading or retaining secret bytes.
+        return Ok((
+            Some(clipboard::ClipboardContent::Text(String::new())),
+            vec![clipboard::Marker::KdeSecret],
+        ));
+    }
     let utf8 = targets.is_none() || offers(b"UTF8_STRING");
     let text_target = targets.is_none() || offers(b"TEXT");
     let text = if utf8 { read("UTF8_STRING")? } else { None };
@@ -198,14 +200,6 @@ fn read_content<E: From<clipboard::ClipboardError>>(
         read("TEXT")?
     } else {
         text
-    };
-    let markers = if read(KDE_PASSWORD_HINT)?
-        .as_deref()
-        .is_some_and(kde_hint_is_secret)
-    {
-        vec![clipboard::Marker::KdeSecret]
-    } else {
-        Vec::new()
     };
     if utf8 || text_target {
         let content = text
@@ -221,24 +215,17 @@ fn read_content<E: From<clipboard::ClipboardError>>(
         if content.is_none() && targets.is_some() {
             return Err(clipboard::ClipboardError::Invalid.into());
         }
-        return Ok((content, markers));
-    }
-    if !markers.is_empty() {
-        // Report the secret copy so core invalidates older carry without retaining image bytes.
-        return Ok((
-            Some(clipboard::ClipboardContent::Text(String::new())),
-            markers,
-        ));
+        return Ok((content, Vec::new()));
     }
     if !offers(b"image/png") {
-        return Ok((None, markers));
+        return Ok((None, Vec::new()));
     }
     let png = read("image/png")?.ok_or(clipboard::ClipboardError::Invalid)?;
     let content = Some(clipboard::ClipboardContent::from_bytes(
         clipboard::ContentKind::Png,
         png,
     )?);
-    Ok((content, markers))
+    Ok((content, Vec::new()))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -260,13 +247,6 @@ pub fn incr_chunk_size(max_request_size: usize) -> usize {
     max_request_size.max(1)
 }
 
-/// Decodes a clipboard payload as UTF-8, or `None` when it is not text.
-///
-/// A payload that is not valid UTF-8 is not text; never lossily rewrite native bytes.
-pub fn decode_text_payload(bytes: &[u8]) -> Option<String> {
-    std::str::from_utf8(bytes).ok().map(str::to_owned)
-}
-
 /// The X11 `CLIPBOARD` adapter: ownership, change observation and the `INCR` wire dance.
 ///
 /// The machine above owns the *arithmetic* of an `INCR` transfer; this owns the X plumbing
@@ -278,7 +258,7 @@ pub fn decode_text_payload(bytes: &[u8]) -> Option<String> {
 mod x11_impl {
     use std::fmt;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+    use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
     use std::sync::Arc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -303,6 +283,8 @@ mod x11_impl {
 
     /// How long one `read` step waits for the X reply it needs.
     const READ_TIMEOUT: Duration = Duration::from_secs(10);
+    // A clipboard manager and concurrent pastes can all be reading the same payload.
+    const MAX_TRANSFERS: usize = 16;
     /// How long the pump blocks on the connection before checking for a command again.
     const POLL_INTERVAL: Duration = Duration::from_millis(20);
     /// The atom value `None`.
@@ -453,6 +435,7 @@ mod x11_impl {
         target: Atom,
         payload: Arc<ClipboardContent>,
         owner: Owner,
+        deadline: Instant,
     }
 
     /// The thread's mutable state.
@@ -462,10 +445,39 @@ mod x11_impl {
         file: Option<Selection>,
         /// The time we acquired ownership, answered as `TIMESTAMP`.
         ownership_time: Timestamp,
-        /// The `INCR` transfer currently in flight, if any.
-        active: Option<ActiveOwner>,
+        /// Distinct requestor/property pairs share one immutable selection.
+        active: Vec<ActiveOwner>,
+        changes: SyncSender<Change>,
+        changed_during_read: bool,
         generation: Arc<AtomicU64>,
         operation: u64,
+    }
+
+    impl State {
+        fn finish(&mut self, conn: &RustConnection, index: usize) -> Result<(), ClipboardError> {
+            let window = self.active.swap_remove(index).requestor;
+            if !self.active.iter().any(|a| a.requestor == window) {
+                // Stop following unrelated property changes on a long-lived client.
+                conn.change_window_attributes(
+                    window,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+                )?;
+                conn.flush()?;
+            }
+            Ok(())
+        }
+
+        fn expire(&mut self, conn: &RustConnection) -> Result<(), ClipboardError> {
+            if !self.active.is_empty() {
+                let now = Instant::now();
+                for i in (0..self.active.len()).rev() {
+                    if now >= self.active[i].deadline {
+                        self.finish(conn, i)?;
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     /// The CLIPBOARD selection owner + observer for one X connection.
@@ -570,7 +582,8 @@ mod x11_impl {
             conn.flush()?;
 
             let (command_tx, command_rx) = mpsc::channel();
-            let (change_tx, change_rx) = mpsc::channel();
+            // A notification invalidates the snapshot, not one queued payload per event.
+            let (change_tx, change_rx) = mpsc::sync_channel(1);
             let generation = Arc::new(AtomicU64::new(0));
             let worker_generation = Arc::clone(&generation);
             let thread = std::thread::Builder::new()
@@ -597,7 +610,7 @@ mod x11_impl {
             })
         }
 
-        /// Blocks up to `timeout` for the next CLIPBOARD owner change.
+        /// Waits for external changes or a local file list, coalesced until observed.
         ///
         /// A served `SelectionRequest` is *not* reported: the thread handles those without
         /// the caller noticing, which is what lets a paste happen while the caller is idle.
@@ -718,7 +731,7 @@ mod x11_impl {
         mut conn: RustConnection,
         window: Window,
         atoms: Atoms,
-        changes: Sender<Change>,
+        changes: SyncSender<Change>,
         commands: Receiver<Command>,
         generation: Arc<AtomicU64>,
     ) {
@@ -726,7 +739,9 @@ mod x11_impl {
             owned: None,
             file: None,
             ownership_time: 0,
-            active: None,
+            active: Vec::new(),
+            changes,
+            changed_during_read: false,
             operation: generation.load(Ordering::SeqCst),
             generation,
         };
@@ -737,9 +752,7 @@ mod x11_impl {
             loop {
                 match conn.poll_for_event() {
                     Ok(Some(event)) => {
-                        if handle_event(&mut conn, window, &atoms, &mut state, &changes, event)
-                            .is_err()
-                        {
+                        if handle_event(&mut conn, window, &atoms, &mut state, event).is_err() {
                             live = false;
                             break;
                         }
@@ -758,34 +771,36 @@ mod x11_impl {
             match commands.try_recv() {
                 Ok(Command::Read(reply, operation)) => {
                     state.operation = operation;
-                    let result = read_selection(&mut conn, window, &atoms, &mut state, &changes);
+                    state.changed_during_read = false;
+                    let result = read_selection(&mut conn, window, &atoms, &mut state);
                     let _ = reply.send(result);
                 }
                 Ok(Command::ReadFile(reply, operation)) => {
                     state.operation = operation;
-                    let result = read_file(&mut conn, window, &atoms, &mut state, &changes);
+                    state.changed_during_read = false;
+                    let result = read_file(&mut conn, window, &atoms, &mut state);
                     let _ = reply.send(result);
                 }
                 Ok(Command::SetFile(file, reply)) => {
                     state.operation = state.generation.load(Ordering::SeqCst);
-                    let result = claim_selection(&mut conn, window, &atoms, &mut state, &changes)
-                        .map(|()| {
-                            state.owned = None;
-                            state.file = Some(file);
-                        });
+                    let result = claim_selection(&mut conn, window, &atoms, &mut state).map(|()| {
+                        state.owned = None;
+                        state.file = Some(file);
+                        // A file list invalidates text carry, but must never become text.
+                        let _ = state.changes.try_send(Change);
+                    });
                     let _ = reply.send(result);
                 }
                 Ok(Command::Set(text, reply)) => {
                     state.operation = state.generation.load(Ordering::SeqCst);
-                    let result =
-                        take_ownership(&mut conn, window, &atoms, &mut state, &changes, text);
+                    let result = take_ownership(&mut conn, window, &atoms, &mut state, text);
                     let _ = reply.send(result);
                 }
                 Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {}
             }
 
-            if wait_readable(&conn, POLL_INTERVAL).is_err() {
+            if state.expire(&conn).is_err() || wait_readable(&conn, POLL_INTERVAL).is_err() {
                 break;
             }
         }
@@ -801,18 +816,24 @@ mod x11_impl {
         window: Window,
         atoms: &Atoms,
         state: &mut State,
-        changes: &Sender<Change>,
         event: Event,
     ) -> Result<(), ClipboardError> {
         match event {
             Event::XfixesSelectionNotify(event) => {
                 if event.subtype == xfixes::SelectionEvent::SET_SELECTION_OWNER
                     && event.selection == atoms.clipboard
+                    && event.owner != window
                 {
-                    let _ = changes.send(Change);
+                    // A queued notification for our own write could read another
+                    // client's immediate reply twice, clearing the next carry.
+                    state.changed_during_read = true;
+                    let _ = state.changes.try_send(Change);
                 }
             }
             Event::SelectionRequest(request) => serve_request(conn, window, atoms, state, request)?,
+            Event::DestroyNotify(event) => {
+                state.active.retain(|a| a.requestor != event.window);
+            }
             Event::SelectionClear(event) => {
                 if event.selection == atoms.clipboard && event.owner == window {
                     state.owned = None;
@@ -851,6 +872,15 @@ mod x11_impl {
             request.property
         };
 
+        // An accepted transfer owns this property until its zero-length terminator.
+        if target_window == window
+            || state
+                .active
+                .iter()
+                .any(|a| a.requestor == target_window && a.property == property)
+        {
+            return notify(conn, atoms, request, NONE_ATOM);
+        }
         if request.target == atoms.targets {
             let image = state
                 .owned
@@ -921,6 +951,9 @@ mod x11_impl {
             let content = Arc::clone(state.owned.as_ref().expect("supported payload"));
             let payload = content.as_bytes();
             if needs_incr(payload.len(), DEFAULT_MAX_REQUEST_SIZE) {
+                if state.active.len() >= MAX_TRANSFERS {
+                    return notify(conn, atoms, request, NONE_ATOM);
+                }
                 let total = payload.len() as u32;
                 change_property(
                     conn,
@@ -934,18 +967,20 @@ mod x11_impl {
                 // how the owner learns the requestor consumed each one (ICCCM 2.2 / 2.7.2).
                 conn.change_window_attributes(
                     target_window,
-                    &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                    &ChangeWindowAttributesAux::new()
+                        .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
                 )?;
                 let owner = Owner::start(payload.len(), incr_chunk_size(DEFAULT_MAX_REQUEST_SIZE))
                     .map_err(|err| {
                         ClipboardError::Internal(format!("cannot start an INCR transfer: {err:?}"))
                     })?;
-                state.active = Some(ActiveOwner {
+                state.active.push(ActiveOwner {
                     requestor: target_window,
                     property,
                     target: request.target,
                     payload: content,
                     owner,
+                    deadline: Instant::now() + READ_TIMEOUT,
                 });
             } else {
                 change_property(conn, target_window, property, request.target, 8, payload)?;
@@ -964,26 +999,21 @@ mod x11_impl {
         window: Window,
         atom: Atom,
     ) -> Result<(), ClipboardError> {
-        let Some(mut active) = state.active.take() else {
+        let Some(index) = state
+            .active
+            .iter()
+            .position(|a| a.requestor == window && a.property == atom)
+        else {
             return Ok(());
         };
-        if active.requestor != window || active.property != atom {
-            state.active = Some(active);
-            return Ok(());
-        }
+        let active = &mut state.active[index];
         let slice = active.owner.next_slice();
-        let chunk = &active.payload.as_bytes()[slice.clone()];
-        change_property(
-            conn,
-            active.requestor,
-            active.property,
-            active.target,
-            8,
-            chunk,
-        )?;
-        // An empty slice is the documented zero-length end marker: the transfer is over.
-        if !slice.is_empty() {
-            state.active = Some(active);
+        let chunk = &active.payload.as_bytes()[slice];
+        change_property(conn, window, atom, active.target, 8, chunk)?;
+        if chunk.is_empty() {
+            state.finish(conn, index)?;
+        } else {
+            active.deadline = Instant::now() + READ_TIMEOUT;
         }
         Ok(())
     }
@@ -1042,7 +1072,6 @@ mod x11_impl {
         window: Window,
         atoms: &Atoms,
         state: &mut State,
-        changes: &Sender<Change>,
         content: ClipboardContent,
     ) -> Result<(), ClipboardError> {
         if content.len() as u64 > content.kind().hard_max_bytes() {
@@ -1054,7 +1083,7 @@ mod x11_impl {
         {
             return Err(ClipboardError::Internal("invalid PNG signature".to_owned()));
         }
-        claim_selection(conn, window, atoms, state, changes)?;
+        claim_selection(conn, window, atoms, state)?;
         state.file = None;
         state.owned = Some(Arc::new(content));
         Ok(())
@@ -1065,9 +1094,8 @@ mod x11_impl {
         window: Window,
         atoms: &Atoms,
         state: &mut State,
-        changes: &Sender<Change>,
     ) -> Result<(), ClipboardError> {
-        let time = server_time(conn, window, atoms, state, changes)?;
+        let time = server_time(conn, window, atoms, state)?;
         conn.set_selection_owner(window, atoms.clipboard, time)?;
         conn.flush()?;
         // ICCCM 2.1: `SetSelectionOwner` can merely *appear* to succeed, so confirm it.
@@ -1078,7 +1106,9 @@ mod x11_impl {
             ));
         }
         state.ownership_time = time;
-        state.active = None;
+        while !state.active.is_empty() {
+            state.finish(conn, state.active.len() - 1)?;
+        }
         Ok(())
     }
 
@@ -1092,7 +1122,6 @@ mod x11_impl {
         window: Window,
         atoms: &Atoms,
         state: &mut State,
-        changes: &Sender<Change>,
     ) -> Result<Timestamp, ClipboardError> {
         conn.change_property(
             PropMode::APPEND,
@@ -1105,7 +1134,7 @@ mod x11_impl {
         )?;
         conn.flush()?;
         let deadline = Instant::now() + READ_TIMEOUT;
-        let event = pump_until(conn, window, atoms, state, changes, deadline, |event| {
+        let event = pump_until(conn, window, atoms, state, deadline, |event| {
             matches!(
                 event,
                 Event::PropertyNotify(property)
@@ -1127,7 +1156,6 @@ mod x11_impl {
         window: Window,
         atoms: &Atoms,
         state: &mut State,
-        changes: &Sender<Change>,
     ) -> Result<Snapshot, ClipboardError> {
         // Reading our own selection avoids a requestor/owner round trip to ourselves.
         let owner = conn.get_selection_owner(atoms.clipboard)?.reply()?.owner;
@@ -1146,7 +1174,7 @@ mod x11_impl {
                 "image/png" => (atoms.png, atoms.read_property),
                 _ => unreachable!("known clipboard target"),
             };
-            let bytes = read_target(conn, window, atoms, state, changes, target, property)?;
+            let bytes = read_target(conn, window, atoms, state, target, property)?;
             if target == atoms.targets {
                 if bytes.as_ref().is_some_and(|targets| {
                     targets
@@ -1163,6 +1191,7 @@ mod x11_impl {
                         (atoms.utf8_string, "UTF8_STRING"),
                         (atoms.text, "TEXT"),
                         (atoms.png, "image/png"),
+                        (atoms.kde_hint, KDE_PASSWORD_HINT),
                     ] {
                         if bytes
                             .as_chunks::<4>()
@@ -1195,7 +1224,6 @@ mod x11_impl {
         window: Window,
         atoms: &Atoms,
         state: &mut State,
-        changes: &Sender<Change>,
     ) -> Option<String> {
         let owner = conn
             .get_selection_owner(atoms.clipboard)
@@ -1215,7 +1243,6 @@ mod x11_impl {
             window,
             atoms,
             state,
-            changes,
             atoms.targets,
             atoms.read_property,
         )
@@ -1243,7 +1270,6 @@ mod x11_impl {
                 window,
                 atoms,
                 state,
-                changes,
                 atoms.kde_hint,
                 atoms.hint_property,
             )
@@ -1264,16 +1290,7 @@ mod x11_impl {
                 if !same(conn)? {
                     return None;
                 }
-                read_target(
-                    conn,
-                    window,
-                    atoms,
-                    state,
-                    changes,
-                    atom(mime)?,
-                    atoms.read_property,
-                )
-                .ok()?
+                read_target(conn, window, atoms, state, atom(mime)?, atoms.read_property).ok()?
             },
         )?;
         same(conn)?.then_some(path)
@@ -1285,7 +1302,6 @@ mod x11_impl {
         window: Window,
         atoms: &Atoms,
         state: &mut State,
-        changes: &Sender<Change>,
         target: Atom,
         property: Atom,
     ) -> Result<Option<Vec<u8>>, ClipboardError> {
@@ -1302,7 +1318,7 @@ mod x11_impl {
         conn.flush()?;
 
         let deadline = Instant::now() + READ_TIMEOUT;
-        let event = pump_until(conn, window, atoms, state, changes, deadline, |event| {
+        let event = pump_until(conn, window, atoms, state, deadline, |event| {
             matches!(
                 event,
                 Event::SelectionNotify(notify)
@@ -1311,6 +1327,10 @@ mod x11_impl {
                         && notify.target == target
             )
         })?;
+        // TARGETS, secret hint and payload must all describe the same selection.
+        if state.changed_during_read {
+            return Err(clipboard::ClipboardError::Superseded.into());
+        }
         let notify = match event {
             Event::SelectionNotify(notify) => notify,
             _ => {
@@ -1325,7 +1345,7 @@ mod x11_impl {
 
         // Deleting the reply property is also what starts an `INCR` transfer: the owner
         // begins writing chunks only once it sees this deletion (ICCCM 2.7.2).
-        let (type_, announced) = get_property_all(conn, window, notify.property, true, cap)?;
+        let (type_, announced) = get_property_all(conn, window, notify.property, cap)?;
         if type_ != atoms.incr {
             return Ok(Some(announced));
         }
@@ -1334,20 +1354,12 @@ mod x11_impl {
         // real terminator is the zero-length property, and owners exist (xclip) that publish
         // a zero-length INCR property with no bound at all. An absent or empty bound is
         // therefore accounted as "unknown" and only caught by the end marker.
-        let total = match announced_total(&announced) {
-            Some(total) if total > 0 => total,
-            _ => u32::MAX as usize,
-        };
-        if announced_total(&announced).is_some_and(|total| !within_cap(0, total, cap)) {
-            return Err(clipboard::ClipboardError::TooLarge.into());
-        }
-        let mut requestor = Requestor::start(total).map_err(|err| {
-            ClipboardError::Internal(format!("cannot start the INCR requestor: {err:?}"))
-        })?;
-
+        let minimum = announced_total(&announced).unwrap_or_default();
+        let mut requestor =
+            Requestor::start(minimum, cap).map_err(|_| clipboard::ClipboardError::TooLarge)?;
         let mut payload = Vec::new();
-        loop {
-            pump_until(conn, window, atoms, state, changes, deadline, |event| {
+        while !requestor.is_finished() {
+            pump_until(conn, window, atoms, state, deadline, |event| {
                 matches!(
                     event,
                     Event::PropertyNotify(property)
@@ -1356,26 +1368,26 @@ mod x11_impl {
                             && property.state == Property::NEW_VALUE
                 )
             })?;
-            let (_, chunk) =
-                get_property_all(conn, window, notify.property, true, cap - payload.len())?;
-            if chunk.is_empty() {
-                requestor.accept(0).map_err(|err| {
-                    ClipboardError::Internal(format!("malformed INCR end: {err:?}"))
-                })?;
-                break;
+            if state.changed_during_read {
+                return Err(clipboard::ClipboardError::Superseded.into());
             }
-            requestor.accept(chunk.len()).map_err(|err| {
-                ClipboardError::Internal(format!("the owner sent a malformed INCR stream: {err:?}"))
-            })?;
+            let (kind, chunk) =
+                get_property_all(conn, window, notify.property, requestor.remaining)?;
+            if kind == NONE_ATOM {
+                return Err(clipboard::ClipboardError::Invalid.into());
+            }
+            requestor
+                .accept(chunk.len())
+                .map_err(|_| clipboard::ClipboardError::TooLarge)?;
             payload.extend_from_slice(&chunk);
-            if requestor.is_finished() {
-                break;
-            }
+        }
+        if !requestor.is_complete() {
+            return Err(clipboard::ClipboardError::Invalid.into());
         }
         Ok(Some(payload))
     }
 
-    /// Reads a whole property and, when asked, deletes it.
+    /// Reads and deletes a whole property.
     ///
     /// A zero-length first read reports only the size, so a chunk larger than a single
     /// request still comes back in one piece.
@@ -1383,7 +1395,6 @@ mod x11_impl {
         conn: &mut RustConnection,
         window: Window,
         property: Atom,
-        delete: bool,
         cap: usize,
     ) -> Result<(Atom, Vec<u8>), ClipboardError> {
         let probe = conn
@@ -1394,15 +1405,13 @@ mod x11_impl {
             return Err(clipboard::ClipboardError::TooLarge.into());
         }
         if bytes_after == 0 {
-            if delete {
-                conn.delete_property(window, property)?;
-                conn.flush()?;
-            }
+            conn.delete_property(window, property)?;
+            conn.flush()?;
             return Ok((probe.type_, Vec::new()));
         }
         let units = bytes_after.div_ceil(4) as u32;
         let reply = conn
-            .get_property(delete, window, property, AtomEnum::ANY, 0, units)?
+            .get_property(true, window, property, AtomEnum::ANY, 0, units)?
             .reply()?;
         if reply.bytes_after != 0 || !within_cap(0, reply.value.len(), cap) {
             return Err(clipboard::ClipboardError::TooLarge.into());
@@ -1419,7 +1428,6 @@ mod x11_impl {
         window: Window,
         atoms: &Atoms,
         state: &mut State,
-        changes: &Sender<Change>,
         deadline: Instant,
         matches: F,
     ) -> Result<Event, ClipboardError>
@@ -1438,7 +1446,7 @@ mod x11_impl {
                 if matches(&event) {
                     return Ok(event);
                 }
-                handle_event(conn, window, atoms, state, changes, event)?;
+                handle_event(conn, window, atoms, state, event)?;
                 continue;
             }
             wait_readable(conn, (deadline - now).min(POLL_INTERVAL))?;
@@ -1598,7 +1606,7 @@ mod tests {
             content,
             Some(clipboard::ClipboardContent::Text("preferred".to_owned()))
         );
-        assert_eq!(requested, ["TARGETS", "UTF8_STRING", KDE_PASSWORD_HINT]);
+        assert_eq!(requested, ["TARGETS", KDE_PASSWORD_HINT, "UTF8_STRING"]);
         let (content, _, requested) = fake_read(&[(
             "TARGETS",
             b"image/jpeg\0image/bmp\0text/html\0text/uri-list",
@@ -1629,6 +1637,33 @@ mod tests {
     }
 
     #[test]
+    fn an_advertised_but_unreadable_secret_hint_never_releases_the_payload() {
+        for target in ["UTF8_STRING", "image/png"] {
+            let targets = format!("{target}\0{KDE_PASSWORD_HINT}");
+            for hint in [None, Some(b"secret".as_slice()), Some(b""), Some(b"\xff")] {
+                let mut source = vec![
+                    ("TARGETS", targets.as_bytes()),
+                    (target, b"sample".as_slice()),
+                ];
+                if let Some(value) = hint {
+                    source.push((KDE_PASSWORD_HINT, value));
+                }
+                let (content, markers, requested) = fake_read(&source);
+                assert_eq!(markers, [clipboard::Marker::KdeSecret]);
+                assert!(content.unwrap().as_bytes().is_empty());
+                assert_eq!(requested, ["TARGETS", KDE_PASSWORD_HINT]);
+            }
+        }
+        let (content, markers, _) = fake_read(&[
+            ("TARGETS", b"UTF8_STRING\0x-kde-passwordManagerHint"),
+            (KDE_PASSWORD_HINT, b"normal\0"),
+            ("UTF8_STRING", b"sample"),
+        ]);
+        assert!(markers.is_empty());
+        assert_eq!(content.unwrap().as_bytes(), b"sample");
+    }
+
+    #[test]
     fn png_selection_checks_secret_before_requesting_any_image_bytes() {
         let (content, markers, requested) = fake_read(&[
             (KDE_PASSWORD_HINT, b"secret"),
@@ -1641,14 +1676,12 @@ mod tests {
         );
         assert_eq!(markers, [clipboard::Marker::KdeSecret]);
         assert_eq!(requested, ["TARGETS", KDE_PASSWORD_HINT]);
-        let (text, markers, _) = fake_read(&[
+        let (text, markers, requested) = fake_read(&[
             ("UTF8_STRING", b"secret text"),
             (KDE_PASSWORD_HINT, b"secret"),
         ]);
-        assert_eq!(
-            text,
-            Some(clipboard::ClipboardContent::Text("secret text".to_owned()))
-        );
+        assert!(text.unwrap().as_bytes().is_empty());
+        assert_eq!(requested, ["TARGETS", KDE_PASSWORD_HINT]);
         assert_eq!(markers, [clipboard::Marker::KdeSecret]);
     }
 
@@ -1679,7 +1712,7 @@ mod tests {
         let mut png = vec![0xa5; 2 * 1024 * 1024];
         png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         let mut owner = Owner::start(png.len(), DEFAULT_MAX_REQUEST_SIZE).unwrap();
-        let mut requestor = Requestor::start(png.len()).unwrap();
+        let mut requestor = Requestor::start(png.len(), png.len()).unwrap();
         let mut received = Vec::new();
         loop {
             let slice = owner.next_slice();
@@ -1760,40 +1793,38 @@ mod tests {
     }
 
     #[test]
-    fn an_incr_transfer_must_not_be_empty() {
+    fn incr_owner_cannot_announce_empty_or_overflow_the_last_slice() {
         assert_eq!(Owner::start(0, 1024).err(), Some(IncrError::Empty));
-        assert_eq!(Requestor::start(0).err(), Some(IncrError::Empty));
+        let mut owner = Owner::start(usize::MAX, usize::MAX - 1).unwrap();
+        assert_eq!(owner.next_slice(), 0..usize::MAX - 1);
+        assert_eq!(owner.next_slice(), usize::MAX - 1..usize::MAX);
+        assert!(owner.next_slice().is_empty());
     }
 
     #[test]
-    fn the_requestor_accepts_chunks_and_a_zero_length_end_marker() {
-        let mut requestor = Requestor::start(300 * 1024).expect("started");
-        assert_eq!(requestor.expected(), 300 * 1024);
-        requestor.accept(256 * 1024).expect("first chunk");
-        assert!(!requestor.is_finished());
-        assert_eq!(requestor.expected(), 44 * 1024);
-        requestor.accept(44 * 1024).expect("second chunk");
-        assert!(requestor.is_finished());
-        assert!(requestor.is_complete());
-        // The explicit end marker after the full payload is part of the protocol.
-        requestor.accept(0).expect("end marker");
-        assert!(requestor.is_complete());
-        // Anything after the end is refused.
-        assert_eq!(requestor.accept(1).err(), Some(IncrError::AfterEnd));
+    fn incr_requires_a_terminator_even_at_the_bound_and_obeys_the_local_cap() {
+        for minimum in [0, 512, 1024] {
+            let mut reader = Requestor::start(minimum, 1024).unwrap();
+            reader.accept(512).unwrap();
+            assert!(!reader.is_finished());
+            reader.accept(512).unwrap();
+            assert!(!reader.is_complete());
+            assert_eq!(reader.accept(1), Err(IncrError::Overrun));
+            assert_eq!(reader.accept(usize::MAX), Err(IncrError::Overrun));
+            reader.accept(0).unwrap();
+            assert!(reader.is_complete());
+            assert_eq!(reader.accept(1), Err(IncrError::AfterEnd));
+        }
+        assert_eq!(Requestor::start(1025, 1024), Err(IncrError::Overrun));
     }
 
     #[test]
-    fn an_owner_that_sends_more_than_it_announced_is_refused() {
-        let mut requestor = Requestor::start(1024).expect("started");
-        assert_eq!(requestor.accept(2048).err(), Some(IncrError::Overrun));
-        // A truncated transfer ends with the marker but is not complete.
-        requestor.accept(512).expect("partial");
-        requestor.accept(0).expect("end marker");
-        assert!(requestor.is_finished());
-        assert!(
-            !requestor.is_complete(),
-            "512 of 1024 bytes is not complete"
-        );
+    fn an_early_end_marker_cannot_make_a_partial_payload_complete() {
+        let mut reader = Requestor::start(1024, 2048).unwrap();
+        reader.accept(512).unwrap();
+        reader.accept(0).unwrap();
+        assert!(reader.is_finished());
+        assert!(!reader.is_complete());
     }
 
     #[test]
@@ -1802,7 +1833,7 @@ mod tests {
         // X properties.
         let payload: Vec<u8> = (0..(300 * 1024)).map(|byte| (byte % 251) as u8).collect();
         let mut owner = Owner::start(payload.len(), 64 * 1024).expect("owner");
-        let mut requestor = Requestor::start(payload.len()).expect("requestor");
+        let mut requestor = Requestor::start(payload.len(), payload.len()).expect("requestor");
         let mut collected = Vec::with_capacity(payload.len());
         loop {
             let slice = owner.next_slice();
@@ -1855,16 +1886,14 @@ mod tests {
     }
 
     #[test]
-    fn a_payload_decodes_as_text_only_when_it_is_utf8() {
-        assert_eq!(
-            decode_text_payload("héllo".as_bytes()),
-            Some("héllo".to_owned())
-        );
-        assert_eq!(decode_text_payload(b""), Some(String::new()));
-        assert_eq!(
-            decode_text_payload(&[0xff, 0xfe, 0x00]),
-            None,
-            "binary is not text"
-        );
+    fn a_text_selection_keeps_utf8_and_empty_text_but_rejects_binary() {
+        for text in ["héllo", ""] {
+            let (content, _, _) = fake_read(&[("UTF8_STRING", text.as_bytes())]);
+            assert_eq!(content.unwrap().as_bytes(), text.as_bytes());
+        }
+        let result = read_content(|name| {
+            Ok::<_, clipboard::ClipboardError>((name == "UTF8_STRING").then(|| vec![0xff, 0xfe]))
+        });
+        assert_eq!(result, Err(clipboard::ClipboardError::Invalid));
     }
 }

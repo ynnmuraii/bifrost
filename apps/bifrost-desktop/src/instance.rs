@@ -130,11 +130,10 @@ impl InstanceGuard {
 }
 
 /// Whether a live tray of this user has its icon on screen right now.
-pub fn tray_is_ready() -> bool {
-    tray_is_ready_named("bifrost")
-}
-fn tray_is_ready_named(namespace: &str) -> bool {
-    platform::tray_is_ready(namespace).unwrap_or(false)
+/// An inaccessible marker is not evidence that the icon is missing. Launchers
+/// still require a positive result before they can hide the existing window.
+pub fn tray_is_ready() -> io::Result<bool> {
+    platform::tray_is_ready("bifrost")
 }
 
 /// How long a launcher waits for the tray's icon before it tells the user it is missing.
@@ -153,7 +152,7 @@ pub fn start_tray_from(
     args: &[OsString],
     timeout: Duration,
 ) -> io::Result<()> {
-    if tray_is_ready() {
+    if tray_is_ready().unwrap_or(false) {
         return Ok(());
     }
     if !tray_is_running() {
@@ -161,7 +160,7 @@ pub fn start_tray_from(
     }
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        if tray_is_ready() {
+        if tray_is_ready().unwrap_or(false) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
@@ -200,9 +199,6 @@ pub fn stop_tray_and_wait(timeout: Duration) -> io::Result<bool> {
         thread::sleep(Duration::from_millis(50));
     }
     Ok(true)
-}
-pub fn signal_existing_gui() -> io::Result<()> {
-    signal_named("bifrost")
 }
 fn signal_named(namespace: &str) -> io::Result<()> {
     // A second launch can acquire the existence result before the first launch
@@ -518,13 +514,16 @@ mod platform {
         let path = instance_directory(namespace, false)?.join("tray.ready");
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)
         {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
         // SAFETY: file owns this live descriptor. A successful probe owns only
         // the marker inode, never the role's instance lock.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -548,12 +547,14 @@ mod platform {
     use super::*;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
         Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER},
         System::Threading::{
             CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcessToken,
-            ResetEvent, SetEvent, WaitForSingleObject, EVENT_ALL_ACCESS, EVENT_MODIFY_STATE,
-            INFINITE,
+            ResetEvent, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+            SYNCHRONIZATION_SYNCHRONIZE,
         },
         UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY},
     };
@@ -715,12 +716,21 @@ mod platform {
     pub fn tray_is_ready(namespace: &str) -> io::Result<bool> {
         let name = name(namespace, Role::Tray, "ready")?;
         // The event dies with the tray process, so a crashed tray is never "ready".
-        let raw = unsafe { OpenEventW(EVENT_ALL_ACCESS, 0, name.as_ptr()) };
+        let raw = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
         if raw.is_null() {
-            return Ok(false);
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(error)
+            };
         }
         let event = Handle(raw);
-        Ok(unsafe { WaitForSingleObject(event.0, 0) } == WAIT_OBJECT_0)
+        match unsafe { WaitForSingleObject(event.0, 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
     }
     pub fn signal_role(namespace: &str, role: Role) -> io::Result<()> {
         let name = name(namespace, role, "show")?;
@@ -868,7 +878,7 @@ mod unix_tests {
         let marker = platform::directory(&namespace).unwrap().join("tray.ready");
         // An unrelated live process may have reused the PID of a crashed tray.
         std::fs::write(&marker, std::process::id().to_string()).unwrap();
-        assert!(!tray_is_ready_named(&namespace));
+        assert!(!platform::tray_is_ready(&namespace).unwrap());
         use std::os::fd::AsRawFd;
         let stale_probe = std::fs::File::open(&marker).unwrap();
         // SAFETY: this descriptor belongs to the test and is held until after
@@ -883,10 +893,10 @@ mod unix_tests {
         };
         let ready = guard.tray_ready().unwrap();
         ready.set(true);
-        assert!(tray_is_ready_named(&namespace));
+        assert!(platform::tray_is_ready(&namespace).unwrap());
         drop(stale_probe);
         ready.set(false);
-        assert!(!tray_is_ready_named(&namespace));
+        assert!(!platform::tray_is_ready(&namespace).unwrap());
         drop(guard);
     }
 
@@ -966,24 +976,30 @@ mod tests {
     #[test]
     fn tray_readiness_means_an_icon_on_screen_and_dies_with_the_tray() {
         let namespace = format!("bifrost-ready-test-{}", std::process::id());
-        assert!(!tray_is_ready_named(&namespace), "no tray, not ready");
+        assert!(
+            !platform::tray_is_ready(&namespace).unwrap_or(false),
+            "no tray, not ready"
+        );
         let InstanceOutcome::Started(tray) = acquire_named(Role::Tray, &namespace, false).unwrap()
         else {
             panic!("the tray must start")
         };
         assert!(
-            !tray_is_ready_named(&namespace),
+            !platform::tray_is_ready(&namespace).unwrap(),
             "a running tray without an icon (no watcher, no taskbar yet) is not ready"
         );
         let ready = tray.tray_ready().expect("a tray guard carries the marker");
         ready.set(true);
-        assert!(tray_is_ready_named(&namespace));
+        assert!(platform::tray_is_ready(&namespace).unwrap());
         ready.set(false);
-        assert!(!tray_is_ready_named(&namespace), "the watcher went away");
+        assert!(
+            !platform::tray_is_ready(&namespace).unwrap(),
+            "the watcher went away"
+        );
         ready.set(true);
         drop(tray);
         assert!(
-            !tray_is_ready_named(&namespace),
+            !platform::tray_is_ready(&namespace).unwrap(),
             "a stopped tray is not ready"
         );
     }

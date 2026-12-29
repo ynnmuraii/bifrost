@@ -35,6 +35,8 @@ The app has English and Russian interfaces, light and dark themes, a system tray
 
 You can skip setup with **Go to map**. Arrange larger groups on the map. Select a bridge on the controlling computer and choose **Check crossing** to repeat the check. It watches the existing link for up to a minute without changing the route, granting permissions or adjusting your layout.
 
+`network.max_members` includes the computer where you set it. The default of 3 allows two other computers; set it to 4 on each computer for a four-computer workspace, including a Listener with three audio sources. A limit of 1 allows local use only. Refusing an extra connection does not remove its pairing.
+
 Select a display or bridge to see its properties beside the map. The local display shows this computer’s address. Click the zoom percentage to fit the screens again; **Esc** closes the properties panel.
 
 **Keyboard:** Tab and Shift+Tab move between controls, including displays and bridges. Enter or Space opens properties; Escape goes back. With a display focused, use the arrows to move its computer (Shift for a larger step). F2 on a local display starts renaming. Use Left and Right inside a row of options. Screen readers can also adjust the crossing marks as percentages.
@@ -241,6 +243,8 @@ While a local layout write is pending, the window retains its previous view. If 
 
 An older or damaged `layout.pending.toml` beside `config.toml` cannot be restored safely automatically; older files do not record the original base. Bifrost leaves that file untouched and reports that it needs manual resolution. Keep a copy, inspect the pending edit, and move the file out of the configuration directory before recreating the intended change; it is not applied automatically.
 
+If the system renumbers a monitor, Bifrost can update its saved reference using the current display report. This automatic update never replaces a pending edit or advances its base revision. A matching resolution alone does not identify a screen.
+
 Existing settings, pairing and the private key move from the old `lan-workspace` directories to `bifrost` automatically on the first 0.4.0 start; no new pairing is needed. Close Bifrost 0.3.x completely before installing 0.4.0. If the old directory is still in use, that start keeps using the old paths and the next start moves them. 0.4.0 cannot connect, pair or share input with 0.3.x, so update every computer; **do not downgrade to 0.3.x** afterwards.
 
 Directory overrides are handled separately: `--state-dir` or `--runtime-dir` does not prevent the default settings and identity directories from migrating. `--root` keeps the whole profile isolated, and arbitrary explicit directory paths remain unchanged. Legacy default paths passed by a 0.3.x updater are translated to the effective migrated paths before the tray, window or core starts.
@@ -265,7 +269,7 @@ If ownership changes while a clipboard-follow delivery is being requested, the f
 
 **Clipboard → Pause sharing** stops network clipboard transfers on this computer for 5, 15 or 30 minutes. Use the tray for a 15-minute pause or resume early. Local history remains available. New copies during the pause aren’t saved or sent later. The pause lasts only while this service runs. Turn sharing off instead to keep it off after a restart. If the port is occupied at resume, sharing stays paused until you retry.
 
-**Clipboard images:** supported on Windows, X11 and KDE Wayland with data-control; GNOME Wayland remains unsupported. Enable clipboard sharing and its separate image option on both computers (`clipboard.images`, off by default). Linux passes PNG through unchanged; Windows converts DIB images locally and publishes PNG + DIBV5 on apply. Text wins when an item also contains text, and secret-marked images are refused before image reads. The default PNG limit is 16 MiB (configurable up to 32 MiB), with a separate default rate of 8 MiB/s. Images follow the same destination policy but never enter history. Windows native decode is bounded to 16384 pixels per axis and 128 MiB of RGBA; additional APNG frames are rejected there.
+**Clipboard images:** supported on Windows, X11 and KDE Wayland with data-control; GNOME Wayland remains unsupported. Enable clipboard sharing and its separate image option on both computers (`clipboard.images`, off by default). Linux passes PNG through unchanged; Windows converts DIB images locally and publishes PNG + DIBV5 on apply. Text wins when an item also contains text. If a password manager marks a copy as secret, Bifrost requests neither text nor image data. An advertised but unreadable confidentiality hint also blocks the copy. The default PNG limit is 16 MiB (configurable up to 32 MiB), with a separate default rate of 8 MiB/s. Images follow the same destination policy but never enter history. Windows native decode is bounded to 16384 pixels per axis and 128 MiB of RGBA; additional APNG frames are rejected there.
 
 **Settings → LAN address.** Selecting an address pins its adapter when the OS supplies an identity. After DHCP, Bifrost accepts a single replacement on that adapter in the same `/24`, not just any address in that subnet. A legacy profile learns the pin while the original address is present. If the address is already gone, the adapter changed or Linux randomized its hardware address, select the address again. **Auto (no VPN)** explicitly allows another eligible LAN adapter. VPN addresses remain manual. With no suitable LAN on first run, Bifrost listens only on loopback until you select an address.
 
@@ -365,6 +369,7 @@ The receiver sees the sender, name and size before accepting. A request expires 
 
 - One file at a time, up to 512 MiB. Move old files out of the inbox to stay within 128 entries and 1 GiB. Choose a portable UTF-8 name; links and shortcuts are not supported.
 - A separate pinned TLS connection uses a temporary TCP port on the receiving computer after acceptance. No firewall rules are added. Unpairing, losing the parent connection or disabling files stops unfinished transfers.
+- An interrupted file stays out of the received folder. If the receiver crashes, the next accepted transfer clears its private temporary file, not anything you saved.
 - As with any KVM control, a click in the window is not proof of physical presence. Pair only computers you trust to control this desktop.
 
 </details>
@@ -376,6 +381,7 @@ Open **Diagnostics** to see why a crossing or clipboard transfer may not work. T
 **Check this computer** runs the same read-only checks as `bifrost doctor`, even if the service won’t start. Expand **All results and technical details** to see individual checks. Skipped checks are not passes. **Save diagnostics** is a separate action that needs the service.
 
 `bifrost doctor` inspects the session, profile, running core and ports. Use `--lang en` or `--lang ru` for text or `--json` for a versioned report. Exit codes: 0 without failed checks, 1 with failures, 2 for invalid options. The command reads legacy directories and valid backups in place, without migrating the profile or creating runtime directories. It does not open input devices or ask for desktop permissions.
+If the profile or tray marker cannot be read, the report does not assume sharing is off or the tray icon is missing. A TCP port conflict does not suppress the independent UDP discovery check.
 
 **Keys → Control → On activity** is optional on Windows and X11. Enable it on each computer you want to use as a controller. With a connected owner and no active session here, a local key press and release, click or deliberate pointer movement requests control. A touch during remote input first ends that session; use a fresh gesture to take control. Injected input, a held key, a wheel turn or a small tremor alone cannot do it. Manual control remains the default. This option does not override receiver-only mode, disabled detection or emergency shortcut requirements. Wayland has no reliable physical-input detector.
 
@@ -450,13 +456,13 @@ cargo clippy --workspace --all-targets --target-dir target/clippy -- -D warnings
 cargo test --workspace
 ```
 
-Do **not** run ignored tests on your everyday desktop: some intentionally drive real input. The X11 PNG clipboard integration test only runs when explicitly enabled inside a dedicated Xvfb, never against a working desktop. For the full Linux suite, create an isolated Xvfb and set the opt-in inside it:
+Do **not** run ignored tests on your everyday desktop: some intentionally drive real input. The X11 clipboard tests replace the system selection to check rapid replies, simultaneous pastes and large transfers. Run them only inside a dedicated Xvfb, never against a working desktop. For the full Linux suite, set the opt-in inside Xvfb:
 
 ```sh
 xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 BIFROST_X11_TEST_ISOLATED=1 cargo test --workspace
 ```
 
-Without the opt-in, the PNG integration test is skipped; with it, an unavailable display fails the test.
+Without the opt-in, the native X11 clipboard tests are skipped; with it, an unavailable display fails the tests.
 
 Native Windows audio diagnostics are opt-in developer checks, not ordinary tests.
 See the [Windows backend developer contract](crates/platform-audio-win/src/lib.rs)

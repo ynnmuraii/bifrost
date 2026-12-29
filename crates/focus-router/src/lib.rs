@@ -95,7 +95,7 @@
 //! * **Pure decisions**: [`wire::order`] (the `(serial, node_id)` ordering),
 //!   [`Ownership::accepts_lease_from`], [`Ownership::accepts_claim_from`],
 //!   [`Ownership::next_claim_serial`], [`Ownership::is_newer_than_current`],
-//!   [`Ownership::may_grant`], [`Timing::challenge_interval_ms`],
+//!   [`Timing::challenge_interval_ms`],
 //!   [`Timing::lease_deadline_ms`], [`Timing::validate`],
 //!   [`ReceiverLease::apply_renew`] (deadline anchored to the *issue* time),
 //!   [`SourceLease::remember_challenge`]/[`SourceLease::take_challenge`] (bounded,

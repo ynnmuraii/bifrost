@@ -649,23 +649,48 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&real, &link).unwrap();
+        let link = match std::os::windows::fs::symlink_file(&real, &link) {
+            Ok(()) => link,
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                // No SeCreateSymbolicLinkPrivilege: exercise a real directory
+                // junction instead. Only the two fixture-relative names reach cmd.
+                let result = std::process::Command::new("cmd.exe")
+                    .args(["/d", "/c", "mklink", "/J", "alias", "lib"])
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "cannot create test junction: {result:?}"
+                );
+                dir.join("alias/bifrost")
+            }
+            Err(error) => panic!("cannot create test symlink: {error}"),
+        };
 
-        // The package marks the real file; a directory-wide marker would have to guess.
         fs::write(package_marker(&real), b"rpm").unwrap();
-        assert!(
-            package_managed_refusal(&link).is_none(),
-            "the link is not managed"
-        );
-        assert_eq!(
-            package_managed_refusal(&real).as_deref(),
-            Some("package-managed:rpm")
-        );
-        assert_eq!(
-            fs::canonicalize(&link).unwrap(),
-            real,
-            "every write resolves the link first, so the check must too"
-        );
+        // A file link has its own unmarked name. A directory alias already
+        // exposes the real marker under both paths.
+        if fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+        {
+            assert!(
+                package_managed_refusal(&link).is_none(),
+                "the link is not managed"
+            );
+        } else {
+            assert_eq!(
+                package_managed_refusal(&link).as_deref(),
+                Some("package-managed:rpm")
+            );
+        }
+        let target = fs::canonicalize(&link).unwrap();
+        assert_eq!(target, fs::canonicalize(&real).unwrap());
+        assert_ne!(target, fs::canonicalize(&dir).unwrap().join("bifrost"));
+        assert_eq!(begin_install(&target).unwrap_err(), "package-managed:rpm");
+        assert!(!real_dir.join("bifrost.update.lock").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

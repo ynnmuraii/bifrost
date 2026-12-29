@@ -81,11 +81,6 @@ impl TrustPolicy {
         }
     }
 
-    /// Whether this policy lets an unknown peer through.
-    pub const fn allows_unknown(&self) -> bool {
-        matches!(self, TrustPolicy::Pairing)
-    }
-
     fn allows(&self, node_id: &NodeId) -> bool {
         match self {
             TrustPolicy::Pinned(node_ids) => node_ids.contains(node_id),

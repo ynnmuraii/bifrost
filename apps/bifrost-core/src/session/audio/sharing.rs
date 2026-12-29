@@ -57,7 +57,8 @@ impl Actor {
         self.service_worker_reconfigure().await;
         self.service_system_start().await;
         self.drain().await;
-        if !self.worker_needed() && self.worker.is_some() {
+        // OFF admitted during drain must stop native sessions before retiring the worker.
+        if self.worker.is_some() && !self.worker_needed() && !self.system_off_pending() {
             let _ = self.stop_worker().await;
             self.drain().await;
         }
@@ -67,9 +68,16 @@ impl Actor {
         self.publish("system_reconciliation");
     }
 
+    pub(super) fn system_off_pending(&self) -> bool {
+        self.applied_system_off != self.system_intents.borrow().off_epoch
+    }
+
     pub(super) fn system_enabled(&self) -> bool {
+        self.system_applied() && !self.system_off_pending()
+    }
+
+    pub(super) fn system_applied(&self) -> bool {
         self.config.system_enabled()
-            && self.applied_system_off == self.system_intents.borrow().off_epoch
             && self.applied_system_off != u64::MAX
             && (self.config.system_sharing != Some(true) || self.system_requested)
     }
@@ -618,6 +626,7 @@ pub(super) mod tests {
                 rekey_support: false,
                 artwork_support: false,
                 artwork_rejected: 0,
+                user_stop: None,
                 focus_sent_revision: 0,
                 focus_request_at: None,
                 focus_reply_at: None,
