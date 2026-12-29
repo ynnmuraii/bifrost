@@ -338,27 +338,6 @@ impl Default for UpdateConfig {
     }
 }
 
-#[cfg(test)]
-mod update_tests {
-    use super::*;
-    #[test]
-    fn update_defaults_allow_and_omit_section_for_older_releases() {
-        let mut config = Config::default();
-        assert!(config.update.allow_remote_request);
-        let encoded = toml::to_string(&config).unwrap();
-        assert!(!encoded.contains("[update]"));
-        config.update.allow_remote_request = false;
-        let encoded = toml::to_string(&config).unwrap();
-        assert!(encoded.contains("[update]"));
-        assert!(
-            !Config::from_str(&encoded)
-                .unwrap()
-                .update
-                .allow_remote_request
-        );
-    }
-}
-
 impl core::str::FromStr for Config {
     type Err = ConfigError;
 
@@ -1659,4 +1638,25 @@ impl EndpointConfig {
 /// Serde helper: a `0.0` segment bound is the default and is not written.
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    #[test]
+    fn update_defaults_allow_and_omit_section_for_older_releases() {
+        let mut config = Config::default();
+        assert!(config.update.allow_remote_request);
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(!encoded.contains("[update]"));
+        config.update.allow_remote_request = false;
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(encoded.contains("[update]"));
+        assert!(
+            !Config::from_str(&encoded)
+                .unwrap()
+                .update
+                .allow_remote_request
+        );
+    }
 }
